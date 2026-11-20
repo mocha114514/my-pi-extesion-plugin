@@ -180,7 +180,8 @@ export class RelayWorkerManager {
 	private statsHydrationTimer: ReturnType<typeof setTimeout> | undefined;
 	private readonly approvals = new WorkerApprovalBroker();
 	private compactWaiters = new Map<string, (status: string) => void>();
-	private promptErrorWaiter: ((event: RpcEvent, formatted: string) => void) | undefined;
+	private readonly notifiedExtensionErrors = new Set<string>();
+	private promptErrorWaiter: ((event: RpcEvent, formatted: string) => boolean) | undefined;
 	private promptNotifyWaiter: ((level: string, message: string) => void) | undefined;
 	private inflightPromptDispatch: { startedAt: number; abort: (reason: Error) => void } | undefined;
 	private detachListeners: Array<() => void> = [];
@@ -457,6 +458,7 @@ export class RelayWorkerManager {
 		this.runStartedAt = undefined;
 		this.activeTools.clear();
 		this.approvals.clearSeen();
+		this.notifiedExtensionErrors.clear();
 		this.retryAttempt = undefined;
 		this.retryReason = undefined;
 		this.lastStderr = undefined;
@@ -999,10 +1001,14 @@ export class RelayWorkerManager {
 					break;
 				}
 				this.meta.lastError = formatted;
+				if (this.notifiedExtensionErrors.has(formatted)) break;
+				this.notifiedExtensionErrors.add(formatted);
 				this.hooks.onWakeup(`[Relay worker extension error] ${formatted}`);
 				break;
 			}
 			case "agent_settled": {
+				// Reset at settlement: hooks can fail before agent_start, and retries can start again within one prompt.
+				this.notifiedExtensionErrors.clear();
 				this.touchHeartbeat();
 				this.settledAborted = typeof event.aborted === "boolean" ? event.aborted : undefined;
 				this.scheduleSettleConfirm(client, 0);

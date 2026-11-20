@@ -1114,8 +1114,12 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 		}
 	};
 
-	const openRelayModePanel = async (ctx: ExtensionContext): Promise<void> => {
-		if (!ctx.hasUI || ctx.mode !== "tui" || panelOpen) return;
+	const toggleRelayModePanel = async (ctx: ExtensionContext): Promise<void> => {
+		if (!ctx.hasUI || ctx.mode !== "tui") return;
+		if (panelOpen) {
+			closeActivePanel?.();
+			return;
+		}
 		const openToken = ++panelOpenSeq;
 		activePanelToken = openToken;
 		panelOpen = true;
@@ -1297,12 +1301,7 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 		description: t("relay.panel.title"),
 		handler: (ctx) => {
 			currentCtx = ctx;
-			if (!ctx.hasUI || ctx.mode !== "tui") return;
-			if (panelOpen) {
-				closeActivePanel?.();
-			} else {
-				void openRelayModePanel(ctx);
-			}
+			void toggleRelayModePanel(ctx);
 		},
 	});
 
@@ -1395,7 +1394,7 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 			isPanelOpen: () => panelOpen,
 			readRoster: () => fleet?.roster.rows() ?? [],
 			onClick: () => {
-				if (currentCtx) void openRelayModePanel(currentCtx);
+				if (currentCtx) void toggleRelayModePanel(currentCtx);
 			},
 		});
 

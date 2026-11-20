@@ -90,7 +90,10 @@ export class WorkerApprovalBroker {
 	cancel(toolCallId?: string): boolean {
 		let removedAny = false;
 		for (const [id, entry] of this.pending) {
-			if (toolCallId !== undefined && entry.data.request.toolCallId !== toolCallId) continue;
+			const request = entry.data.request;
+			if (toolCallId !== undefined && request.toolCallId !== toolCallId && request.parentToolCallId !== toolCallId) {
+				continue;
+			}
 			this.pending.delete(id);
 			entry.respond({ cancelled: true });
 			removedAny = true;
