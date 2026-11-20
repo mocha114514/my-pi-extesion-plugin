@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import { getSelfStartId, readProcessStartId } from "./process-reaper.ts";
+import { getSelfStartId, readProcessStartId, recoverWindowsProcessTree, type WindowsProcessTree } from "./process-reaper.ts";
 
 interface ProcessIdentity {
 	pid: number;
@@ -14,7 +14,9 @@ interface Owner extends ProcessIdentity {
 	token: string;
 }
 
-type Writer = { state: "starting" } | { state: "stopped" } | ({ state: "spawned" } & ProcessIdentity);
+type Writer = { state: "stopped" } | (
+	({ state: "starting" } | ({ state: "spawned" } & ProcessIdentity)) & { tree?: WindowsProcessTree }
+);
 
 const localHost = hostname();
 
@@ -46,21 +48,18 @@ function readOwner(slot: string): Owner | undefined {
 	return owner as Owner;
 }
 
-function processProvenDead({ pid, startId }: ProcessIdentity, detached = false): boolean {
+function pidProvenGone(pid: number): boolean {
 	try {
 		process.kill(pid, 0);
+		return false;
 	} catch (error) {
 		// An inaccessible PID is not evidence that the old writer is gone.
-		if (errorCode(error) !== "ESRCH") return false;
-		if (!detached) return true;
-		// On POSIX the RPC child leads its own group. Wait for group members too.
-		try {
-			process.kill(-pid, 0);
-			return false;
-		} catch (groupError) {
-			return errorCode(groupError) === "ESRCH";
-		}
+		return errorCode(error) === "ESRCH";
 	}
+}
+
+function processProvenDead({ pid, startId }: ProcessIdentity): boolean {
+	if (pidProvenGone(pid)) return true;
 	if (!startId) return false;
 	const runningStart = pid === process.pid ? getSelfStartId() : readProcessStartId(pid);
 	if (!runningStart) return false;
@@ -69,15 +68,30 @@ function processProvenDead({ pid, startId }: ProcessIdentity, detached = false):
 	return runningStart !== startId;
 }
 
-function writerProvenGone(slot: string): boolean {
-	const writer = readRecord<Writer>(`${slot}.writer`);
-	// The old marker has no writer identity to verify. New launches never create it.
-	if (writer === undefined) return !hasMarker(`${slot}.unconfirmed`);
-	if (writer?.state === "stopped") return true;
-	return writer?.state === "spawned" && isProcessIdentity(writer) && processProvenDead(writer, process.platform !== "win32");
+function writerReceipt(slot: string, tree: WindowsProcessTree): string {
+	return `${slot}.writer-${tree.token}`;
 }
 
-function publishRecord(target: string, record: Owner | Writer): void {
+function pendingWriter(slot: string): Pick<ForeignOwner, "writerPid" | "writerKind"> | undefined {
+	const writer = readRecord<Writer>(`${slot}.writer`);
+	// The old marker has no writer identity to verify. New launches never create it.
+	if (writer === undefined) return hasMarker(`${slot}.unconfirmed`) ? {} : undefined;
+	if (writer?.state === "stopped") return undefined;
+	if (writer?.state !== "starting" && writer?.state !== "spawned") return {};
+	const spawned = writer.state === "spawned" && isProcessIdentity(writer) ? writer : undefined;
+	const pending = spawned ? { writerPid: spawned.pid } : {};
+	if (writer.tree !== undefined) {
+		const { tree } = writer;
+		if (tree?.kind !== "windows-job" || typeof tree.token !== "string" || !/^[a-f0-9-]{36}$/.test(tree.token)) return pending;
+		return recoverWindowsProcessTree(tree.token, writerReceipt(slot, tree)) ? undefined : { ...pending, writerKind: tree.kind };
+	}
+	// Legacy Windows records name only the root, not its descendants. POSIX has
+	// the detached process group, whose absence must also be established.
+	if (spawned && process.platform !== "win32" && processProvenDead(spawned) && pidProvenGone(-spawned.pid)) return undefined;
+	return pending;
+}
+
+function publishRecord(target: string, record: Owner | Writer | number): void {
 	const privateFile = `${target}.${randomUUID()}.tmp`;
 	const fd = fs.openSync(privateFile, "wx", 0o600);
 	try {
@@ -103,16 +117,21 @@ function hasMarker(file: string): boolean {
 }
 
 function mark(file: string): void {
+	let fd: number;
 	try {
-		fs.closeSync(fs.openSync(file, "wx", 0o600));
+		fd = fs.openSync(file, "wx", 0o600);
 	} catch (error) {
 		if (errorCode(error) !== "EEXIST" || !hasMarker(file)) throw error;
+		return;
 	}
+	// This is an empty marker: opening it has already committed the release.
+	try { fs.closeSync(fd); } catch { /* Do not report a published release as retryable. */ }
 }
 
 export class InstanceLease {
 	private readonly slot: string;
 	private readonly owner: Owner;
+	private writerTree?: WindowsProcessTree;
 
 	constructor(slot: string, owner: Owner) {
 		this.slot = slot;
@@ -143,72 +162,149 @@ export class InstanceLease {
 		mark(`${this.slot}.released`);
 	}
 
-	prepareWriter(): void {
+	prepareWriter(tree?: WindowsProcessTree): string | undefined {
 		this.assertHeld();
-		publishRecord(`${this.slot}.writer`, { state: "starting" });
+		publishRecord(`${this.slot}.writer`, { state: "starting", tree });
+		this.cleanWriterReceipts();
+		this.writerTree = tree;
+		return tree ? writerReceipt(this.slot, tree) : undefined;
 	}
 
 	/** Publish the PID before querying its start identity, which can block on some platforms. */
 	recordWriter(pid: number | undefined): void {
 		this.assertHeld();
+		// Missing PID evidence is not confirmation that spawn never created a writer.
+		if (pid === undefined) return;
 		const target = `${this.slot}.writer`;
-		if (pid === undefined) {
-			publishRecord(target, { state: "stopped" });
-			return;
-		}
-		publishRecord(target, { state: "spawned", pid });
+		publishRecord(target, { state: "spawned", pid, tree: this.writerTree });
 		const startId = readProcessStartId(pid);
-		if (startId) publishRecord(target, { state: "spawned", pid, startId });
+		if (startId) publishRecord(target, { state: "spawned", pid, startId, tree: this.writerTree });
+	}
+
+	recordWriterStopped(): void {
+		this.assertHeld();
+		publishRecord(`${this.slot}.writer`, { state: "stopped" });
+		this.cleanWriterReceipts();
+		this.writerTree = undefined;
+	}
+
+	private cleanWriterReceipts(): void {
+		if (!this.writerTree) return;
+		const receipt = writerReceipt(this.slot, this.writerTree);
+		for (const suffix of [".armed", ".drained"]) {
+			try { fs.unlinkSync(`${receipt}${suffix}`); } catch { /* Inert after publishing the next writer state. */ }
+		}
 	}
 }
 
-export type LeaseClaim = { lease: InstanceLease } | { foreignOwner: { pid: number; unconfirmedReap?: true } };
+export interface ForeignOwner {
+	/** PID of the lease owner, not of its RPC writer. */
+	pid: number;
+	host: string;
+	unconfirmedReap?: true;
+	/** On Windows this names the supervisor; the job identity authorizes recovery. */
+	writerPid?: number;
+	writerKind?: "windows-job";
+}
 
-/**
- * Atomically rename a populated directory into the next generation. Neither Windows nor
- * POSIX can replace another populated directory by rename. This gives no-replace publication
- * without requiring hard links. The election slots outlive deletion of the in-instance
- * owner.lock: a stale contender can never unlink the winner, even after an ID is reused.
- */
+export type LeaseClaim = { lease: InstanceLease } | { foreignOwner: ForeignOwner };
+
+const GENERATION = /^(0|[1-9]\d*)$/;
+
+function readFloor(file: string): number {
+	const floor = readRecord<number>(file);
+	if (floor === undefined) return 0; // Legacy slots begin at zero.
+	if (typeof floor !== "number" || !Number.isSafeInteger(floor) || floor < 0) {
+		throw new Error(`Invalid subagent lease floor: ${file}`);
+	}
+	return floor;
+}
+
+function compactGenerations(dir: string, floorFile: string, generation: number): void {
+	// Only the validated, unreleased winner can advance the floor. Publish it before
+	// pruning so a contender delayed at rename can never acquire a recycled path.
+	publishRecord(floorFile, generation);
+	for (const entry of fs.readdirSync(dir)) {
+		const staleClaim = /^\.claim-(0|[1-9]\d*)-/.exec(entry);
+		const old = GENERATION.test(entry) ? Number(entry) : Number(staleClaim?.[1]);
+		if (old < generation) {
+			try { fs.rmSync(join(dir, entry), { recursive: true, force: true }); } catch { /* Retry at the next compaction. */ }
+		}
+	}
+}
+
+// Older binaries do not know about the floor. A permanent foreign-owner record at
+// their original tip blocks them even after every rolling generation has been pruned.
+// Never remove the pre-upgrade prefix: an old contender may already be paused inside it.
+const SEALED_LEGACY_HOST = "<mpep:rolling-lease>";
+
 export function claimInstanceLease(dir: string): LeaseClaim {
-	fs.mkdirSync(dir, { recursive: true });
-	let previous: { slot: string; owner: Owner } | undefined;
-	for (let generation = 0; ; generation++) {
+	const rolling = join(dir, ".rolling");
+	if (!fs.existsSync(rolling)) {
+		fs.mkdirSync(dir, { recursive: true });
+		const boundary = elect(dir, true);
+		if (!("foreignOwner" in boundary) || boundary.foreignOwner.host !== SEALED_LEGACY_HOST) return boundary;
+		fs.mkdirSync(rolling, { recursive: true });
+	}
+	return elect(rolling, false);
+}
+
+/** Publish complete, non-replaceable election slots; the floor fences delayed contenders. */
+function elect(dir: string, sealLegacy: boolean): LeaseClaim {
+	const floorFile = join(dir, ".floor");
+	for (;;) {
+		const floor = readFloor(floorFile);
+		let generation = floor;
+		let previous: { slot: string; owner: Owner } | undefined;
+		for (;;) {
+			const slot = join(dir, String(generation), "owner.json");
+			const owner = readOwner(slot);
+			if (!owner) break;
+			previous = { slot, owner };
+			generation++;
+			if (!Number.isSafeInteger(generation)) throw new Error("Subagent lease generation exhausted.");
+		}
+		// Traversal can cross a slot removed by a concurrent compaction. Restart
+		// rather than using an obsolete predecessor or treating it as genesis.
+		if (readFloor(floorFile) !== floor) continue;
+		if (!previous && floor > 0) throw new Error(`Missing subagent lease floor slot: ${dir}`);
+		if (previous && !hasMarker(`${previous.slot}.released`)) {
+			const { pid, host } = previous.owner;
+			if (host !== localHost || !processProvenDead(previous.owner)) {
+				if (readFloor(floorFile) !== floor) continue;
+				return { foreignOwner: { pid, host } };
+			}
+			// Only after proving owner death: a writer may have spawned just before it exited.
+			const writer = hasMarker(`${previous.slot}.released`) ? undefined : pendingWriter(previous.slot);
+			if (writer) {
+				if (readFloor(floorFile) !== floor) continue;
+				return { foreignOwner: { pid, host, unconfirmedReap: true, ...writer } };
+			}
+		}
+
 		const generationDir = join(dir, String(generation));
 		const slot = join(generationDir, "owner.json");
-		const owner = readOwner(slot);
-		if (owner) {
-			previous = { slot, owner };
+		const host = sealLegacy ? SEALED_LEGACY_HOST : localHost;
+		const candidate: Owner = { pid: process.pid, host, startId: getSelfStartId(), token: randomUUID() };
+		const staging = fs.mkdtempSync(join(dir, `.claim-${generation}-`));
+		try {
+			fs.writeFileSync(join(staging, "owner.json"), JSON.stringify(candidate), { flag: "wx", mode: 0o600 });
+			// Neither Windows nor POSIX can replace a populated directory by rename.
+			fs.renameSync(staging, generationDir);
+		} catch (error) {
+			if (readFloor(floorFile) > generation || readOwner(slot)) continue;
+			throw error;
+		} finally {
+			try { fs.rmSync(staging, { recursive: true, force: true }); } catch { /* Only our staging path. */ }
+		}
+		if (readFloor(floorFile) > generation) {
+			// Publication in a pruned slot is inert. All occupants below the floor
+			// are stale, so even a concurrent cleanup or republication is harmless.
+			try { fs.rmSync(generationDir, { recursive: true, force: true }); } catch { /* Retry at compaction. */ }
 			continue;
 		}
-		// Only the tip matters; a PID belonging to a superseded slot may be recycled.
-		if (previous && !hasMarker(`${previous.slot}.released`)) {
-			const { pid } = previous.owner;
-			if (previous.owner.host !== localHost || !processProvenDead(previous.owner)) return { foreignOwner: { pid } };
-			// Read the writer AFTER proving host death: it may have spawned just before exit.
-			if (!hasMarker(`${previous.slot}.released`) && !writerProvenGone(previous.slot)) {
-				return { foreignOwner: { pid, unconfirmedReap: true } };
-			}
-		}
-
-		const candidate: Owner = { pid: process.pid, host: localHost, startId: getSelfStartId(), token: randomUUID() };
-		const staging = fs.mkdtempSync(join(dir, ".claim-"));
-		const record = join(staging, "owner.json");
-		try {
-			fs.writeFileSync(record, JSON.stringify(candidate), { flag: "wx", mode: 0o600 });
-			try {
-				fs.renameSync(staging, generationDir);
-			} catch (error) {
-				if (!readOwner(slot)) throw error;
-				// A competitor published a complete slot. Inspect that winner before retrying.
-				generation--;
-				continue;
-			}
-			return { lease: new InstanceLease(slot, candidate) };
-		} finally {
-			// A successful rename moved both paths; on a lost election remove only our staging data.
-			try { fs.unlinkSync(record); } catch { /* Already moved. */ }
-			try { fs.rmdirSync(staging); } catch { /* Already moved. */ }
-		}
+		if (sealLegacy) return { foreignOwner: { pid: candidate.pid, host } };
+		try { compactGenerations(dir, floorFile, generation); } catch { /* Safe to retry at the next election. */ }
+		return { lease: new InstanceLease(slot, candidate) };
 	}
 }

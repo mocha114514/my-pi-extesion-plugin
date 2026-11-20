@@ -29,9 +29,9 @@ import { registerSigintCleanup } from "../shared/sigint.ts";
 import { discoverAgents, seedPresets, type AgentConfig } from "./agents.ts";
 import { RpcPromptUnconfirmedError, RpcSubprocess, RpcTransportError } from "./client.ts";
 import { DELETE_APPROVAL_SUPERVISOR_PROMPT, DeleteApprovalBroker, registerDeleteApprovalTool } from "./delete-approvals.ts";
-import { emptyUsage, InstancePool, type Instance } from "./pool.ts";
+import { emptyUsage, InstancePool, retryPendingPoolReaps, type Instance } from "./pool.ts";
 import { canonicalId, ensureSubagentDirs, mainSessionKey } from "./paths.ts";
-import { buildSpawn, findHistory } from "./spawn-policy.ts";
+import { buildSpawn, findHistory, resolveWorkingDirectory } from "./spawn-policy.ts";
 import { commitDispatch } from "./dispatch.ts";
 import { finishRunTiming, formatRunTiming } from "./timing.ts";
 import { installSubagentWidget, type SubagentWidgetController } from "./widget.ts";
@@ -54,27 +54,6 @@ const installations = globalThis as unknown as Record<symbol, (() => void) | und
 interface RunOutcome {
 	finalOutput: string;
 	messages: unknown;
-}
-
-/** Validate before creating instance files; never create or silently replace a cwd. */
-function resolveWorkingDirectory(cwd: string): string {
-	// A rooted Windows path without a drive still depends on the current drive.
-	const driveRelativeRoot = process.platform === "win32" && /^[\\/]+$/.test(path.parse(cwd).root);
-	if (!path.isAbsolute(cwd) || driveRelativeRoot) {
-		throw new Error(`Subagent cwd must be an absolute path: "${cwd}".`);
-	}
-
-	const resolved = path.resolve(cwd);
-	let stat: fs.Stats;
-	try {
-		stat = fs.statSync(resolved);
-	} catch (error) {
-		throw new Error(`Cannot access subagent cwd "${resolved}": ${(error as Error).message}`);
-	}
-	if (!stat.isDirectory()) {
-		throw new Error(`Subagent cwd is not a directory: "${resolved}".`);
-	}
-	return resolved;
 }
 
 function isSignalExitListener(fn: (...args: never[]) => void): boolean {
@@ -103,6 +82,7 @@ export default function (pi: ExtensionAPI): void {
 	);
 
 	const needsReap = new WeakSet<RpcSubprocess>();
+	const pendingPrompts = new WeakSet<RpcSubprocess>();
 	const generations = new WeakMap<Instance, number>();
 	const bumpGeneration = (instance: Instance) => {
 		const next = (generations.get(instance) ?? 0) + 1;
@@ -114,6 +94,8 @@ export default function (pi: ExtensionAPI): void {
 		const manager = context.sessionManager;
 		const key = mainSessionKey(manager.getSessionFile(), context.cwd, manager.getSessionId());
 		if (closed) throw new Error("Main session has shut down.");
+		// Retained pools own their original reapers even after an extension reload.
+		retryPendingPoolReaps();
 		if (!pool || pool.sessionKey !== key) {
 			clearSessionNotices();
 			deleteApprovals.closeAll("Main session was replaced.");
@@ -185,92 +167,51 @@ export default function (pi: ExtensionAPI): void {
 	 * idle. Results are never pushed in full — the main agent pulls them.
 	 */
 	function runInBackground(instance: Instance, expectsOutput: boolean, task: string, currentPool: InstancePool): void {
+		const generation = generations.get(instance);
+		const client = instance.client;
+		const current = () => generations.get(instance) === generation && instance.client === client && currentPool.owns(instance);
 		instance.runPromise = (async () => {
-			// True while this instance is registered; drop() removes it and
-			// shutdown clears the whole registry, so any async continuation must
-			// then stay silent (no ghost writes, no ghost notifications).
-			const generation = generations.get(instance);
-			const runClient = instance.client;
-			const stillRegistered = () => generations.get(instance) === generation && instance.client === runClient && currentPool.owns(instance);
-			// Notifications route through the compaction guard: while a compaction
-			// is in flight they are held and flushed once it settles, so a wake-up
-			// can never start a run mid-compaction (see the guard below).
-			const notify = queueNotice;
-			// Persist the mailbox and announce the delivery: result.md holds the
-			// deliverable, meta holds the unread mark, so a main-session restart
-			// never loses a result.
-			const deliver = (output: string) => {
-				finishRunTiming(instance.meta);
-				instance.finalOutput = output;
-				instance.meta.status = "awaiting_decision";
-				instance.meta.unread = true;
-				instance.meta.lastError = undefined;
-				try {
-					currentPool.writeResult(instance, output);
-				} catch {
-					// Best-effort; the in-memory copy still serves this session.
-				}
-				currentPool.saveMeta(instance);
-				notify(
-					`Subagent "${instance.meta.id}" (agent: ${instance.meta.agent}) has completed. ` +
-						`Call subagent_check({ instance: "${instance.meta.id}" }) to read its result, then keep or drop it.`,
-				);
-			};
+			let output: string | undefined;
+			let problem: string | undefined;
 			try {
 				const outcome = await runPrompt(instance, task, undefined, undefined);
-				// Deliberate abort: consume the run silently. The abort tool already
-				// moved the instance to awaiting_decision and told the main agent.
-				// Checked BEFORE and AFTER finalization: the abort may also arrive
-				// while the structured-output nudge round is in flight.
-				if (!stillRegistered() || instance.abortInitiated) return;
-				const output = await finalizeStructuredOutput(instance, expectsOutput, outcome);
-				if (!stillRegistered() || instance.abortInitiated) return;
-				if (!output.trim()) {
-					// Zero-output "completion": almost always a provider failure that
-					// ended the run before any prose or submit_result (observed live:
-					// local providers intermittently return empty responses). Treat it
-					// as an interruption, not a delivery — the context is intact and
-					// the work is usually harvestable by a cheap continuation.
-					finishRunTiming(instance.meta);
-					instance.meta.lastError = "Run ended without producing any output (likely a provider failure). The context is intact.";
-					instance.meta.unread = true;
-					instance.meta.status = "recovered";
-					currentPool.saveMeta(instance);
-					notify(
-						`Subagent "${instance.meta.id}" (agent: ${instance.meta.agent}) ended WITHOUT producing any output (likely a provider failure). ` +
-							`Its context is intact. Call subagent_check({ instance: "${instance.meta.id}" }) for details; ` +
-							`the work is usually harvestable by resuming with a wrap-up instruction.`,
-					);
-					return;
-				}
-				deliver(output);
+				if (!current() || instance.abortInitiated) return;
+				output = await finalizeStructuredOutput(instance, expectsOutput, outcome);
+				if (!output.trim()) problem = "Run ended without producing any output (likely a provider failure).";
 			} catch (error) {
-				if (!stillRegistered() || instance.abortInitiated) return;
-				// Salvage: pi 0.85.x makes one more model call AFTER a successful
-				// submit_result; a provider error on that extra turn rejects the run
-				// even though the deliverable is already validated on disk. The
-				// dispatch cleared output.json at task start, so any submission found
-				// now belongs to THIS run — deliver it instead of losing it.
-				if (expectsOutput) {
-					const submitted = readSubmittedOutput(instance);
-					if (submitted !== undefined) {
-						deliver(JSON.stringify(submitted, null, 2));
-						return;
-					}
-				}
-				finishRunTiming(instance.meta);
-				const message = error instanceof Error ? error.message : String(error);
-				instance.meta.lastError = message;
-				instance.meta.unread = true;
-				instance.meta.status = "recovered";
-				currentPool.saveMeta(instance);
-				notify(
-					`Subagent "${instance.meta.id}" (agent: ${instance.meta.agent}) was interrupted: ${truncate(message, 200)} ` +
-						`Its context is intact. Call subagent_check({ instance: "${instance.meta.id}" }) for details, ` +
-						`then resume it with a wrap-up inquiry to harvest partial work before deciding to drop.`,
-				);
+				if (!current() || instance.abortInitiated) return;
+				// A provider error after submit_result must not discard the already validated delivery.
+				const submitted = expectsOutput ? readSubmittedOutput(instance) : undefined;
+				if (submitted !== undefined) output = JSON.stringify(submitted, null, 2);
+				else problem = error instanceof Error ? error.message : String(error);
 			}
-		})();
+			if (!current() || instance.abortInitiated) return;
+
+			// Commit outside the run-error handler: a failed disk write is not a provider error
+			// and must not turn an available in-memory result into an empty recovery mailbox.
+			finishRunTiming(instance.meta);
+			instance.meta.unread = true;
+			instance.meta.lastError = problem;
+			if (output?.trim()) {
+				instance.finalOutput = output;
+				instance.meta.status = "awaiting_decision";
+				currentPool.writeResult(instance, output);
+			} else {
+				instance.meta.status = "recovered";
+			}
+			currentPool.saveMeta(instance);
+			const summary = problem === undefined ? "has completed" : `was interrupted: ${truncate(problem, 200)}`;
+			queueNotice(`Subagent "${instance.meta.id}" (agent: ${instance.meta.agent}) ${summary}. ` +
+				`Call subagent_check({ instance: "${instance.meta.id}" }) for details before continuing or dropping it.`);
+		})().catch((error: unknown) => {
+			// This detached promise has no awaiting tool caller. Never retry the same failing
+			// persistence path here; leave the mailbox unread and report via a non-writing path.
+			if (!current() || instance.abortInitiated) return;
+			instance.meta.unread = true;
+			const message = error instanceof Error ? error.message : String(error);
+			queueNotice(`Subagent "${instance.meta.id}" could not finish saving its mailbox: ${truncate(message, 200)}. ` +
+				"Inspect it with subagent_check before reloading or dropping it.");
+		});
 	}
 
 	/** Run one prompt on a live client, streaming progress via onUpdate. */
@@ -506,9 +447,14 @@ export default function (pi: ExtensionAPI): void {
 			};
 			signal?.addEventListener("abort", onAbort, { once: true });
 
+			pendingPrompts.add(client);
 			client.prompt(task).then(
-				() => confirmIdle(), // arm the idle watchdog as soon as accepted
+				() => {
+					pendingPrompts.delete(client);
+					confirmIdle();
+				},
 				(error: unknown) => {
+					pendingPrompts.delete(client);
 					if (done) return;
 					done = true;
 					cleanup();
@@ -672,19 +618,21 @@ export default function (pi: ExtensionAPI): void {
 					if (client) {
 						await client.stopAndConfirm();
 						verify();
-						instance.client = client = undefined;
+						currentPool.detachStoppedClient(instance, client);
+						client = undefined;
 					}
 					const cwd = resolveWorkingDirectory(next.cwd ?? context.cwd);
 					const history = params.instance ? findHistory(cwd, next.sessionId, instance.dir) : undefined;
 					if (params.instance && !history) throw new Error(`No matching session history for "${next.id}"; drop it and start a new instance.`);
-					const plan = buildSpawn(agent, instance, cwd, context, history);
-					const nextClient = new RpcSubprocess(cwd, plan.args, plan.env);
+					const plan = await buildSpawn(agent, instance, cwd, context, history, verify);
+					verify();
+					const nextClient = new RpcSubprocess(plan.cwd, plan.args, plan.env, plan.assertCwd);
 					currentPool.attachClient(instance, nextClient);
 					client = nextClient;
 					spawned = true;
-					await client.start();
+					await client.start(signal);
 					verify();
-					Object.assign(next, { cwd, model: plan.model, thinking: plan.thinking, hasStructuredOutput: agent.output !== undefined });
+					Object.assign(next, { cwd: plan.cwd, model: plan.model, thinking: plan.thinking, hasStructuredOutput: agent.output !== undefined });
 				} else {
 					next.hasStructuredOutput ??= agent?.output !== undefined;
 				}
@@ -695,7 +643,8 @@ export default function (pi: ExtensionAPI): void {
 					needsReap.add(client);
 					const reapError = client.killSync();
 					if (reapError) throw new AggregateError([error, reapError], `Startup failed and could not reap the child: ${reapError.message}`);
-					instance.client = client = undefined;
+					currentPool.detachStoppedClient(instance, client);
+					client = undefined;
 				}
 				throw error;
 			} finally {
@@ -742,7 +691,7 @@ export default function (pi: ExtensionAPI): void {
 			if (!instance) throw new Error(`No subagent instance "${params.instance}" in this session.`);
 			if (instance.foreignOwner) {
 				throw new Error(
-					`Subagent instance "${instance.meta.id}" is still owned by live process PID ${instance.foreignOwner.pid} (read-only in this session).`,
+					currentPool.foreignMessage(instance.meta.id, instance.foreignOwner),
 				);
 			}
 
@@ -812,7 +761,7 @@ export default function (pi: ExtensionAPI): void {
 			if (!instance) throw new Error(`No subagent instance "${params.instance}" in this session.`);
 			if (instance.foreignOwner) {
 				throw new Error(
-					`Subagent instance "${instance.meta.id}" is still owned by live process PID ${instance.foreignOwner.pid} (read-only in this session).`,
+					currentPool.foreignMessage(instance.meta.id, instance.foreignOwner),
 				);
 			}
 			currentPool.assertOwned(instance);
@@ -826,7 +775,7 @@ export default function (pi: ExtensionAPI): void {
 					needsReap.add(client);
 					const failure = client.killSync();
 					if (failure) throw failure;
-					instance.client = undefined;
+					currentPool.detachStoppedClient(instance, client);
 				}
 				return {
 					content: [{ type: "text" as const, text: `Aborted startup of "${instance.meta.id}" before sending the task. The previous mailbox is unchanged.` }],
@@ -852,7 +801,9 @@ export default function (pi: ExtensionAPI): void {
 			let retireTimer: ReturnType<typeof setTimeout> | undefined;
 			let retired = false;
 			try {
-				retired = await Promise.race([
+				// RPC abort targets an active run, not a still-pending input preflight. In
+				// that window only a confirmed stop can rule out a later start of the old task.
+				retired = !pendingPrompts.has(client) && await Promise.race([
 					(async () => {
 						await client.abort();
 						await retiring?.catch(() => undefined);
@@ -871,10 +822,13 @@ export default function (pi: ExtensionAPI): void {
 				if (retireTimer) clearTimeout(retireTimer);
 			}
 			let reapError: Error | undefined;
-			if (current() && !retired && client.alive) {
+			if (current() && (!retired || needsReap.has(client) || !client.alive)) {
+				retired = false;
 				needsReap.add(client);
-				reapError = client.killSync();
-				await retiring?.catch(() => undefined);
+				try { await client.stopAndConfirm(); }
+				catch (error) { reapError = error instanceof Error ? error : new Error(String(error)); }
+				// Closing RPC retires the local handler; no unconfirmed prompt can be reused.
+				if (!reapError) await retiring;
 			}
 			// A parallel decide(drop) may have deleted the instance while we
 			// awaited: never persist or report state for an unregistered instance
@@ -885,27 +839,18 @@ export default function (pi: ExtensionAPI): void {
 					details: { instanceId: instance.meta.id, aborted: true },
 				};
 			}
-			finishRunTiming(instance.meta);
 			if (reapError) {
-				instance.meta.status = "recovered";
-				instance.meta.lastError = reapError.message;
-				currentPool.saveMeta(instance);
+				currentPool.saveAbortedRun(instance, "recovered", reapError.message);
 				throw reapError;
 			}
 			if (!retired || !client.alive) {
-				// Either our 15s deadline force-reaped a wedged child, or the
-				// completion watchdog reaped it while our RPC abort was in flight
-				// (client.abort() swallows the rejection, so the handler retires
-				// "cleanly" — but there is no live process left to keep).
-				// recovered is never auto-swept: the resumable context survives even
-				// if the main run is Esc-interrupted right now.
-				instance.meta.status = "recovered";
-				instance.meta.lastError = "Run was wedged and its process was killed; resume it from disk via subagent({ instance, task }) or drop it.";
-				currentPool.saveMeta(instance);
+				// A pending preflight may not have created any session history yet.
+				currentPool.detachStoppedClient(instance, client);
+				currentPool.saveAbortedRun(instance, "recovered", "Run interrupted; its process was stopped. Any saved history remains available.");
 				return {
 					content: [{
 						type: "text" as const,
-						text: `Subagent "${instance.meta.id}" wedged and its process was killed. ` +
+						text: `Subagent "${instance.meta.id}" was interrupted and its process was confirmed stopped. ` +
 							`Its context is preserved. Do NOT drop it right away: resume it first with a short wrap-up inquiry, e.g. ` +
 							`subagent({ instance: "${instance.meta.id}", task: "You were interrupted. Report what you accomplished so far, then submit your partial findings." }) ` +
 							`— interrupted work is usually still in context and harvestable. Only drop it (subagent_decide) if the resume also fails.`,
@@ -913,9 +858,7 @@ export default function (pi: ExtensionAPI): void {
 					details: { instanceId: instance.meta.id, aborted: true, killed: true },
 				};
 			}
-			instance.meta.lastError = "Run aborted by the main agent; no result was produced.";
-			instance.meta.status = "awaiting_decision";
-			currentPool.saveMeta(instance);
+			currentPool.saveAbortedRun(instance, "awaiting_decision", "Run aborted by the main agent; no result was produced.");
 
 			return {
 				content: [{
@@ -955,7 +898,7 @@ export default function (pi: ExtensionAPI): void {
 				return {
 					content: [{
 						type: "text" as const,
-						text: `${timing}\n[Read-only: owned by live process PID ${instance.foreignOwner.pid}]\n${output}`,
+						text: `${timing}\n[${currentPool.foreignMessage(instance.meta.id, instance.foreignOwner)}]\n${output}`,
 					}],
 					details: {
 						instanceId: instance.meta.id,
@@ -964,6 +907,8 @@ export default function (pi: ExtensionAPI): void {
 						finalOutput: output,
 						usage: instance.usage,
 						foreignOwnerPid: instance.foreignOwner.pid,
+						writerPid: instance.foreignOwner.writerPid,
+						unconfirmedReap: instance.foreignOwner.unconfirmedReap,
 					},
 				};
 			}
@@ -989,8 +934,7 @@ export default function (pi: ExtensionAPI): void {
 
 			// Reading the result consumes the unread mark: the settle sweep may
 			// reclaim this instance once the current run ends without a decision.
-			instance.meta.unread = false;
-			currentPool.saveMeta(instance);
+			currentPool.markRead(instance);
 
 			if (instance.meta.status === "recovered") {
 				return {
@@ -1047,13 +991,13 @@ export default function (pi: ExtensionAPI): void {
 
 		async execute(_toolCallId, _params, _signal, _onUpdate, context) {
 			const currentPool = ensurePool(context);
-			const instances = currentPool.list().map(i => currentPool.recheckForeign(i)).filter((i): i is Instance => !!i);
+			const instances = currentPool.rescanFromDisk();
 			const now = Date.now();
 			const lines = instances.length === 0
 				? ["Instances: none"]
 				: ["Instances:", ...instances.map((i) => {
 						const live = i.foreignOwner
-							? `read-only, live pid=${i.foreignOwner.pid}`
+							? currentPool.foreignMessage(i.meta.id, i.foreignOwner)
 							: i.client?.alive
 								? "resident"
 								: "no process";
@@ -1133,10 +1077,10 @@ export default function (pi: ExtensionAPI): void {
 		pendingReminder = undefined;
 	}
 
-	function probeSettlement(): void {
+	function probeSettlement(resumed = false): void {
 		compactionFlushTimer = undefined;
 		if (!compactionInFlight || closed || !ctx) return;
-		if (!ctx.isIdle()) {
+		if (!resumed && !ctx.isIdle()) {
 			// session_compact precedes controller teardown. Elapsed time is not
 			// evidence of settlement: the timer schedules only another state probe.
 			compactionFlushTimer = setTimeout(probeSettlement, 250);
@@ -1155,6 +1099,13 @@ export default function (pi: ExtensionAPI): void {
 	};
 	pi.on("session_compact", scheduleNoticeFlush);
 	pi.on("session_compact_failed", scheduleNoticeFlush);
+	pi.on("agent_start", () => {
+		// The terminal compaction event armed this timer. An intervening new
+		// compaction cancels it; an actual resumed run can already accept a steer.
+		if (!compactionFlushTimer) return;
+		clearTimeout(compactionFlushTimer);
+		probeSettlement(true);
+	});
 
 	pi.on("session_start", (_event, context) => {
 		closed = false;
@@ -1210,6 +1161,7 @@ export default function (pi: ExtensionAPI): void {
 		closed = true;
 		clearSessionNotices();
 		deleteApprovals.closeAll("Main session shut down or reloaded.");
+		retryPendingPoolReaps();
 		pool?.killAll();
 		pool = undefined;
 		ctx = undefined;

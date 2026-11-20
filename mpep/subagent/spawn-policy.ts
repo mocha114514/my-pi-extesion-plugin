@@ -3,8 +3,8 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
-import type { AgentConfig } from "./agents.ts";
-import { resolveAgentExtension } from "./extensions.ts";
+import { normalizeCliToolList, type AgentConfig } from "./agents.ts";
+import { resolveAgentExtension, resolveSpawnExtensions } from "./extensions.ts";
 import { MCP_SERVERS_ENV, mcpToolNames } from "./mcp.ts";
 import type { Instance } from "./pool.ts";
 import { describeSchema } from "./schema.ts";
@@ -27,44 +27,95 @@ const reasoningCleanupPath = fileURLToPath(new URL("../drop-useless-reasoning-it
 const listExtensionPath = fileURLToPath(new URL("../list/index.ts", import.meta.url));
 const tipsExtensionPath = fileURLToPath(new URL("../tips/index.ts", import.meta.url));
 /** Passive guard hooks also cover scout; its own manager enable guard applies. */
-const deleteGuardPath = fs.realpathSync.native(fileURLToPath(new URL("../delete-guard/index.ts", import.meta.url)));
+const deleteGuardPath = fileURLToPath(new URL("../delete-guard/index.ts", import.meta.url));
 
-/** Directory identity is a trust boundary. Never case-fold or strip POSIX backslashes. */
+interface WorkingDirectory {
+	cwd: string;
+	dev: bigint;
+	ino: bigint;
+}
+
+function identifyDirectory(input: string): WorkingDirectory {
+	// Like Pi, collapse dot segments before following links. Drive-relative roots
+	// are not an absolute location on Windows, even though node:path accepts them.
+	const driveRelativeRoot = process.platform === "win32" && /^[\\/]+$/.test(path.parse(input).root);
+	if (!path.isAbsolute(input) || driveRelativeRoot) {
+		throw new Error(`Subagent cwd must be an absolute path: "${input}".`);
+	}
+	const normalized = path.resolve(input);
+	let cwd: string;
+	let stat: fs.BigIntStats;
+	try {
+		cwd = fs.realpathSync.native(normalized);
+		stat = fs.statSync(cwd, { bigint: true });
+	} catch (error) {
+		throw new Error(`Cannot access subagent cwd "${normalized}": ${(error as Error).message}`, { cause: error });
+	}
+	if (!stat.isDirectory()) throw new Error(`Subagent cwd is not a directory: "${normalized}".`);
+	return { cwd, dev: stat.dev, ino: stat.ino };
+}
+
+/** Validate without creating a directory, then return the actual path used to launch Pi. */
+export function resolveWorkingDirectory(cwd: string): string {
+	return identifyDirectory(cwd).cwd;
+}
+
+function sameIdentity(a: WorkingDirectory, b: WorkingDirectory): boolean {
+	return a.dev === b.dev && (a.ino !== 0n ? a.ino === b.ino : b.ino === 0n && a.cwd === b.cwd);
+}
+
+/** Directory identity is a trust boundary. Never compare unverified paths or fold case. */
 export function sameDirectory(a: string, b: string): boolean {
 	try {
-		const left = fs.realpathSync.native(a);
-		const right = fs.realpathSync.native(b);
-		const x = fs.statSync(left, { bigint: true });
-		const y = fs.statSync(right, { bigint: true });
-		return x.isDirectory() && y.isDirectory() &&
-			(left === right || (x.ino !== 0n && x.dev === y.dev && x.ino === y.ino));
+		return sameIdentity(identifyDirectory(a), identifyDirectory(b));
 	} catch {
-		return a === b && path.isAbsolute(a);
+		return false;
 	}
 }
 
-/** Older Pi builds lack findById. Inspect only the bounded first line, never transcript bodies. */
+/** Check the header only; a native match can still use Pi's lexical cwd comparison. */
+function matchingHistoryCwd(file: string, id: string, working: WorkingDirectory, header: Buffer): string | undefined {
+	let fd: number | undefined;
+	try {
+		if (!fs.lstatSync(file).isFile()) return undefined;
+		fd = fs.openSync(file, "r");
+		const n = fs.readSync(fd, header, 0, header.length, 0);
+		const newline = header.subarray(0, n).indexOf(10);
+		if (newline < 0 && n === header.length) return undefined;
+		const first = JSON.parse(header.toString("utf8", 0, newline < 0 ? n : newline).replace(/^\uFEFF/, ""));
+		if (first?.type === "session" && first.id === id && typeof first.cwd === "string" &&
+			sameIdentity(identifyDirectory(first.cwd), working)) return first.cwd;
+		return undefined;
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) fs.closeSync(fd);
+	}
+}
+
 export function findHistory(cwd: string, id: string, dir: string): string | undefined {
+	const working = identifyDirectory(cwd);
+	const sessionDir = path.resolve(dir);
+	const header = Buffer.alloc(64 * 1024);
 	const host = SessionManager as typeof SessionManager & {
 		findById?: (cwd: string, id: string, dir: string) => string | undefined;
 	};
-	if (host.findById) return host.findById(cwd, id, dir);
-	const header = Buffer.alloc(64 * 1024);
-	for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-		if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
-		const file = path.join(dir, entry.name);
-		let fd: number | undefined;
-		try {
-			fd = fs.openSync(file, "r");
-			const n = fs.readSync(fd, header, 0, header.length, 0);
-			const newline = header.subarray(0, n).indexOf(10);
-			if (newline < 0 && n === header.length) continue;
-			const first = JSON.parse(header.toString("utf8", 0, newline < 0 ? n : newline));
-			if (first?.type === "session" && first.id === id && typeof first.cwd === "string" &&
-				path.isAbsolute(first.cwd) && sameDirectory(first.cwd, cwd)) return file;
-		} catch { /* An unreadable or invalid sibling is not a session. */ }
-		finally { if (fd !== undefined) fs.closeSync(fd); }
-	}
+	try {
+		const native = host.findById?.(working.cwd, id, sessionDir);
+		if (native && path.dirname(path.resolve(native)) === sessionDir && matchingHistoryCwd(native, id, working, header)) {
+			return native;
+		}
+	} catch { /* Search locally if native discovery is unavailable. */ }
+
+	// Even current Pi can miss histories written through a different spelling of
+	// the same directory. Inspect only the bounded first line, never the transcript.
+	try {
+		for (const entry of fs.readdirSync(sessionDir, { withFileTypes: true })) {
+			if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+			const file = path.join(sessionDir, entry.name);
+			if (matchingHistoryCwd(file, id, working, header)) return file;
+		}
+	} catch { /* No accessible session directory. */ }
 	return undefined;
 }
 
@@ -75,17 +126,46 @@ function excludesSubmission(pattern: string): boolean {
 	return new RegExp(`^${segments.join(".*")}$`).test("submit_result");
 }
 
-export function buildSpawn(
+export interface SpawnPlan {
+	cwd: string;
+	/** Call synchronously immediately before spawning with the bound cwd. */
+	assertCwd(): void;
+	args: string[];
+	env: Record<string, string>;
+	model?: string;
+	thinking: string;
+}
+
+export async function buildSpawn(
 	agent: AgentConfig,
 	instance: Instance,
 	cwd: string,
 	parentContext: ExtensionContext,
 	history?: string,
-): { args: string[]; env?: Record<string, string>; model?: string; thinking: string } {
+	verify?: () => void,
+): Promise<SpawnPlan> {
+	const working = identifyDirectory(cwd);
+	const sessionId = instance.meta.sessionId;
+	const header = history ? Buffer.alloc(64 * 1024) : undefined;
+	const historyCwd = history && header ? matchingHistoryCwd(history, sessionId, working, header) : undefined;
+	if (history && !historyCwd) throw new Error(`Session history does not match the bound subagent cwd: "${history}".`);
+	const assertCwd = () => {
+		const current = identifyDirectory(working.cwd);
+		if (current.cwd !== working.cwd || !sameIdentity(current, working)) {
+			throw new Error(`Subagent cwd changed before startup: "${working.cwd}".`);
+		}
+		if (history && header && matchingHistoryCwd(history, sessionId, working, header) !== historyCwd) {
+			throw new Error(`Subagent history cwd changed before startup: "${history}".`);
+		}
+	};
+
 	const inheritThinking = parentContext.thinkingLevel ?? "off";
 	const inheritModel = parentContext.model ? `${parentContext.model.provider}/${parentContext.model.id}` : undefined;
 	const trustedCtx = parentContext as ExtensionContext & { isProjectTrusted?: () => boolean };
-	const inheritTrust = sameDirectory(cwd, parentContext.cwd) && trustedCtx.isProjectTrusted?.() === true;
+	// On resume, Pi uses the header's cwd for runtime services. A legacy alias may
+	// resume, but cannot carry an approval override for that independently resolved path.
+	const inheritTrust = working.ino !== 0n && (!historyCwd || path.resolve(historyCwd) === working.cwd) &&
+		sameDirectory(working.cwd, parentContext.cwd) && trustedCtx.isProjectTrusted?.() === true;
 	const args = [
 		"--mode", "rpc",
 		"--no-extensions", // no plugin discovery: prevents recursive subagent loading
@@ -105,28 +185,29 @@ export function buildSpawn(
 		// stay unavailable unless explicitly named, while event hooks and passive
 		// reminders still run. Keep the channels the child needs: submit_result
 		// (structured delivery) and request_compaction (compact-forewarn).
-		const usesModifiers = agent.tools.some((entry) => entry.startsWith("+") || entry.startsWith("-"));
-		const addMandatory = (set: Set<string>, name: string) => {
+		const tools = normalizeCliToolList(agent.tools);
+		const usesModifiers = tools.some((entry) => entry.startsWith("+") || entry.startsWith("-"));
+		const addDefault = (name: string, required = false) => {
 			if (!usesModifiers) {
-				set.add(name);
+				if (!tools.includes(name)) tools.push(name);
 				return;
 			}
-			if (!set.has(`-${name}`) && !set.has(name)) set.add(`+${name}`);
+			// Pi applies modifiers in order, including repeated entries. Respect the
+			// final explicit choice except when structured delivery requires the tool.
+			const enabled = tools.lastIndexOf(`+${name}`);
+			const disabled = tools.lastIndexOf(`-${name}`);
+			if ((enabled < 0 && disabled < 0) || (required && disabled > enabled)) tools.push(`+${name}`);
 		};
-		const tools = new Set(agent.tools);
 		// Modifier mode leaves extension registration open; namespace patterns belong only in allowlists.
 		for (const name of mcpToolNames(agent.mcp)) {
-			if (!usesModifiers || !name.includes("*")) addMandatory(tools, name);
+			if (!usesModifiers || !name.includes("*")) addDefault(name);
 		}
-		if (agent.output) {
-			tools.delete("-submit_result");
-			addMandatory(tools, "submit_result");
-		}
-		addMandatory(tools, "request_compaction");
-		args.push("--tools", [...tools].join(","));
+		if (agent.output) addDefault("submit_result", true);
+		addDefault("request_compaction");
+		args.push("--tools", tools.join(","));
 	}
 	if (agent.excludeTools) {
-		const exclusions = agent.output ? agent.excludeTools.filter(t => t !== "submit_result") : agent.excludeTools;
+		const exclusions = normalizeCliToolList(agent.excludeTools).filter((name) => !agent.output || name !== "submit_result");
 		// Pi treats only '*' specially. Preserve deny rules rather than widening unrelated access.
 		if (agent.output && exclusions.some(excludesSubmission)) {
 			throw new Error('exclude_tools conflicts with required structured-output tool "submit_result".');
@@ -134,46 +215,33 @@ export function buildSpawn(
 		if (exclusions.length) args.push("--exclude-tools", exclusions.join(","));
 	}
 	// Shared defaults stay internal so bundled paths remain portable across installs.
-	const extensionPaths = new Set<string>([
+	const extensionSources = [
 		compactForewarnPath,
 		responsesWsPath,
 		responsesSearchPath,
 		retryErrorNormalizerPath,
 		reasoningCleanupPath,
-	]);
+	];
 	// Scout stays a lean researcher: List has no practical value under its tool
 	// allowlist, and Tips would still inject passive reminders if loaded.
-	if (agent.name !== "scout") {
-		extensionPaths.add(listExtensionPath);
-		extensionPaths.add(tipsExtensionPath);
-	}
+	if (agent.name !== "scout") extensionSources.push(listExtensionPath, tipsExtensionPath);
 	for (const extension of agent.extensions) {
-		const source = resolveAgentExtension(extension, cwd);
-		// An alias of the bundled guard must not load it before later handlers.
-		if (path.isAbsolute(source)) {
-			try {
-				if (fs.realpathSync.native(source) === deleteGuardPath) continue;
-			} catch { /* Let Pi report an invalid source. */ }
-		}
-		extensionPaths.add(source);
+		extensionSources.push(resolveAgentExtension(extension, working.cwd));
 	}
 	if (agent.mcp.length > 0) {
-		// --no-extensions also disables built-ins. Explicitly restore the MCP
-		// discovery helpers, but use our filtered bridge instead of builtin:mcp.
-		extensionPaths.add("builtin:tool-search");
-		extensionPaths.add("builtin:codemode");
-		extensionPaths.add(childMcpPath);
+		// Pi may load these built-ins after filesystem extensions, but neither
+		// registers a tool_call hook. MCP calls still reach the filtered bridge.
+		args.push("--extension", "builtin:tool-search", "--extension", "builtin:codemode");
+		extensionSources.push(childMcpPath);
 	}
-	if (agent.output) {
-		extensionPaths.add(childExtensionPath);
-	}
-	// Load delete-guard LAST so its tool_call hook inspects final arguments
-	// after any earlier extension rewrites.
-	extensionPaths.delete(deleteGuardPath);
-	extensionPaths.add(deleteGuardPath);
-	for (const extensionPath of extensionPaths) {
-		args.push("--extension", extensionPath);
-	}
+	if (agent.output) extensionSources.push(childExtensionPath);
+	const extensions = await resolveSpawnExtensions(extensionSources, working.cwd, deleteGuardPath);
+	args.push(...extensions.resourceArgs);
+	for (const extensionPath of extensions.paths) args.push("--extension", extensionPath);
+	// The package resolver can yield. Don't write a stale prompt or start in a
+	// replaced directory if this dispatch was superseded during resolution.
+	verify?.();
+	assertCwd();
 
 	// Always reset the selection, including an empty one, rather than inheriting
 	// an ancestor process's selection. Only names, never config secrets, travel.
@@ -196,5 +264,5 @@ export function buildSpawn(
 		fs.writeFileSync(promptFile, promptBody, "utf-8");
 		args.push("--append-system-prompt", promptFile);
 	}
-	return { args, env, model, thinking };
+	return { cwd: working.cwd, assertCwd, args, env, model, thinking };
 }

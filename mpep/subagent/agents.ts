@@ -20,7 +20,7 @@
  *                 defaults. bundled: paths resolve from the MPEP package; bare
  *                 paths from Pi's global agent/extensions; ./ and ../ from the
  *                 dispatch cwd; absolute paths stay unchanged; native npm/git/URL
- *                 sources pass through to Pi. Discovery stays disabled
+ *                 sources are expanded through Pi's package resolver. Discovery stays disabled
  *                 (--no-extensions); each plugin keeps its own guards.
  */
 
@@ -76,6 +76,13 @@ function parseStringList(value: unknown): string[] | undefined {
 		.filter(Boolean);
 }
 
+/** Match Pi's comma splitting for both a frontmatter string and each array item. */
+export function normalizeCliToolList(entries: readonly string[]): string[] {
+	return entries.flatMap((entry) => entry.split(","))
+		.map((entry) => entry.trim())
+		.filter(Boolean);
+}
+
 function loadAgentFile(filePath: string): AgentConfig | undefined {
 	let content: string;
 	try {
@@ -106,11 +113,13 @@ function loadAgentFile(filePath: string): AgentConfig | undefined {
 			? frontmatter.thinking
 			: undefined;
 
+	const tools = parseStringList(frontmatter.tools);
+	const excludeTools = parseStringList(frontmatter.exclude_tools);
 	return {
 		name: frontmatter.name,
 		description: frontmatter.description,
-		tools: parseStringList(frontmatter.tools),
-		excludeTools: parseStringList(frontmatter.exclude_tools),
+		tools: tools && normalizeCliToolList(tools),
+		excludeTools: excludeTools && normalizeCliToolList(excludeTools),
 		model: typeof frontmatter.model === "string" ? frontmatter.model : undefined,
 		thinking,
 		extensions: parseStringList(frontmatter.extensions) ?? [],

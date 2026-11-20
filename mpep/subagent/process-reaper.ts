@@ -1,7 +1,10 @@
-import { type ChildProcess, execFile, execFileSync, spawnSync } from "node:child_process";
+import { type ChildProcess, execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { type WindowsProcessJob } from "./windows-process-job.ts";
+
+export { recoverWindowsProcessTree, type WindowsProcessTree } from "./windows-process-job.ts";
 
 const WINDOWS_ROOT = process.env.SystemRoot || "C:\\Windows";
 const PS_BIN = ["/bin/ps", "/usr/bin/ps"].find((file) => fs.existsSync(file));
@@ -147,23 +150,17 @@ export class OwnedProcessReaper {
 	private readonly known = new Map<number, string>();
 	private ownedGroup: number | undefined;
 	private confirmed = false;
-	private windowsFailure: Error | undefined;
+	private readonly windowsJob: WindowsProcessJob | undefined;
 
-	constructor(child: ChildProcess) {
+	constructor(child: ChildProcess, windowsJob?: WindowsProcessJob) {
 		this.child = child;
+		this.windowsJob = windowsJob;
 		const pid = child.pid;
-		if (pid === undefined) return;
-		if (process.platform === "win32") {
-			const [command, args] = windowsStartIdCommand(pid);
-			execFile(command, args, { timeout: 2_000, windowsHide: true }, (error, out) => {
-				if (!error && !this.rootExited()) this.rootStartId ??= parseWindowsStartId(out);
-			});
-		} else {
-			try {
-				this.rememberRoot(readUnixProcess(pid));
-			} catch {
-				// Try again at the first shutdown snapshot while the child is still owned.
-			}
+		if (pid === undefined || process.platform === "win32") return;
+		try {
+			this.rememberRoot(readUnixProcess(pid));
+		} catch {
+			// Try again at the first shutdown snapshot while the child is still owned.
 		}
 	}
 
@@ -254,15 +251,10 @@ export class OwnedProcessReaper {
 		}
 	}
 
-	private windowsRootGone(): boolean {
-		const pid = this.child.pid!;
-		return this.rootExited() || !pidMayBeAlive(pid);
-	}
-
 	hasConfirmedExit(): boolean {
 		if (this.confirmed || this.child.pid === undefined) return true;
 		try {
-			if (process.platform === "win32") return !this.windowsFailure && this.windowsRootGone();
+			if (process.platform === "win32") return this.windowsJob?.hasConfirmedExit(this.child) ?? false;
 			const { live, unverified } = this.inspectUnix();
 			return live.length === 0 && !unverified;
 		} catch {
@@ -272,6 +264,11 @@ export class OwnedProcessReaper {
 
 	async stop(): Promise<void> {
 		if (this.hasConfirmedExit()) return;
+		if (this.windowsJob) {
+			await this.windowsJob.stop(this.child);
+			this.confirmed = true;
+			return;
+		}
 		if (process.platform !== "win32") {
 			try {
 				const leader = this.inspectUnix().live.find((row) => row.pid === this.child.pid);
@@ -291,47 +288,13 @@ export class OwnedProcessReaper {
 		this.force();
 	}
 
-	private forceWindows(pid: number): void {
-		if (this.windowsRootGone()) {
-			// A failed /T can leave descendants after the leader has gone. Retain
-			// that failure; a close event cannot turn it into successful cleanup.
-			if (this.windowsFailure) throw this.windowsFailure;
-			return;
-		}
-		try {
-			const startId = readProcessStartId(pid);
-			if (!startId) throw new Error(`Cannot verify Windows child PID ${pid} before taskkill`);
-			if (this.rootStartId && startId !== this.rootStartId) {
-				if (this.windowsFailure) throw this.windowsFailure;
-				return; // The original child exited; never target the recycled PID.
-			}
-			this.rootStartId ??= startId;
-			const result = spawnSync(path.join(WINDOWS_ROOT, "System32", "taskkill.exe"), ["/pid", String(pid), "/T", "/F"], {
-				encoding: "utf8", timeout: 3_000, windowsHide: true,
-			});
-			if (result.error || result.status !== 0) {
-				const detail = result.error?.message || result.stderr?.trim() || result.stdout?.trim() || `status ${result.status}, signal ${result.signal}`;
-				throw new Error(`taskkill failed for PID ${pid}: ${detail}`);
-			}
-			// Node cannot emit 'exit' during a synchronous stop; verify with the OS.
-			const deadline = performance.now() + FORCE_EXIT_MS;
-			while (!this.windowsRootGone()) {
-				if (performance.now() >= deadline) throw new Error(`taskkill succeeded but PID ${pid} has not exited`);
-				Atomics.wait(syncWait, 0, 0, PROCESS_POLL_MS);
-			}
-			this.windowsFailure = undefined;
-		} catch (error) {
-			this.windowsFailure = error instanceof Error ? error : new Error(String(error));
-			throw this.windowsFailure;
-		}
-	}
-
 	/** Force and confirm exit with a bounded wait, including during parent exit. */
 	force(): void {
 		const pid = this.child.pid;
 		if (this.confirmed || pid === undefined) return;
 		if (process.platform === "win32") {
-			this.forceWindows(pid);
+			if (!this.windowsJob) throw new Error("Cannot verify an uncontained Windows RPC process");
+			this.windowsJob.force(this.child);
 		} else {
 			const deadline = performance.now() + FORCE_EXIT_MS;
 			let signalError: unknown;

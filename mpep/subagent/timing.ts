@@ -15,7 +15,8 @@ export function startRunTiming(timing: RunTiming, now = Date.now()): void {
 /** Idempotent: keeping, reading, or shutting down a finished instance must not extend its run. */
 export function finishRunTiming(timing: RunTiming, now = Date.now()): void {
 	if (timing.runStartedAt !== undefined && timing.runEndedAt === undefined) {
-		timing.runEndedAt = now;
+		// Wall clocks can move backward while a run is in progress.
+		timing.runEndedAt = Math.max(now, timing.runStartedAt);
 	}
 }
 

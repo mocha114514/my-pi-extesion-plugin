@@ -27,7 +27,9 @@ import { type ChildProcess, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { OwnedProcessReaper } from "./process-reaper.ts";
+import { setTimeout as delay } from "node:timers/promises";
+import { getSelfStartId, OwnedProcessReaper } from "./process-reaper.ts";
+import { WindowsProcessJob, type WindowsProcessTree } from "./windows-process-job.ts";
 
 export { getSelfStartId, isProcessInstanceAlive, readProcessStartId } from "./process-reaper.ts";
 
@@ -39,6 +41,7 @@ const PROMPT_FIRST_PROBE_MS = 30_000;
 const PROMPT_PROBE_INTERVAL_MS = 5_000;
 const PROMPT_IDLE_TIMEOUT_MS = 120_000;
 const STATE_TIMEOUT_MS = 5_000;
+const WINDOWS_JOB_READY = "windows-job-ready";
 const MAX_PROMPT_PROBE_FAILURES = 3;
 
 /** A negative response from Pi, not a broken connection. */
@@ -96,7 +99,10 @@ export function getPiInvocation(extraArgs: string[]): { command: string; args: s
 		return { command: process.execPath, args: [currentScript, ...extraArgs] };
 	}
 	if (process.platform === "win32") {
-		return { command: "cmd.exe", args: ["/d", "/s", "/c", "pi", ...extraArgs] };
+		return {
+			command: path.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe"),
+			args: ["/d", "/s", "/c", "pi", ...extraArgs],
+		};
 	}
 	return { command: "pi", args: extraArgs };
 }
@@ -117,13 +123,18 @@ function resolveChildAgentDir(override: string | undefined): string {
 }
 
 interface SpawnObserver {
-	beforeSpawn(): void;
-	afterSpawn(pid: number | undefined): void;
+	/** Persist the tree before launch; return its lease-owned receipt stem on Windows. */
+	beforeSpawn(tree?: WindowsProcessTree): string | void;
+	afterSpawn(pid: number): void;
+	/** No OS child was created, unlike a spawned process whose status is unknown. */
+	spawnFailed(): void;
 }
 
 export class RpcSubprocess {
 	private proc: ChildProcess | null = null;
 	private spawnObserver: SpawnObserver | undefined;
+	private startup: AbortController | undefined;
+	private windowsJob: WindowsProcessJob | undefined;
 	private buffer = "";
 	private bufferScanOffset = 0;
 	private stdoutDecoder = new StringDecoder("utf-8");
@@ -143,14 +154,16 @@ export class RpcSubprocess {
 	private readonly cwd: string;
 	private readonly args: string[];
 	private readonly env: Record<string, string> | undefined;
+	private readonly assertCwd?: () => void;
 
 	/** True while RPC is usable; use hasConfirmedExit() for OS process state. */
 	alive = false;
 
-	constructor(cwd: string, args: string[], env?: Record<string, string>) {
+	constructor(cwd: string, args: string[], env?: Record<string, string>, assertCwd?: () => void) {
 		this.cwd = cwd;
 		this.args = args;
 		this.env = env;
+		this.assertCwd = assertCwd;
 	}
 
 	onEvent(listener: (event: RpcEvent) => void): () => void {
@@ -183,25 +196,65 @@ export class RpcSubprocess {
 		this.spawnObserver = observer;
 	}
 
-	async start(): Promise<void> {
-		if (this.proc || this.stopping) throw new Error("pi RPC client has already been started or is stopping");
+	async start(signal?: AbortSignal): Promise<void> {
+		if (this.proc || this.startup || this.stopping) throw new Error("pi RPC client has already been started or is stopping");
+		signal?.throwIfAborted();
+		const startup = this.startup = new AbortController();
+		const cancelled = signal ? AbortSignal.any([signal, startup.signal]) : startup.signal;
+		try {
+			const proc = this.spawnProcess(cancelled);
+			await this.handshake(proc, cancelled);
+		} catch (error) {
+			const failure = cancelled.aborted ? cancelled.reason : error;
+			if (this.proc) {
+				try {
+					await this.stopAndConfirm();
+				} catch (cleanupError) {
+					throw new AggregateError([failure, cleanupError], `pi RPC startup and cleanup failed: ${String(cleanupError)}`);
+				}
+			}
+			throw failure;
+		} finally {
+			this.startup = undefined;
+		}
+	}
+
+	private spawnProcess(signal: AbortSignal): ChildProcess {
 		const invocation = getPiInvocation(this.args);
-		const childEnv: NodeJS.ProcessEnv = {
+		const env: NodeJS.ProcessEnv = {
 			...process.env,
 			...this.env,
 			PI_CODING_AGENT_DIR: resolveChildAgentDir(this.env?.PI_CODING_AGENT_DIR),
 		};
-		this.spawnObserver?.beforeSpawn();
-		const proc = spawn(invocation.command, invocation.args, {
-			cwd: this.cwd,
-			shell: false,
-			stdio: ["pipe", "pipe", "pipe"],
-			env: childEnv,
-			// Isolate the POSIX session so confirmed group members can be tracked.
-			detached: process.platform !== "win32",
-		});
+		const windows = this.windowsJob = process.platform === "win32" ? new WindowsProcessJob() : undefined;
+		const spec = windows ? windows.invocation(invocation.command, invocation.args, getSelfStartId() ?? "", env) : { ...invocation, env };
+		const receipt = this.spawnObserver?.beforeSpawn(windows?.identity);
+		let proc: ChildProcess;
+		try {
+			windows?.setReceipt(receipt, spec.env);
+			signal.throwIfAborted();
+			this.assertCwd?.();
+			proc = spawn(spec.command, spec.args, {
+				cwd: this.cwd,
+				shell: false,
+				stdio: ["pipe", "pipe", "pipe"],
+				env: spec.env,
+				windowsHide: true,
+				// Isolate the POSIX session so confirmed group members can be tracked.
+				detached: process.platform !== "win32",
+			});
+		} catch (error) {
+			// spawn() can throw synchronously (e.g. invalid cwd); clear the
+			// starting writer journal before any caller can begin lease recovery.
+			try {
+				this.spawnObserver?.spawnFailed();
+			} catch (journalError) {
+				throw new AggregateError([error, journalError], "pi RPC spawn and writer journal update failed");
+			}
+			throw error;
+		}
 		this.proc = proc;
-		this.reaper = new OwnedProcessReaper(proc);
+		this.reaper = new OwnedProcessReaper(proc, windows);
 		this.alive = true;
 
 		proc.stdout?.on("data", (chunk: Buffer) => this.handleData(this.stdoutDecoder.write(chunk)));
@@ -217,40 +270,43 @@ export class RpcSubprocess {
 		proc.on("error", (cause) => {
 			this.handleClose(null, new RpcTransportError(`pi RPC process error: ${cause.message}`, { cause }));
 		});
-		proc.on("close", (code) => this.handleClose(code));
+		proc.on("close", (code) => this.handleClose(windows ? windows.reportExitCode(code) : code));
 
-		try {
-			this.spawnObserver?.afterSpawn(proc.pid);
-		} catch (error) {
-			// A child with an unpublished writer identity must not be used.
-			await this.stopAndConfirm();
-			throw error;
+		// Install the error listeners first: a failed spawn can report ENOENT on
+		// the next tick even after returning a child with no PID.
+		if (proc.pid === undefined) this.spawnObserver?.spawnFailed();
+		else this.spawnObserver?.afterSpawn(proc.pid);
+		return proc;
+	}
+
+	private async handshake(proc: ChildProcess, signal: AbortSignal): Promise<void> {
+		if (this.windowsJob && proc.pid !== undefined) {
+			const ready = new Promise((resolve, reject) => {
+				this.pending.set(WINDOWS_JOB_READY, { command: WINDOWS_JOB_READY, resolve, reject });
+			});
+			await this.boundRequest(WINDOWS_JOB_READY, ready, 15_000, false, signal);
+			signal.throwIfAborted();
+			if (!this.alive) throw new RpcTransportError("Windows RPC supervisor closed during startup");
+			this.windowsJob.authorize(proc);
 		}
-
-		// Wait until the RPC loop answers BEFORE unref'ing handles, so a headless
-		// parent with no other active handles cannot exit mid-handshake. Each
-		// attempt is bounded by a real timer so a stalled child cannot hang forever.
+		// Keep handles referenced until a real RPC reply. A headless host must
+		// not exit mid-handshake, but a resident child must not hold it open later.
 		const deadline = Date.now() + 60_000;
 		for (;;) {
 			try {
-				await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS, false);
+				await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS, false, signal);
+				signal.throwIfAborted();
 				if (!this.alive) throw new RpcTransportError("pi RPC connection closed during startup");
-				this.reaper.capture();
-				// The child must not hold the parent's event loop open after startup:
-				// in print mode the main process exits right after the run even when an
-				// instance is kept resident. Exit handlers still reap children.
+				this.reaper?.capture();
 				proc.unref();
 				for (const stream of [proc.stdin, proc.stdout, proc.stderr]) {
 					(stream as unknown as { unref?: () => void } | null)?.unref?.();
 				}
 				return;
 			} catch (error) {
-				if (!this.alive) throw new Error(`pi RPC process exited during startup. ${this.stderrText()}`);
-				if (Date.now() > deadline) {
-					this.kill();
-					throw error;
-				}
-				await new Promise((resolve) => setTimeout(resolve, 250));
+				signal.throwIfAborted();
+				if (!this.alive || Date.now() >= deadline) throw error;
+				await delay(250, undefined, { signal });
 			}
 		}
 	}
@@ -303,6 +359,13 @@ export class RpcSubprocess {
 	}
 
 	private handleLine(line: string): void {
+		if (line === this.windowsJob?.readyLine) {
+			const ready = this.pending.get(WINDOWS_JOB_READY);
+			this.pending.delete(WINDOWS_JOB_READY);
+			ready?.resolve(undefined);
+			return;
+		}
+		if (this.windowsJob?.recordExitLine(line)) return;
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(line);
@@ -410,8 +473,12 @@ export class RpcSubprocess {
 
 	/** A timed-out or abandoned probe never leaves a pending request behind. */
 	private sendWithTimeout(command: Record<string, unknown>, ms: number, unrefTimer = true, signal?: AbortSignal): Promise<unknown> {
+		if (signal?.aborted) return Promise.reject(signal.reason);
 		const { id, promise } = this.sendInternal(command);
-		if (!id) return promise;
+		return id ? this.boundRequest(id, promise, ms, unrefTimer, signal) : promise;
+	}
+
+	private boundRequest(id: string, promise: Promise<unknown>, ms: number, unrefTimer: boolean, signal?: AbortSignal): Promise<unknown> {
 		const timer = setTimeout(() => {
 			this.failRequest(id, new RpcTransportError(`RPC command timed out after ${ms}ms`));
 		}, ms);
@@ -507,6 +574,7 @@ export class RpcSubprocess {
 				() => { this.stopFailure = undefined; },
 				(error: unknown) => { throw this.recordStopFailure(error); },
 			).finally(() => { this.stopping = undefined; });
+			this.startup?.abort(new RpcTransportError("pi RPC startup was stopped"));
 			this.handleClose(null);
 		}
 		return this.stopping;
@@ -526,6 +594,7 @@ export class RpcSubprocess {
 	/** Force and confirm during shutdown. Returns an Error on failure, without
 	 * throwing through legacy exit callbacks; the error is also in stderrText(). */
 	killSync(): Error | undefined {
+		this.startup?.abort(new RpcTransportError("pi RPC startup was stopped"));
 		try {
 			this.reaper?.force();
 			this.stopFailure = undefined;

@@ -55,13 +55,19 @@ function words(name: string): string {
 	return name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/power_shell/gi, "powershell").toLowerCase();
 }
 
-function dialectFrom(name: string): ShellDialect | undefined {
-	const parts = words(name).split(/[^a-z0-9]+/);
+function spellings(name: string): string[] {
+	// Camel-case splitting adds evidence, but must not erase literal case-insensitive
+	// names such as `unLink`, `delete_fIle`, or `pWsh`.
+	return [name.toLowerCase(), words(name)];
+}
+
+function dialectsFrom(name: string): ShellDialect[] {
+	const parts = spellings(name).flatMap((spelling) => spelling.split(/[^a-z0-9]+/));
 	const dialects: ShellDialect[] = [];
 	if (parts.some((part) => part === "powershell" || part === "pwsh")) dialects.push("powershell");
 	if (parts.includes("cmd")) dialects.push("cmd");
 	if (parts.some((part) => ["bash", "sh", "zsh", "dash", "ksh"].includes(part))) dialects.push("posix");
-	return dialects.length === 1 ? dialects[0] : undefined;
+	return dialects;
 }
 
 function rawToolPart(label: string): string {
@@ -101,9 +107,9 @@ function toolIdentity(toolName: string, aliases: readonly string[], info?: ToolM
 
 	const unambiguous = !mcp || (!hashed && (hasNamespace || segments.length === 2));
 	const trusted = originals.length ? originals : unambiguous ? [exposed] : [];
-	const dialects = new Set(trusted.map(dialectFrom).filter((dialect) => dialect !== undefined));
+	const dialects = new Set(trusted.flatMap(dialectsFrom));
 	// Descriptions and schema text only contribute positive evidence, never a narrower dialect or a veto.
-	const hints = [...originals, exposed, ...(described ? [described[1]] : [])].map(words);
+	const hints = [...originals, exposed, ...(described ? [described[1]] : [])].flatMap(spellings);
 	const schema = record(record(info?.parameters)?.properties);
 	const describedFields = Object.entries(mcp ? schema ?? {} : {}).flatMap(([name, value]) => {
 		const detail = record(value)?.description;

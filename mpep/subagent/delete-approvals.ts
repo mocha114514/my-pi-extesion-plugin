@@ -50,14 +50,26 @@ export interface DeleteApprovalRun {
 	close(reason: string): void;
 }
 
+interface LiveToolCall {
+	parentId: string | undefined;
+	children: Set<string>;
+}
+
 interface RunState {
 	caller: DeleteApprovalCaller;
 	active: boolean;
+	segmentActive: boolean;
+	toolCalls: Map<string, LiveToolCall>;
+	retiredToolCalls: Map<string, number>;
 	seenToolCalls: Set<string>;
+	pendingByToolCall: Map<string, PendingEntry>;
 	detach: Array<() => void>;
 }
 
 interface PendingEntry {
+	// Index keys are internal; the tool exposes data in its list result.
+	readonly requestId: string;
+	readonly toolCallId: string;
 	data: PendingDeleteApproval;
 	run: RunState;
 	respond: RpcUIResponder;
@@ -66,6 +78,10 @@ interface PendingEntry {
 const MAX_CONTEXT_PENDING = 16;
 const MAX_FIELD_PREVIEW_CHARS = 120;
 const MAX_COMMAND_PREVIEW_CHARS = 200;
+// Briefly quarantine IDs against late starts across segments. Expiry or eviction
+// never grants authority by itself: a select still needs a live RPC-observed start.
+const RETIRED_TOOL_CALL_MS = 5_000;
+const MAX_RETIRED_TOOL_CALLS = 512;
 const INACTIVE_TOOL_DENIAL = JSON.stringify({
 	decision: "deny",
 	reason: "Supervisor tool subagent_delete_approval is not active in the parent session; deletion cannot be approved.",
@@ -80,7 +96,7 @@ function truncatePreview(text: string, max = MAX_FIELD_PREVIEW_CHARS): string {
 
 export class DeleteApprovalBroker {
 	private pending = new Map<string, PendingEntry>();
-	private runs = new Set<RunState>();
+	private runs = new Map<ApprovalClient, RunState>();
 	private readonly queueNotice: (content: string) => void;
 	private readonly isApprovalToolAvailable: () => boolean;
 
@@ -92,23 +108,36 @@ export class DeleteApprovalBroker {
 	openRun(caller: DeleteApprovalCaller): DeleteApprovalRun {
 		// A resident process may be reused, but an earlier run's authority cannot.
 		this.closeClient(caller.client, "Child run was replaced.");
-		const run: RunState = { caller, active: true, seenToolCalls: new Set(), detach: [] };
-		this.runs.add(run);
+		const run: RunState = {
+			caller,
+			active: true,
+			segmentActive: false,
+			toolCalls: new Map(),
+			retiredToolCalls: new Map(),
+			seenToolCalls: new Set(),
+			pendingByToolCall: new Map(),
+			detach: [],
+		};
+		this.runs.set(caller.client, run);
 		run.detach.push(caller.client.onUIRequest((message, respond) => {
 			if (message.method === "notify" && typeof message.message === "string" &&
 				message.message.startsWith(DELETE_CANCEL_PREFIX)) {
-				this.cancelPending(run, "Child cancelled its deletion request.", message.message.slice(DELETE_CANCEL_PREFIX.length));
+				const toolCallId = message.message.slice(DELETE_CANCEL_PREFIX.length);
+				if (toolCallId) this.retireToolCall(run, toolCallId);
 				return true; // notify is fire-and-forget, not another dialog.
 			}
 			if (message.method !== "select" || typeof message.title !== "string" ||
 				!message.title.startsWith(DELETE_APPROVAL_PREFIX)) return false;
 
 			const request = decodeDeleteRequest(message.title);
-			// Reject malformed envelopes and replayed tool calls; never infer approval.
+			// The envelope can corroborate the immediate parent, but cannot invent
+			// lineage. In particular, an unknown call is not a top-level call.
 			if (!request || !this.isLive(run) || run.seenToolCalls.has(request.toolCallId) ||
 				!Array.isArray(message.options) || message.options.length !== 2 ||
 				message.options[0] !== "deny" || message.options[1] !== "approve" ||
 				message.timeout !== undefined) return false;
+			const call = run.toolCalls.get(request.toolCallId);
+			if (!call || call.parentId !== request.parentToolCallId) return false;
 
 			// Consume this tool call even when no approval channel is available. Turning
 			// the tool back on must not allow this already-denied call to be replayed.
@@ -119,7 +148,9 @@ export class DeleteApprovalBroker {
 			}
 
 			const requestId = randomUUID();
-			this.pending.set(requestId, {
+			const entry: PendingEntry = {
+				requestId,
+				toolCallId: request.toolCallId,
 				data: {
 					requestId,
 					instanceId: caller.instanceId,
@@ -129,7 +160,9 @@ export class DeleteApprovalBroker {
 				},
 				run,
 				respond,
-			});
+			};
+			this.pending.set(requestId, entry);
+			run.pendingByToolCall.set(request.toolCallId, entry);
 			caller.onPending?.();
 			// Register BEFORE waking the main agent, including during compaction.
 			// The transient context projection below always supplies the summary.
@@ -145,41 +178,49 @@ export class DeleteApprovalBroker {
 			return true;
 		}));
 		run.detach.push(caller.client.onEvent((event) => {
-			if (event.type === "tool_execution_end" && typeof event.toolCallId === "string") {
-				this.cancelPending(run, "Child tool call ended.", event.toolCallId);
-			} else if (event.type === "agent_end") {
-				this.cancelPending(run, "Child agent segment ended.");
+			if (event.type === "agent_start") {
+				this.endSegment(run);
+				run.segmentActive = true;
+			} else if (event.type === "agent_end" || event.type === "agent_settled") {
+				this.endSegment(run);
+			} else if (typeof event.toolCallId === "string" && event.toolCallId) {
+				if (event.type === "tool_execution_start") {
+					this.startToolCall(run, event.toolCallId, event.parentToolCallId);
+				} else if (event.type === "tool_execution_end") {
+					this.retireToolCall(run, event.toolCallId);
+				}
 			}
 		}));
 		run.detach.push(caller.client.onExit(() => this.closeRun(run, "Child process exited.")));
 		return {
 			hasPending: () => {
-				// The parent calls this from its live child polling loop even when no model
-				// call is happening. Pi does not emit an active-tools change event.
-				this.reconcilePending();
-				return [...this.pending.values()].some(entry => entry.run === run);
+				// Each polling loop only reconciles its own pending owner. Pi does not
+				// emit an active-tools change event, so nonempty polls check it here.
+				this.reconcilePending(run);
+				return run.pendingByToolCall.size !== 0;
 			},
 			close: (reason) => this.closeRun(run, reason),
 		};
 	}
 
 	list(requestId?: string): PendingDeleteApproval[] {
-		this.reconcilePending();
-		if (requestId === undefined) return [...this.pending.values()].map(entry => entry.data);
-		const entry = this.pending.get(requestId);
+		if (requestId === undefined) {
+			this.reconcilePending();
+			return [...this.pending.values()].map(entry => entry.data);
+		}
+		const entry = this.currentPending(requestId);
 		return entry ? [entry.data] : [];
 	}
 
 	decide(requestId: string, decision: DeleteApprovalDecision["decision"], reason: string): PendingDeleteApproval {
-		this.reconcilePending();
 		if ((decision !== "approve" && decision !== "deny") || !reason.trim()) {
 			throw new Error("Deletion decisions require approve/deny and a non-empty reason.");
 		}
-		const entry = this.pending.get(requestId);
+		const entry = this.currentPending(requestId);
 		if (!entry || !this.isLive(entry.run)) throw new Error(`Unknown or retired deletion request: ${requestId}`);
 		// Consume before touching the transport: retries, duplicate decisions and
 		// a failed write cannot reuse a grant or redirect it onto a different run.
-		this.pending.delete(requestId);
+		this.removePending(entry);
 		if (!entry.respond({ value: JSON.stringify({ decision, reason } satisfies DeleteApprovalDecision) })) {
 			throw new Error(`Deletion request ${requestId} is no longer reachable; no approval was delivered.`);
 		}
@@ -187,49 +228,126 @@ export class DeleteApprovalBroker {
 	}
 
 	closeClient(client: ApprovalClient, reason: string): void {
-		for (const run of this.runs) {
-			if (run.caller.client === client) this.closeRun(run, reason);
-		}
+		const run = this.runs.get(client);
+		if (run) this.closeRun(run, reason);
 	}
 
 	closeAll(reason: string): void {
-		for (const run of this.runs) this.closeRun(run, reason);
+		for (const run of this.runs.values()) this.closeRun(run, reason);
 	}
 
 	private isLive(run: RunState): boolean {
 		return run.active && run.caller.client.alive && run.caller.isCurrent();
 	}
 
-	private reconcilePending(): void {
-		for (const run of this.runs) {
-			if (!this.isLive(run)) this.closeRun(run, "Child run is no longer current.");
+	private currentPending(requestId: string): PendingEntry | undefined {
+		const entry = this.pending.get(requestId);
+		if (!entry) return;
+		this.reconcilePending(entry.run);
+		return this.pending.get(requestId);
+	}
+
+	private reconcilePending(run?: RunState): void {
+		if (run) {
+			if (run.pendingByToolCall.size === 0) return;
+			if (!this.isLive(run)) {
+				this.closeRun(run, "Child run is no longer current.");
+				return;
+			}
+		} else {
+			if (this.pending.size === 0) return;
+			const owners = new Set<RunState>();
+			for (const entry of this.pending.values()) owners.add(entry.run);
+			for (const owner of owners) {
+				if (!this.isLive(owner)) this.closeRun(owner, "Child run is no longer current.");
+			}
 		}
 		if (this.pending.size === 0 || this.isApprovalToolAvailable()) return;
-		for (const [id, entry] of this.pending) {
-			// Retire before responding, exactly as with a supervisor decision. Keep the
-			// run's seen tool-call ID so a replay cannot acquire a fresh request ID.
-			this.pending.delete(id);
-			entry.respond({ value: INACTIVE_TOOL_DENIAL });
+		// Unavailability is session-wide. Consume all pending requests before any
+		// reply, preserving their seen IDs so re-enabling cannot reopen them.
+		const entries = [...this.pending.values()];
+		for (const entry of entries) this.removePending(entry);
+		for (const entry of entries) entry.respond({ value: INACTIVE_TOOL_DENIAL });
+	}
+
+	private removePending(entry: PendingEntry): void {
+		this.pending.delete(entry.requestId);
+		entry.run.pendingByToolCall.delete(entry.toolCallId);
+	}
+
+	private startToolCall(run: RunState, toolCallId: string, parent: unknown): void {
+		const now = performance.now();
+		this.pruneRetiredCalls(run, now);
+		const parentCall = typeof parent === "string" ? run.toolCalls.get(parent) : undefined;
+		// Pi emits starts before the tool_call hook (and therefore before its RPC
+		// select), with an explicit parentToolCallId for ctx.executeTool(). Require
+		// a live parent chain; never reconstruct it from an ID's spelling.
+		if (!run.segmentActive || run.toolCalls.has(toolCallId) || run.retiredToolCalls.has(toolCallId) ||
+			run.seenToolCalls.has(toolCallId) || (parent !== undefined && !parentCall)) {
+			this.retireToolCall(run, toolCallId);
+			return;
+		}
+		run.toolCalls.set(toolCallId, { parentId: typeof parent === "string" ? parent : undefined, children: new Set() });
+		parentCall?.children.add(toolCallId);
+	}
+
+	private retireToolCall(run: RunState, toolCallId: string): void {
+		const parentId = run.toolCalls.get(toolCallId)?.parentId;
+		if (parentId !== undefined) run.toolCalls.get(parentId)?.children.delete(toolCallId);
+		const now = performance.now();
+		const stack = [toolCallId];
+		const cancelled: PendingEntry[] = [];
+		// Removing a subtree invalidates every descendant, even if its execution
+		// is detached and Pi has not sent that descendant's own end yet.
+		while (stack.length > 0) {
+			const id = stack.pop()!;
+			const call = run.toolCalls.get(id);
+			if (call) for (const child of call.children) stack.push(child);
+			run.toolCalls.delete(id);
+			this.markRetired(run, id, now);
+			const entry = run.pendingByToolCall.get(id);
+			if (entry) {
+				this.removePending(entry);
+				cancelled.push(entry);
+			}
+		}
+		this.pruneRetiredCalls(run, now);
+		for (const entry of cancelled) entry.respond({ cancelled: true });
+	}
+
+	private markRetired(run: RunState, toolCallId: string, now: number): void {
+		// Refresh insertion order along with expiry so pruning only visits the
+		// oldest entries. These are markers, not an approval deadline.
+		run.retiredToolCalls.delete(toolCallId);
+		run.retiredToolCalls.set(toolCallId, now + RETIRED_TOOL_CALL_MS);
+	}
+
+	private pruneRetiredCalls(run: RunState, now: number): void {
+		for (const [id, expiresAt] of run.retiredToolCalls) {
+			if (expiresAt > now && run.retiredToolCalls.size <= MAX_RETIRED_TOOL_CALLS) break;
+			run.retiredToolCalls.delete(id);
 		}
 	}
 
-	private cancelPending(run: RunState, _reason: string, toolCallId?: string): void {
-		for (const [id, entry] of this.pending) {
-			if (entry.run !== run) continue;
-			if (toolCallId !== undefined &&
-				entry.data.request.toolCallId !== toolCallId &&
-				entry.data.request.parentToolCallId !== toolCallId) continue;
-			this.pending.delete(id);
-			entry.respond({ cancelled: true });
-		}
+	private endSegment(run: RunState): void {
+		run.segmentActive = false;
+		const now = performance.now();
+		for (const id of run.toolCalls.keys()) this.markRetired(run, id, now);
+		run.toolCalls.clear();
+		this.pruneRetiredCalls(run, now);
+		const entries = [...run.pendingByToolCall.values()];
+		for (const entry of entries) this.removePending(entry);
+		for (const entry of entries) entry.respond({ cancelled: true });
 	}
 
-	private closeRun(run: RunState, reason: string): void {
+	private closeRun(run: RunState, _reason: string): void {
 		if (!run.active) return;
 		run.active = false;
-		this.cancelPending(run, reason);
+		this.runs.delete(run.caller.client);
 		for (const detach of run.detach) detach();
-		this.runs.delete(run);
+		this.endSegment(run);
+		run.retiredToolCalls.clear();
+		run.seenToolCalls.clear();
 	}
 }
 
