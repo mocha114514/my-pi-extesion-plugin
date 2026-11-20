@@ -1,20 +1,9 @@
-/**
- * TUI visual indicators for relay-mode:
- *   1. Footer status badge (`updateRelayStatusBar`) reporting live worker state.
- *   2. Editor bottom-right border button (`createRelayBorderBadge`) displaying
- *      `relay mode` in muted gray when inactive and a multi-color breathing
- *      glow (randomly rotating to a fresh color at each dark trough) when
- *      active, opening the interactive settings modal on click.
- */
-
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 import { createEditorBorder, type EditorBorderHandle } from "../shared/editor-border.ts";
-import { formatCompactDuration } from "../shared/duration.ts";
-import { t } from "../shared/i18n/index.ts";
-import type { WorkerSnapshot } from "./worker/index.ts";
+import { createRelayRosterHover } from "./roster-hover.ts";
+import type { RelayRosterRow } from "./roster-types.ts";
 
-const STATUS_KEY = "relay-mode";
 const BORDER_WIDGET_KEY = "mpep-relay-mode-border";
 const LABEL_TEXT = "relay mode";
 const BREATH_TICK_MS = 100;
@@ -99,6 +88,7 @@ export class BreathingColorController {
 export interface RelayBorderBadgeOptions {
 	isActive(): boolean;
 	isPanelOpen(): boolean;
+	readRoster(): readonly RelayRosterRow[];
 	onClick(): void;
 }
 
@@ -122,6 +112,7 @@ export function createRelayBorderBadge(
 
 	let tui: TUI | undefined;
 	let border: EditorBorderHandle | undefined;
+	let hover: ReturnType<typeof createRelayRosterHover>;
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let disposed = false;
 	const breather = new BreathingColorController();
@@ -158,20 +149,32 @@ export function createRelayBorderBadge(
 	};
 
 	ctx.ui.setWidget(BORDER_WIDGET_KEY, (host) => {
-		tui = host;
+		hover?.dispose();
 		border?.dispose();
-		border = createEditorBorder(host, {
+		tui = host;
+		const mountedBorder = createEditorBorder(host, {
 			position: "bottom-right",
 			label: renderLabel,
 			onClick: () => {
 				if (!disposed) options.onClick();
 			},
 		});
-		border.sync();
+		border = mountedBorder;
+		const mountedHover = createRelayRosterHover(host, {
+			label: LABEL_TEXT,
+			getAnchor: () => mountedBorder.getAnchor(),
+			isActive: () => options.isActive(),
+			isPanelOpen: () => options.isPanelOpen(),
+			readRoster: () => options.readRoster(),
+			theme: () => ctx.ui.theme,
+		});
+		hover = mountedHover;
+		mountedBorder.sync();
 		syncTimer();
 		return {
 			render: () => {
-				border?.sync();
+				mountedBorder.sync();
+				mountedHover?.sync();
 				return [];
 			},
 			invalidate() {},
@@ -182,6 +185,7 @@ export function createRelayBorderBadge(
 		sync() {
 			if (disposed) return;
 			border?.sync();
+			hover?.sync();
 			syncTimer();
 			tui?.requestRender();
 		},
@@ -194,74 +198,10 @@ export function createRelayBorderBadge(
 			stopTimer();
 			border?.dispose();
 			border = undefined;
+			hover?.dispose();
+			hover = undefined;
 			tui = undefined;
 			ctx.ui.setWidget(BORDER_WIDGET_KEY, undefined);
 		},
 	};
-}
-
-/** Strip ANSI escape codes and control chars so worker tool names/paths cannot spoof TUI styling. */
-function sanitizeTerminalText(text: string): string {
-	return text
-		.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
-		.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-		.replace(/[\x00-\x1f\x7f\x80-\x9f]/g, " ")
-		.replace(/\s+/g, " ")
-		.trim();
-}
-
-export function updateRelayStatusBar(ctx: ExtensionContext | undefined, snapshot: WorkerSnapshot | undefined): void {
-	if (!ctx?.hasUI || ctx.mode !== "tui") return;
-	if (!snapshot) {
-		ctx.ui.setStatus(STATUS_KEY, undefined);
-		return;
-	}
-
-	const theme = ctx.ui.theme;
-	// An idle branch can retain a prior turn error. Show maintenance in either case,
-	// but keep genuine activity and process failures (such as a crash) visible.
-	if ((snapshot.status === "idle" || snapshot.status === "error") && snapshot.navigation) {
-		const pending = snapshot.navigation === "pending";
-		const badge = pending
-			? theme.fg("accent", t("relay.status.navigating"))
-			: theme.fg("warning", t("relay.status.navigationUnknown"));
-		ctx.ui.setStatus(STATUS_KEY, badge);
-		return;
-	}
-
-	const elapsed = snapshot.runStartedAt
-		? ` ${formatCompactDuration(Math.max(0, (Date.now() - snapshot.runStartedAt) / 1000))}`
-		: "";
-
-	let badge: string;
-	switch (snapshot.status) {
-		case "starting":
-			badge = theme.fg("dim", t("relay.status.starting"));
-			break;
-		case "idle":
-			badge = theme.fg("dim", t("relay.status.idle"));
-			break;
-		case "running": {
-			const cleanTool = snapshot.activeTool ? sanitizeTerminalText(snapshot.activeTool) : "";
-			const tool = cleanTool ? ` ${cleanTool}` : "";
-			badge = theme.fg("success", `${t("relay.status.running")}${tool}${elapsed}`);
-			break;
-		}
-		case "retrying":
-			badge = theme.fg("warning", t("relay.status.retrying", { attempt: snapshot.retryAttempt ?? 1 }));
-			break;
-		case "compacting":
-			badge = theme.fg("accent", t("relay.status.compacting"));
-			break;
-		case "waiting_approval":
-			badge = theme.fg("warning", t("relay.status.waitingApproval"));
-			break;
-		case "stalled":
-		case "error":
-		case "crashed":
-			badge = theme.fg("error", t("relay.status.abnormal", { status: snapshot.status }));
-			break;
-	}
-
-	ctx.ui.setStatus(STATUS_KEY, badge);
 }

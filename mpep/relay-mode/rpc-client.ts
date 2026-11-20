@@ -10,8 +10,10 @@
 import { type ChildProcess, execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { homedir } from "node:os";
+import { getPackageDir } from "@earendil-works/pi-coding-agent";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { isPidAlive } from "./worker/types.ts";
 
 function anchorAgentDir(raw: string): string {
 	const home = homedir();
@@ -52,10 +54,15 @@ export function getPiInvocation(extraArgs: string[]): { command: string; args: s
 	if (currentScript && fs.existsSync(currentScript)) {
 		return { command: process.execPath, args: [currentScript, ...extraArgs] };
 	}
-	if (process.platform === "win32") {
-		return { command: "cmd.exe", args: ["/d", "/s", "/c", "pi", ...extraArgs] };
+	// A shell shim (notably `cmd /c pi`) owns a different PID from the writer.
+	// Resolve the installed CLI's bin entry rather than publishing the shim PID.
+	const root = getPackageDir();
+	const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+	const bin = typeof manifest.bin === "string" ? manifest.bin : manifest.bin?.pi;
+	if (typeof bin !== "string" || !fs.existsSync(path.resolve(root, bin))) {
+		throw new Error("Cannot locate the Pi CLI entrypoint for a relay worker.");
 	}
-	return { command: "pi", args: extraArgs };
+	return { command: process.execPath, args: [path.resolve(root, bin), ...extraArgs] };
 }
 
 function taskkillTree(pid: number, force: boolean): void {
@@ -136,6 +143,13 @@ export class RelayRpcClient {
 	hasExited(): boolean {
 		const proc = this.proc;
 		return this.processExited || !proc || proc.exitCode !== null || proc.signalCode !== null;
+	}
+
+	/** An RPC failure alone is not proof that the OS child exited. */
+	isProcessConfirmedDead(): boolean {
+		const proc = this.proc;
+		if (!proc || proc.exitCode !== null || proc.signalCode !== null) return true;
+		return proc.pid === undefined || !isPidAlive(proc.pid);
 	}
 
 	async start(onSpawn?: (pid: number) => void): Promise<void> {

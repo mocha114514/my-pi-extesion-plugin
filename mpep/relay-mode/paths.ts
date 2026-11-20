@@ -2,15 +2,17 @@
  * Directory layout for the relay-mode plugin.
  *
  * All persistent configuration and worker session data live under MPEP's
- * shared cache directory so package updates never overwrite user edits:
+ * shared cache directory, outside the installed package:
  *
  *   mpep-cache/relay-mode/
- *   ├── relay-mode.md                     user-editable config & prompts
+ *   ├── relay-mode.md                     user-editable YAML; managed prompts
  *   └── sessions/
- *       └── <main-session-id>/            one folder per foreground session
- *           └── worker/                   symbiotic singleton worker state
- *               ├── meta.json             worker metadata & error snapshot
- *               └── <uuid>.jsonl          worker Pi session transcript
+ *       └── <storage-key>/                one folder per foreground session
+ *           ├── worker/                   legacy lock compatibility anchor
+ *           └── workers/
+ *               └── w1/                  stable worker slot (w2, w3, …)
+ *                   ├── meta.json        worker metadata & error snapshot
+ *                   └── <uuid>.jsonl     worker Pi session transcript
  */
 
 import { createHash } from "node:crypto";
@@ -97,8 +99,8 @@ export function buildLegacyWindowsWorkerSessionKey(
 	return `${base}-${legacyHash}`;
 }
 
-export function relayModeRoot(): string {
-	return resolve(LAUNCH_CWD, getCacheDir(), "relay-mode");
+export function relayModeRoot(launchCwd = LAUNCH_CWD): string {
+	return resolve(launchCwd, getCacheDir(), "relay-mode");
 }
 
 export function configFilePath(): string {
@@ -109,16 +111,36 @@ export function preferencesFilePath(): string {
 	return join(relayModeRoot(), "preferences.json");
 }
 
-export function sessionsDir(): string {
-	return join(relayModeRoot(), "sessions");
+export function sessionsDir(launchCwd?: string): string {
+	return join(relayModeRoot(launchCwd), "sessions");
 }
 
-export function mainSessionDir(mainSessionId: string): string {
-	return join(sessionsDir(), sanitizeId(mainSessionId));
+export function mainSessionDir(storageKey: string, launchCwd?: string): string {
+	return join(sessionsDir(launchCwd), sanitizeId(storageKey));
 }
 
-export function workerDir(mainSessionId: string): string {
-	return join(mainSessionDir(mainSessionId), "worker");
+export function legacyWorkerDir(storageKey: string, launchCwd?: string): string {
+	return join(mainSessionDir(storageKey, launchCwd), "worker");
+}
+
+export function rosterLockDir(storageKey: string, launchCwd: string): string {
+	// A roster lease must outlive an atomic rename of the corresponding session tree.
+	return join(relayModeRoot(launchCwd), "roster-locks", sanitizeId(storageKey));
+}
+
+export function workersDir(storageKey: string, launchCwd?: string): string {
+	return join(mainSessionDir(storageKey, launchCwd), "workers");
+}
+
+export function workerOrdinal(id: string): number | undefined {
+	if (!/^w[1-9]\d*$/.test(id)) return undefined;
+	const ordinal = Number(id.slice(1));
+	return Number.isSafeInteger(ordinal) ? ordinal : undefined;
+}
+
+export function workerDir(storageKey: string, workerId = "w1", launchCwd?: string): string {
+	if (workerOrdinal(workerId) === undefined) throw new Error(`Invalid relay worker ID: ${workerId}`);
+	return join(workersDir(storageKey, launchCwd), workerId);
 }
 
 export function ensureRelayDirs(): void {

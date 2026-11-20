@@ -1,0 +1,369 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { RelayRoster } from "../../mpep/relay-mode/roster.ts";
+import type { RelayWorkerManager } from "../../mpep/relay-mode/worker/manager.ts";
+import type { WorkerSnapshot } from "../../mpep/relay-mode/worker/types.ts";
+
+function gate() {
+	let open!: () => void;
+	const wait = new Promise<void>((resolve) => { open = resolve; });
+	return { open, wait };
+}
+
+class FakeManager {
+	readonly id: string;
+	physical = false;
+	connected = false;
+	status: WorkerSnapshot["status"] = "starting";
+	cleanupCompleted = false;
+	readonly cleanupListeners: (() => void)[] = [];
+	readonly recoveryActions: ("restart" | "reset")[] = [];
+	readonly disposals: { preserveEphemeralDir: boolean }[] = [];
+	onStart?: () => Promise<void>;
+	onRelease?: () => Promise<void>;
+	onDispose?: () => Promise<void>;
+	onRecover?: () => Promise<void>;
+
+	constructor(id: string) {
+		this.id = id;
+	}
+
+	async startReady(): Promise<void> {
+		await this.onStart?.();
+		this.physical = this.connected = true;
+		this.status = "idle";
+	}
+
+	async releaseIdle(): Promise<void> {
+		await this.onRelease?.();
+		this.physical = this.connected = false;
+	}
+
+	async control(action: "restart" | "reset"): Promise<string> {
+		this.recoveryActions.push(action);
+		await this.onRecover?.();
+		this.physical = this.connected = true;
+		this.status = "idle";
+		return `${this.id}: ${action}`;
+	}
+
+	getSnapshot(): WorkerSnapshot {
+		return {
+			status: this.status,
+			alive: this.connected,
+			sessionId: this.id,
+			cwd: ".",
+			contextTokens: null,
+			turns: 0,
+			silenceSeconds: 0,
+			stallTimeoutSeconds: 30,
+			finalOutput: "",
+			recentItems: [],
+			pendingApprovals: [],
+		};
+	}
+
+	hasLiveProcess(): boolean {
+		return this.physical;
+	}
+
+	crash(processExited = true): void {
+		this.connected = false;
+		this.physical = !processExited;
+		this.status = "crashed";
+	}
+
+	async disposeAsync(options: { preserveEphemeralDir: boolean }): Promise<void> {
+		this.disposals.push(options);
+		if (this.onDispose) await this.onDispose();
+		else this.completeCleanup();
+	}
+
+	isCleanupCompleted(): boolean {
+		return this.cleanupCompleted;
+	}
+
+	onCleanupComplete(listener: () => void): void {
+		this.cleanupListeners.push(listener);
+	}
+
+	completeCleanup(): void {
+		this.physical = this.connected = false;
+		this.cleanupCompleted = true;
+		for (const listener of this.cleanupListeners.splice(0)) listener();
+	}
+}
+
+function setup(initialIds: string[] = [], configure?: (manager: FakeManager) => void) {
+	const ids = [...initialIds];
+	const created: FakeManager[] = [];
+	const observed: string[][] = [];
+	let storeReads = 0;
+	let sequence = Math.max(0, ...ids.map((id) => Number(id.slice(1))));
+	const roster = new RelayRoster({
+		ids: () => {
+			storeReads++;
+			return [...ids];
+		},
+		allocate: () => {
+			const id = `w${++sequence}`;
+			ids.push(id);
+			return id;
+		},
+	}, (id) => {
+		const manager = new FakeManager(id);
+		created.push(manager);
+		configure?.(manager);
+		return manager as unknown as RelayWorkerManager;
+	}, () => observed.push(roster.rows().map(({ state }) => state)));
+	return { roster, created, observed, ids, get storeReads() { return storeReads; } };
+}
+
+test("cold restore starts just w1 or the first archive; hot restore starts only its exact IDs", async () => {
+	const cold = setup(["w3", "w1", "w2"]);
+	await cold.roster.restore();
+	assert.deepEqual(cold.roster.liveIds(), ["w1"]);
+	assert.deepEqual(cold.created.map(({ id }) => id), ["w1"]);
+
+	const fallback = setup(["w3", "w2"]);
+	await fallback.roster.restore();
+	assert.deepEqual(fallback.roster.liveIds(), ["w3"]);
+
+	const fresh = setup();
+	await fresh.roster.restore([]);
+	assert.deepEqual(fresh.ids, []);
+	await fresh.roster.restore();
+	assert.deepEqual(fresh.roster.liveIds(), ["w1"]);
+
+	const hot = setup(["w1", "w2", "w3"]);
+	await hot.roster.restore(["w3", "w2"]);
+	assert.deepEqual(hot.created.map(({ id }) => id), ["w3", "w2"]);
+	assert.deepEqual(hot.roster.liveIds(), ["w2", "w3"]);
+	assert.equal(hot.roster.row("w1").state, "released");
+	assert.throws(() => hot.roster.getWorker("w1"), /wake/i);
+	await assert.rejects(hot.roster.useWorker("w1", () => assert.fail("archive was used")), /wake/i);
+	await assert.rejects(hot.roster.recover("w1", "restart"), /wake/i);
+	assert.equal(hot.created.length, 2);
+});
+
+test("membership is read once, then updated in memory when allocating", async () => {
+	const state = setup(["w5", "w2"]);
+	const { roster } = state;
+	assert.deepEqual(roster.rows().map(({ workerId }) => workerId), ["w5", "w2"]);
+	assert.equal(roster.row("w2").state, "released");
+	await roster.restore();
+	assert.deepEqual(roster.liveIds(), ["w5"]);
+	const created = await roster.manage("create");
+	assert.equal(created.workerId, "w6");
+	assert.equal(roster.row("w6").state, "live");
+	assert.deepEqual((await roster.manage("list")).workers.map(({ workerId }) => workerId), ["w5", "w2", "w6"]);
+	assert.equal(state.storeReads, 1);
+});
+
+test("roster actions validate targets and give released workers an exact wake command", async () => {
+	const { roster, created } = setup(["w1"]);
+	await assert.rejects(roster.manage("list", "w1"), /does not accept workerId/);
+	await assert.rejects(roster.manage("create", "w1"), /does not accept workerId/);
+	await assert.rejects(roster.manage("wake"), /nonblank workerId/);
+	await assert.rejects(roster.manage("release", "   "), /nonblank workerId/);
+	await assert.rejects(roster.manage("wake", "w2"), /Unknown relay worker 'w2'/);
+	await assert.rejects(roster.manage("release", "w2"), /Unknown relay worker 'w2'/);
+
+	const hint = /relay_worker\(\{ action: "wake", workerId: "w1" \}\)/;
+	assert.throws(() => roster.getWorker("w1"), hint);
+	await assert.rejects(roster.recover("w1", "restart"), hint);
+	await assert.rejects(roster.useWorker("w1", () => assert.fail("released worker was used")), hint);
+	await assert.rejects(roster.manage("release", "w1"), hint);
+	assert.deepEqual(created, []);
+});
+
+test("concurrent creates respect the six-process cap without allocating an extra ID", async () => {
+	const { roster, ids, created } = setup();
+	const creates = await Promise.allSettled(Array.from({ length: 7 }, () => roster.manage("create")));
+	const full = await roster.manage("list");
+	assert.equal(full.aliveCount, 6);
+	assert.equal(full.limit, 6);
+	assert.equal(ids.length, 6);
+	assert.equal(creates.filter(({ status }) => status === "fulfilled").length, 6);
+	assert.match(String(creates[6].status === "rejected" && creates[6].reason), /process limit/);
+
+	const live = await roster.manage("wake", "w1");
+	assert.deepEqual(live, { ...full, workerId: "w1" });
+	assert.equal(created.length, 6);
+	assert.deepEqual(created[0].recoveryActions, []);
+
+	const released = await roster.manage("release", "w1");
+	assert.equal(released.workerId, "w1");
+	assert.equal(released.aliveCount, 5);
+	assert.deepEqual(roster.row("w1"), { workerId: "w1", state: "released" });
+	const woke = await roster.manage("wake", "w1");
+	assert.equal(woke.workerId, "w1");
+	assert.equal(woke.aliveCount, 6);
+	assert.equal(ids.length, 6);
+});
+
+test("crashed workers do not qualify as the live worker that must remain after release", async () => {
+	const { roster, created } = setup(["w1", "w2"]);
+	await roster.restore(["w1", "w2"]);
+	created[1].crash(false);
+	assert.equal(roster.row("w2").state, "crashed");
+	assert.equal((await roster.manage("list")).aliveCount, 2);
+	await assert.rejects(roster.manage("release", "w1"), /at least one live/);
+	created[0].crash();
+	await assert.rejects(roster.manage("release", "w2"), /at least one live/);
+	await roster.recover("w1", "restart");
+	created[1].crash();
+	await roster.manage("release", "w2");
+	assert.deepEqual(roster.liveIds(), ["w1"]);
+});
+
+test("leases exclude release, releasing excludes commands, and unrelated commands remain concurrent", async () => {
+	const { roster, created } = setup(["w1", "w2"]);
+	await roster.restore(["w1", "w2"]);
+	const send = gate();
+	const leased = roster.useWorker("w1", () => send.wait);
+	assert.equal(await roster.useWorker("w2", (worker) => worker.getSnapshot().sessionId), "w2");
+	await assert.rejects(roster.manage("release", "w1"), /operation in progress/);
+	send.open();
+	await leased;
+
+	created[0].onRelease = async () => { throw new Error("Deletion approval is pending"); };
+	await assert.rejects(roster.manage("release", "w1"), /approval is pending/);
+	assert.equal(roster.row("w1").state, "live");
+
+	const releaseStarted = gate();
+	const stop = gate();
+	created[0].onRelease = async () => {
+		releaseStarted.open();
+		await stop.wait;
+	};
+	const releasing = roster.manage("release", "w1");
+	await releaseStarted.wait;
+	assert.equal(roster.row("w1").state, "releasing");
+	assert.equal((await roster.manage("list")).aliveCount, 2);
+	await assert.rejects(roster.useWorker("w1", () => assert.fail("releasing worker was used")), /releasing/);
+	await assert.rejects(roster.recover("w1", "reset"), /releasing/);
+	await assert.rejects(roster.recover("w2", "restart"), /at least one live/);
+	assert.equal(await roster.useWorker("w2", (worker) => worker.getSnapshot().sessionId), "w2");
+	stop.open();
+	await releasing;
+});
+
+test("a starting worker does not qualify as the live peer when releasing", async () => {
+	const { roster, created } = setup(["w1", "w2"]);
+	await roster.restore(["w1", "w2"]);
+	const ready = gate();
+	created[1].onRecover = () => ready.wait;
+	const recovery = roster.recover("w2", "restart");
+	assert.equal(roster.row("w2").state, "starting");
+	assert.equal((await roster.manage("list")).aliveCount, 2);
+	await assert.rejects(roster.manage("release", "w1"), /at least one live/);
+	const wakeWhileRestarting = await roster.manage("wake", "w2");
+	assert.equal(wakeWhileRestarting.workers.find(row => row.workerId === "w2")?.state, "starting");
+	assert.deepEqual(created[1].recoveryActions, ["restart"], "wake reports the existing transition without starting a second child");
+	ready.open();
+	await recovery;
+	assert.equal((await roster.manage("release", "w1")).aliveCount, 1);
+});
+
+test("a disconnected child occupies a physical slot and recovery reserves a replacement slot", async () => {
+	const { roster, created, ids } = setup();
+	await Promise.all(Array.from({ length: 6 }, () => roster.manage("create")));
+	const worker = created[0];
+	worker.crash(false);
+	assert.equal((await roster.manage("list")).aliveCount, 6);
+	await assert.rejects(roster.manage("create"), /process limit/);
+	const woken = await roster.manage("wake", "w1");
+	assert.equal(woken.workers.find(({ workerId }) => workerId === "w1")?.state, "crashed");
+	assert.deepEqual(worker.recoveryActions, [], "wake must not restart a physically live child");
+	assert.equal(created.length, 6);
+
+	worker.crash();
+	const { workerId } = await roster.manage("create");
+	assert.equal(workerId, "w7");
+	await assert.rejects(roster.recover("w1", "restart"), /process limit/);
+	await assert.rejects(roster.recover("w1", "reset"), /process limit/);
+	await assert.rejects(roster.manage("wake", "w1"), /process limit/);
+	assert.deepEqual(worker.recoveryActions, []);
+	await roster.manage("release", "w7");
+
+	const recovering = gate();
+	worker.onRecover = () => recovering.wait;
+	const recovery = roster.recover("w1", "reset");
+	assert.equal(roster.row("w1").state, "starting");
+	assert.equal((await roster.manage("list")).aliveCount, 5);
+	await assert.rejects(roster.manage("create"), /process limit/);
+	worker.physical = true; // The replacement process has spawned but is not RPC-ready.
+	assert.equal((await roster.manage("list")).aliveCount, 6);
+	assert.equal(ids.length, 7);
+	assert.equal(await roster.useWorker("w2", (manager) => manager.getSnapshot().sessionId), "w2");
+	recovering.open();
+	assert.equal(await recovery, "w1: reset");
+	assert.equal((await roster.manage("list")).aliveCount, 6);
+});
+
+test("failed wake of a crashed resident preserves its manager and advises explicit restart", async () => {
+	const { roster, created } = setup(["w1"]);
+	await roster.restore();
+	const [resident] = roster.managers();
+	created[0].crash();
+	created[0].onRecover = async () => { throw new Error("Recovery failed"); };
+	await assert.rejects(
+		roster.manage("wake", "w1"),
+		/Recovery failed.*relay_control\(\{ action: "restart", workerId: "w1" \}\)/,
+	);
+	assert.equal(roster.getWorker("w1"), resident);
+	assert.equal(roster.row("w1").state, "crashed");
+	assert.equal((await roster.manage("list")).aliveCount, 0);
+});
+
+test("startup failures keep diagnostics and reserve a slot until the disconnected child exits", async () => {
+	let failOnce = true;
+	const { roster, created } = setup([], (manager) => {
+		if (!failOnce) return;
+		failOnce = false;
+		manager.onStart = async () => {
+			manager.crash(false);
+			throw new Error("handshake failed");
+		};
+		manager.onDispose = async () => {}; // The physical child has not exited yet.
+	});
+	await assert.rejects(roster.manage("create"), /w1.*handshake failed/);
+	assert.deepEqual(created[0].disposals, [{ preserveEphemeralDir: true }]);
+	assert.equal(roster.row("w1").state, "crashed");
+	assert.equal(roster.row("w1").snapshot?.lastError, "handshake failed");
+	await Promise.all(Array.from({ length: 5 }, () => roster.manage("create")));
+	await assert.rejects(roster.manage("create"), /process limit/);
+	created[0].completeCleanup();
+	assert.equal(roster.managers().length, 5);
+	assert.equal(await roster.recover("w1", "restart"), "w1: restart");
+	assert.equal(roster.liveIds().length, 6);
+});
+
+test("retirement immediately rejects queued work, suppresses callbacks, and retains managers for shutdown", async () => {
+	const booted = gate();
+	const boot = gate();
+	const { roster, observed, ids } = setup(["w1"], (manager) => {
+		manager.onStart = async () => {
+			booted.open();
+			await boot.wait;
+		};
+	});
+	const restoring = roster.restore();
+	await booted.wait;
+	const queued = roster.manage("create");
+	const [manager] = roster.managers();
+	assert.equal(roster.owns("w1", manager), true);
+	const notifications = observed.length;
+	roster.retire();
+	await assert.rejects(queued, /retired/);
+	await assert.rejects(roster.manage("list"), /retired/);
+	await assert.rejects(roster.useWorker("w1", () => assert.fail("retired worker was used")), /retired/);
+	assert.equal(roster.owns("w1", manager), false);
+	assert.deepEqual(roster.managers(), [manager]);
+	assert.deepEqual(ids, ["w1"]);
+	boot.open();
+	await assert.rejects(restoring, /retired/);
+	assert.equal(observed.length, notifications);
+	assert.deepEqual(roster.managers(), [manager]);
+});

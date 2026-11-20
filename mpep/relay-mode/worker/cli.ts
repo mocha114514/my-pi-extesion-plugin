@@ -393,18 +393,11 @@ export function buildInheritedCliArgs(
 		args.push("-e", ext);
 	}
 
-	// Whenever CLI extension flags override default discovery, explicitly ensure
-	// delete-guard, turn-notify, and relay-mode's worker helper load cleanly.
-	// Also explicitly load relay-mode's worker helper whenever scoped interactive
-	// trust (`projectTrusted === true` without `--approve`) is needed, so even
-	// project-local MPEP installations participate in Pi's pre-trust bootstrap.
+	// Always include the worker helper: idle release and tree navigation use
+	// private RPC commands, even when no project extensions were discovered.
 	const mpepRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 	const rmEntry = path.join(mpepRoot, "relay-mode", "index.ts");
 	const rmDir = path.join(mpepRoot, "relay-mode");
-	const needsExplicitRelayHelper =
-		noExtensions ||
-		extensions.length > 0 ||
-		(projectTrusted === true && !args.includes("--approve"));
 
 	if (noExtensions || extensions.length > 0) {
 		if (isPluginEnabled("delete-guard")) {
@@ -422,10 +415,8 @@ export function buildInheritedCliArgs(
 			}
 		}
 	}
-	if (needsExplicitRelayHelper) {
-		if (!extensions.some((ext) => path.isAbsolute(ext) && (isSamePath(ext, rmEntry) || isSamePath(ext, rmDir)))) {
-			args.push("-e", rmEntry);
-		}
+	if (!extensions.some((ext) => path.isAbsolute(ext) && (isSamePath(ext, rmEntry) || isSamePath(ext, rmDir)))) {
+		args.push("-e", rmEntry);
 	}
 
 	let modelPinnedByArgs = false;

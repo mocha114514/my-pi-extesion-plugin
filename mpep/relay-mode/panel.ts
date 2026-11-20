@@ -9,6 +9,7 @@
  *      stability and context continuity).
  *   2. Long-term default for new sessions (persisted to preferences.json;
  *      never alters the currently open window's relay mode state).
+ * The roster scrolls independently so it cannot push those controls offscreen.
  */
 
 import type { Theme } from "@earendil-works/pi-coding-agent";
@@ -24,6 +25,8 @@ import {
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { t } from "../shared/i18n/index.ts";
+import { formatRelayRosterRow } from "./roster-format.ts";
+import type { RelayRosterRow } from "./roster-types.ts";
 
 type PanelKey =
 	| "tui.select.up"
@@ -38,6 +41,7 @@ export interface RelayModePanelOptions {
 	getSessionEnabled(): boolean;
 	getDefaultEnabled(): boolean;
 	isBusy(): boolean;
+	readRoster?(): readonly RelayRosterRow[];
 	onToggleSession(next: boolean): void;
 	onToggleDefault(next: boolean): void;
 	close(): void;
@@ -50,6 +54,9 @@ export class RelayModePanel implements Component {
 	private hitRows = new Map<number, number>();
 	private contentLeft = 0;
 	private contentRight = 0;
+	private rosterOffset = 0;
+	private rosterMaxOffset = 0;
+	private rosterPage = 1;
 	private closed = false;
 	private readonly options: RelayModePanelOptions;
 
@@ -99,6 +106,10 @@ export class RelayModePanel implements Component {
 			this.selectedIndex = (this.selectedIndex + 1) % OPTION_COUNT;
 		} else if (matches("tui.select.confirm") || matchesKey(data, Key.space) || data === "\n") {
 			this.activate();
+		} else if (matchesKey(data, Key.pageUp)) {
+			this.scrollRoster(-this.rosterPage);
+		} else if (matchesKey(data, Key.pageDown)) {
+			this.scrollRoster(this.rosterPage);
 		} else if (matchesKey(data, Key.home)) {
 			this.selectedIndex = 0;
 		} else if (matchesKey(data, Key.end)) {
@@ -114,6 +125,9 @@ export class RelayModePanel implements Component {
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		if (this.closed) return { handled: true, render: false };
+		if (event.type === "wheel" && this.rosterMaxOffset > 0 && !event.shift && !event.alt && !event.ctrl) {
+			return { handled: true, render: this.scrollRoster(event.wheelDelta ?? 0) };
+		}
 		if (event.button !== "left" || event.shift || event.alt || event.ctrl) return undefined;
 		const index =
 			event.x >= this.contentLeft && event.x < this.contentRight
@@ -144,11 +158,19 @@ export class RelayModePanel implements Component {
 		if (width <= 0) return [];
 
 		const { theme } = this.options;
+		const roster = this.options.readRoster?.();
 		const terminalRows = Math.max(1, Math.trunc(this.options.rows()));
-		// Match the overlay's 80% maxHeight cap so compact terminals never clip
-		// the second toggle or the Done action beneath the overlay bottom edge.
-		const maxLines = Math.max(4, Math.floor(terminalRows * 0.8));
-		const framed = width >= 12 && maxLines >= 7;
+		// Match Pi's 80% overlay cap. On extremely short displays, move the
+		// highlighted control into view instead of letting Pi clip actions.
+		const maxLines = Math.max(1, Math.floor(terminalRows * 80 / 100));
+		const actionRows = maxLines >= (roster === undefined ? 3 : 4) ? OPTION_COUNT : 1;
+		const rosterReserve = roster === undefined ? 0 : Math.min(
+			maxLines - actionRows,
+			maxLines >= 12 ? 4 : maxLines >= 5 ? 2 : 1,
+		);
+		const controlBudget = maxLines - rosterReserve;
+		const framed = width >= 12 && actionRows === OPTION_COUNT && controlBudget >= 7;
+		const showTitle = framed || controlBudget > actionRows;
 		const innerWidth = Math.max(1, width - (framed ? 4 : 0));
 		this.contentLeft = framed ? 1 : 0;
 		this.contentRight = width - (framed ? 1 : 0);
@@ -187,7 +209,7 @@ export class RelayModePanel implements Component {
 				index: 0,
 				enabled: sessionEnabled,
 				locked: sessionEnabled,
-				baseLabel: t("relay.panel.sessionToggle"),
+				baseLabel: t(innerWidth < 22 ? "relay.panel.sessionShort" : "relay.panel.sessionToggle"),
 				priorityTag: sessionTag,
 				desc: sessionEnabled
 					? t("relay.panel.sessionDescLocked")
@@ -197,16 +219,14 @@ export class RelayModePanel implements Component {
 				index: 1,
 				enabled: this.options.getDefaultEnabled(),
 				locked: false,
-				baseLabel: t("relay.panel.defaultToggle"),
+				baseLabel: t(innerWidth < 22 ? "relay.panel.defaultShort" : "relay.panel.defaultToggle"),
 				priorityTag: undefined as string | undefined,
 				desc: t("relay.panel.defaultDesc"),
 			},
 		];
 
-		// Base rows without any wrapped tag/description lines:
-		// header (1) + 2 toggle headings (2) + separator (framed?1:0) + Done (1) + bottom border (framed?1:0).
-		const minimalBaseLines = 1 + 2 + (framed ? 1 : 0) + 1 + (framed ? 1 : 0);
-		const spareRows = Math.max(0, maxLines - minimalBaseLines);
+		const minimalBaseLines = actionRows + Number(showTitle) + (framed ? 2 : 0);
+		const spareRows = Math.max(0, controlBudget - minimalBaseLines);
 
 		// Format a toggle heading so both the session label and critical trailing
 		// tags (such as the irreversible-enable warning) remain readable on narrow
@@ -221,34 +241,35 @@ export class RelayModePanel implements Component {
 			tag?: string,
 		): { heading: string; extraTagLines: Array<{ text: string; compact?: boolean }> } => {
 			const head = `${prefix}${badge} `;
-			if (!tag) return { heading: `${head}${baseLabel}`, extraTagLines: [] };
-			const full = `${head}${baseLabel} (${tag})`;
+			const label = `${head}${baseLabel}`;
+			if (!tag) return { heading: label, extraTagLines: [] };
+			const full = `${label} (${tag})`;
 			if (visibleWidth(full) <= innerWidth) {
 				return { heading: full, extraTagLines: [] };
 			}
 			if (spareRows >= 1) {
 				const tagText = `(${tag})`;
 				if (visibleWidth(tagText) + 2 <= innerWidth) {
-					return { heading: `${head}${baseLabel}`, extraTagLines: [{ text: `  ${tagText}` }] };
+					return { heading: label, extraTagLines: [{ text: `  ${tagText}` }] };
 				}
 				if (visibleWidth(tagText) <= innerWidth) {
-					return { heading: `${head}${baseLabel}`, extraTagLines: [{ text: tagText }] };
+					return { heading: label, extraTagLines: [{ text: tagText }] };
 				}
 				if (framed && visibleWidth(tagText) <= compactInteriorWidth) {
-					return { heading: `${head}${baseLabel}`, extraTagLines: [{ text: tagText, compact: true }] };
+					return { heading: label, extraTagLines: [{ text: tagText, compact: true }] };
 				}
 				// Drop outer parentheses when the bare warning text fits cleanly on one
 				// compact row (e.g. 20×9 where `cannot turn off` is 15 cells <= 16).
 				if (visibleWidth(tag) <= compactInteriorWidth) {
 					return {
-						heading: `${head}${baseLabel}`,
+						heading: label,
 						extraTagLines: [{ text: tag, compact: framed && visibleWidth(tag) > innerWidth }],
 					};
 				}
 				const wrapped = wrapTextWithAnsi(tag, compactInteriorWidth);
 				if (wrapped.length <= spareRows) {
 					return {
-						heading: `${head}${baseLabel}`,
+						heading: label,
 						extraTagLines: wrapped.map((line) => ({ text: line, compact: framed })),
 					};
 				}
@@ -260,10 +281,11 @@ export class RelayModePanel implements Component {
 					"…",
 				);
 				return {
-					heading: `${head}${baseLabel}`,
+					heading: label,
 					extraTagLines: kept.map((line) => ({ text: line, compact: framed })),
 				};
 			}
+			if (innerWidth < 22) return { heading: full, extraTagLines: [] };
 			const suffix = ` (${tag})`;
 			const labelBudget = innerWidth - visibleWidth(head) - visibleWidth(suffix);
 			if (labelBudget >= 4) {
@@ -280,10 +302,13 @@ export class RelayModePanel implements Component {
 		// Compute wrapped descriptions up front so we can gracefully degrade
 		// spacing/hint/descriptions when terminal height is tight while keeping
 		// both toggles and Done always visible inside `maxLines`.
-		const items = toggles.map((item) => {
+		const items = toggles.filter(({ index }) => actionRows > 1 || this.selectedIndex === index).map((item) => {
 			const stateLabel = item.enabled ? on : off;
 			const padState = " ".repeat(Math.max(0, stateWidth - visibleWidth(stateLabel)));
-			const badge = `[${item.enabled ? "✓" : " "} ${stateLabel}${padState}]`;
+			// Keep the state and a recognizable control name on narrow rows.
+			const badge = innerWidth >= 22
+				? `[${item.enabled ? "✓" : " "} ${stateLabel}${padState}]`
+				: innerWidth >= 12 ? stateLabel : item.enabled ? "✓" : "○";
 			const prefix = this.selectedIndex === item.index ? "→ " : "  ";
 			const indent = " ".repeat(Math.min(Math.max(0, innerWidth - 1), visibleWidth(prefix) + visibleWidth(badge) + 1));
 			const descBudget = Math.max(1, innerWidth - indent.length);
@@ -300,27 +325,20 @@ export class RelayModePanel implements Component {
 
 		const extraTagLineCount = items.reduce((sum, item) => sum + item.extraTagLines.length, 0);
 		const baseLines = minimalBaseLines + extraTagLineCount;
-		const fullDescLines = items[0]!.wrappedDesc.length + items[1]!.wrappedDesc.length;
-		let descMode: "full" | "single" | "none" = "full";
-		let includeSpacer = true;
-		let includeHint = true;
-
-		if (baseLines + fullDescLines + 2 > maxLines) {
-			includeHint = false;
-			if (baseLines + fullDescLines + 1 > maxLines) {
-				includeSpacer = false;
-				if (baseLines + fullDescLines > maxLines) {
-					descMode = baseLines + 2 <= maxLines ? "single" : "none";
-				}
-			}
-		}
+		const fullDescLines = items.reduce((sum, item) => sum + item.wrappedDesc.length, 0);
+		const descMode = baseLines + fullDescLines <= controlBudget
+			? "full"
+			: baseLines + items.length <= controlBudget ? "single" : "none";
+		const controlLines = baseLines + (descMode === "full" ? fullDescLines : descMode === "single" ? items.length : 0);
+		const includeSpacer = items.length === 2 && controlLines < controlBudget;
+		const includeHint = controlLines + Number(includeSpacer) < controlBudget;
 
 		const lines: string[] = [];
 		const titleText = ` ${t("relay.panel.title")} `;
 		if (framed) {
 			const label = truncateToWidth(titleText, Math.max(1, width - 2), "…");
 			lines.push(border(`╭${label}${"─".repeat(Math.max(0, width - 2 - visibleWidth(label)))}╮`));
-		} else {
+		} else if (showTitle) {
 			lines.push(theme.fg("accent", truncateToWidth(titleText.trim(), width, "…")));
 		}
 
@@ -357,18 +375,61 @@ export class RelayModePanel implements Component {
 		}
 
 		const doneSelected = this.selectedIndex === 2;
-		const doneLabel = `${doneSelected ? "→ " : "  "}${t("manager.done")}`;
-		this.hitRows.set(lines.length, 2);
-		lines.push(frame(theme.fg(doneSelected ? "accent" : "text", doneLabel)));
+		if (actionRows > 1 || doneSelected) {
+			const doneLabel = `${doneSelected ? "→ " : "  "}${t("manager.done")}`;
+			this.hitRows.set(lines.length, 2);
+			lines.push(frame(theme.fg(doneSelected ? "accent" : "text", doneLabel)));
+		}
 
 		if (includeHint) {
 			lines.push(frame(theme.fg("dim", t("relay.panel.hint"))));
+		}
+
+		if (roster !== undefined) {
+			const height = maxLines - lines.length - Number(framed);
+			lines.push(...this.renderRoster(roster, innerWidth, height).map(frame));
 		}
 
 		if (framed) {
 			lines.push(border(`╰${"─".repeat(Math.max(0, width - 2))}╯`));
 		}
 		return lines;
+	}
+
+	private renderRoster(roster: readonly RelayRosterRow[], width: number, height: number): string[] {
+		if (height < 1) {
+			this.rosterOffset = this.rosterMaxOffset = 0;
+			return [];
+		}
+		const { theme } = this.options;
+		if (roster.length === 0) {
+			this.rosterOffset = this.rosterMaxOffset = 0;
+			return [theme.fg("dim", t("relay.roster.empty"))];
+		}
+
+		const now = Date.now();
+		const body = roster.flatMap((row) => wrapTextWithAnsi(formatRelayRosterRow(row, theme, now), width));
+		const showHeading = height >= 3 || (height === 2 && body.length > height);
+		this.rosterPage = height - Number(showHeading);
+		this.rosterMaxOffset = Math.max(0, body.length - this.rosterPage);
+		this.scrollRoster(0);
+		const visible = body.slice(this.rosterOffset, this.rosterOffset + this.rosterPage);
+		if (!showHeading) return visible;
+
+		const title = t("relay.roster.title", { count: roster.length });
+		if (!this.rosterMaxOffset) return [theme.fg("accent", title), ...visible];
+		const position = `${this.rosterOffset + 1}–${this.rosterOffset + visible.length}/${body.length}`;
+		const hint = t("relay.roster.scrollHint");
+		const heading = `${title} · ${position} · ${hint}`;
+		const compact = `↕ ${position} ${title}`;
+		return [theme.fg("accent", visibleWidth(heading) <= width ? heading : compact), ...visible];
+	}
+
+	private scrollRoster(delta: number): boolean {
+		const next = Math.min(this.rosterMaxOffset, Math.max(0, this.rosterOffset + Math.trunc(delta)));
+		if (this.rosterOffset === next) return false;
+		this.rosterOffset = next;
+		return true;
 	}
 
 	private activate(): void {

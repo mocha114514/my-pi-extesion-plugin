@@ -24,6 +24,8 @@ export type WorkerStatus =
 
 export interface WorkerMeta {
 	sessionId: string;
+	/** Exact archive path verified before the most recent idle release. */
+	sessionFile?: string;
 	cwd: string;
 	mainSessionFile?: string;
 	model?: string;
@@ -50,6 +52,8 @@ export interface WorkerSnapshot {
 	/** Maintenance is independent of an actual agent run (including a run started by a tree hook). */
 	navigation?: "pending" | "unknown";
 	alive: boolean;
+	/** An idle release may have started, but the worker did not confirm clean shutdown. */
+	shutdownUncertain?: true;
 	sessionId: string;
 	cwd: string;
 	model?: string;
@@ -79,6 +83,7 @@ export interface PendingApprovalEntry {
 export const META_FILE = "meta.json";
 export const LOCK_FILE = "owner.lock";
 export const LEGACY_LOCK_FILE = "owner.lock.json";
+export const WORKER_LEASE_DIR = ".writer";
 export const RELAY_COMPACT_PREFIX = "MPEP_RELAY_COMPACT:";
 export const MAX_ACTIVITY_ITEMS = 25;
 export const HEARTBEAT_TICK_MS = 5_000;
@@ -136,7 +141,8 @@ export function isPidAlive(pid: number): boolean {
 		process.kill(pid, 0);
 		return true;
 	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "EPERM";
+		// Treat permission errors and unknown OS failures as possibly live.
+		return (error as NodeJS.ErrnoException).code !== "ESRCH";
 	}
 }
 

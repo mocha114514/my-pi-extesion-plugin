@@ -1,143 +1,34 @@
-/**
- * Dual-lock exclusive directory ownership and legacy Windows worker-dir
- * migration for the symbiotic relay worker.
- */
+/** Exclusive lifecycle leases and the compatibility protocol for old Pi clients. */
 
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { mainSessionDir, sessionsDir, workerDir } from "../paths.ts";
-import { hasWindowsCaseCollision, readSessionHeader } from "./session-files.ts";
 import {
-	canonicalizeFsPath,
 	isPidAlive,
 	LEGACY_LOCK_FILE,
 	LOCK_FILE,
-	META_FILE,
 	type OwnerLock,
-	type WorkerMeta,
 } from "./types.ts";
 
-export interface LegacyMigrationParams {
-	legacyKey: string;
-	cwd: string;
-	mainSessionFile?: string;
-}
+const DURABLE_LEGACY_FENCE = "relay-writers-v1";
+type LegacyOwnerLock = Partial<OwnerLock> & { relayFence?: string };
 
 export class WorkerDirectoryLock {
 	readonly ownerId = randomUUID();
-	readonly sessionRootDir: string;
 	readonly dir: string;
 	readonly lockPath: string;
 	readonly legacyLockPath: string;
-	readonly launchCwd: string;
 
 	ownsDirectory = false;
 	private provisionalLockOwned = false;
-	private hasTrackedLockAttempt = false;
-	migrationBlocked = false;
-	migrationBlockedHolderPid: number | undefined;
+	private readonly ownedFiles = new Set<string>();
+	private readonly canReclaimFence?: () => boolean;
 
-	constructor(sessionRootDir: string, dir: string, launchCwd: string) {
-		this.sessionRootDir = sessionRootDir;
+	constructor(sessionRootDir: string, dir: string, canReclaimFence?: () => boolean) {
 		this.dir = dir;
+		this.canReclaimFence = canReclaimFence;
 		this.lockPath = path.join(sessionRootDir, LOCK_FILE);
 		this.legacyLockPath = path.join(dir, LEGACY_LOCK_FILE);
-		this.launchCwd = launchCwd;
-	}
-
-	migrateLegacyWindowsWorkerDir(params: LegacyMigrationParams): boolean {
-		const targetSession = this.sessionRootDir;
-		const legacySession = path.resolve(this.launchCwd, mainSessionDir(params.legacyKey));
-		if (fs.existsSync(targetSession) || !fs.existsSync(legacySession)) return true;
-		const legacyWorker = path.resolve(this.launchCwd, workerDir(params.legacyKey));
-		if (!fs.existsSync(legacyWorker)) return true;
-		const legacyLock = path.join(legacySession, LOCK_FILE);
-		const legacyWorkerLock = path.join(legacyWorker, LEGACY_LOCK_FILE);
-
-		const lock = this.acquireLockPair(legacyLock, legacyWorkerLock, legacyWorker);
-		if (!lock.ok) {
-			// Block initialization even when holderPid is unknown (e.g. unreadable
-			// primary lock while secondary lock has a live holder) so we never
-			// create a fresh target directory that strands legacy history.
-			this.migrationBlocked = true;
-			this.migrationBlockedHolderPid = lock.holderPid;
-			return false;
-		}
-		let migrated = false;
-		try {
-			let legacyCwd: string | undefined;
-			let legacyMainSessionFile: string | undefined;
-			const metaPath = path.join(legacyWorker, META_FILE);
-			if (fs.existsSync(metaPath)) {
-				// Keep fs.readFileSync in the outer try/catch so transient I/O errors
-				// still mark migration blocked for retry, while isolating malformed JSON
-				// so corrupted metadata falls back to JSONL header scanning below.
-				const rawMeta = fs.readFileSync(metaPath, "utf-8");
-				try {
-					const parsedMeta = JSON.parse(rawMeta) as Partial<WorkerMeta>;
-					if (typeof parsedMeta.cwd === "string") legacyCwd = parsedMeta.cwd;
-					if (typeof parsedMeta.mainSessionFile === "string" && parsedMeta.mainSessionFile.trim()) {
-						legacyMainSessionFile = parsedMeta.mainSessionFile;
-					}
-				} catch {
-					// Corrupted legacy metadata JSON falls back to JSONL header scanning.
-				}
-			}
-			if (!legacyCwd) {
-				for (const name of fs.readdirSync(legacyWorker)) {
-					if (!name.endsWith(".jsonl")) continue;
-					const hdrCwd = readSessionHeader(path.join(legacyWorker, name))?.cwd;
-					if (hdrCwd) {
-						legacyCwd = hdrCwd;
-						break;
-					}
-				}
-			}
-			if (!legacyCwd || canonicalizeFsPath(legacyCwd) !== canonicalizeFsPath(params.cwd)) {
-				return true;
-			}
-			if (legacyMainSessionFile) {
-				if (
-					!params.mainSessionFile ||
-					canonicalizeFsPath(legacyMainSessionFile) !== canonicalizeFsPath(params.mainSessionFile)
-				) {
-					return true;
-				}
-			} else if (
-				!params.mainSessionFile ||
-				hasWindowsCaseCollision(params.mainSessionFile) ||
-				hasWindowsCaseCollision(params.cwd)
-			) {
-				// Pre-existing legacy metadata lacked `mainSessionFile`, and case-sensitive
-				// NTFS siblings make the legacy hash ambiguous; preserve the legacy dir.
-				return true;
-			}
-			fs.mkdirSync(path.resolve(this.launchCwd, sessionsDir()), { recursive: true });
-			fs.renameSync(legacySession, targetSession);
-			migrated = true;
-			this.ownsDirectory = true;
-			this.hasTrackedLockAttempt = true;
-			this.migrationBlocked = false;
-			this.migrationBlockedHolderPid = undefined;
-			return true;
-		} catch {
-			// If legacy directory still exists and target has not been created
-			// (e.g. transient Windows AV/index lock during renameSync), keep
-			// migration blocked so we do not create a fresh empty target dir
-			// and strand legacy history; acquireOwnership() will retry.
-			if (fs.existsSync(legacySession) && !fs.existsSync(targetSession)) {
-				this.migrationBlocked = true;
-				this.migrationBlockedHolderPid = undefined;
-				return false;
-			}
-			return true;
-		} finally {
-			if (!migrated) {
-				this.releaseOwnedFile(legacyWorkerLock);
-				this.releaseOwnedFile(legacyLock);
-			}
-		}
 	}
 
 	private sleepSync(ms: number): void {
@@ -153,11 +44,45 @@ export class WorkerDirectoryLock {
 
 	private isLockEntryAlive(lock: Partial<OwnerLock>): number | undefined {
 		for (const candidate of [lock.pid, lock.foregroundPid, lock.workerPid]) {
-			if (typeof candidate === "number" && candidate !== process.pid && isPidAlive(candidate)) {
+			if (typeof candidate === "number" && isPidAlive(candidate)) {
 				return candidate;
 			}
 		}
 		return undefined;
+	}
+
+	private canReclaimEntry(lock: LegacyOwnerLock): boolean {
+		if (Number.isInteger(lock.pid)) return true;
+		return lock.relayFence === DURABLE_LEGACY_FENCE && Number.isInteger(lock.foregroundPid) &&
+			lock.foregroundPid! > 0 && this.canReclaimFence?.() === true;
+	}
+
+	/**
+	 * A live foreground PID alone cannot fence old Windows binaries after an
+	 * abrupt exit: their migration can rename the whole session directory.
+	 * A record without a numeric pid is non-reclaimable to PID-only readers.
+	 * New readers recognize the marker and verify the modern writer leases.
+	 */
+	armDurableFence(): boolean {
+		if (!this.verifyCurrentOwnership().ok) return false;
+		const payload = JSON.stringify({
+			ownerId: this.ownerId,
+			foregroundPid: process.pid,
+			createdAt: Date.now(),
+			relayFence: DURABLE_LEGACY_FENCE,
+		} satisfies LegacyOwnerLock);
+		for (const target of [this.lockPath, this.legacyLockPath]) {
+			const tmp = `${target}.${randomUUID()}.fence.tmp`;
+			try {
+				fs.writeFileSync(tmp, payload, { flag: "wx" });
+				fs.renameSync(tmp, target);
+			} catch {
+				return false;
+			} finally {
+				try { fs.rmSync(tmp, { force: true }); } catch { /* The published record is authoritative. */ }
+			}
+		}
+		return true;
 	}
 
 	private linkStrictPrepopulatedFile(targetPath: string, payload: string): "ok" | "exists" | "no_hardlink" | "error" {
@@ -171,6 +96,7 @@ export class WorkerDirectoryLock {
 			fs.closeSync(toClose);
 			try {
 				fs.linkSync(tmp, targetPath);
+				this.ownedFiles.add(targetPath);
 				return "ok";
 			} catch (err) {
 				const code = (err as NodeJS.ErrnoException).code;
@@ -208,6 +134,7 @@ export class WorkerDirectoryLock {
 			const toClose = fd;
 			fd = undefined;
 			fs.closeSync(toClose);
+			this.ownedFiles.add(targetPath);
 			return "ok";
 		} catch {
 			if (fd !== undefined) {
@@ -234,15 +161,18 @@ export class WorkerDirectoryLock {
 		return this.exclusiveCreatePrepopulatedFile(targetPath, payload);
 	}
 
-	private releaseOwnedFile(targetPath: string): void {
+	private releaseOwnedFile(targetPath: string): boolean {
 		try {
-			const parsed = JSON.parse(fs.readFileSync(targetPath, "utf-8")) as Partial<OwnerLock>;
-			if (parsed.ownerId === this.ownerId) {
-				fs.unlinkSync(targetPath);
+			const parsed = JSON.parse(fs.readFileSync(targetPath, "utf-8")) as Partial<OwnerLock> | null;
+			if (parsed?.ownerId === this.ownerId) fs.unlinkSync(targetPath);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+				// Retain the owned path for a retry after transient read or unlink failures.
+				return !this.ownedFiles.has(targetPath);
 			}
-		} catch {
-			// Best effort cleanup; never delete another owner's marker.
 		}
+		this.ownedFiles.delete(targetPath);
+		return true;
 	}
 
 	/**
@@ -250,8 +180,8 @@ export class WorkerDirectoryLock {
 	 * on live contenders and directory mutexes (`0bd7085`), and reclaiming ONLY
 	 * markers whose JSON explicitly proves a dead PID.
 	 */
-	private acquireMarkerExclusive(markerPath: string, payload: string): boolean {
-		for (let attempt = 0; attempt < 8; attempt++) {
+	private acquireMarkerExclusive(markerPath: string, payload: string, depth = 0): boolean {
+		for (let attempt = 0; attempt < (depth ? 1 : 8); attempt++) {
 			const status = this.linkPrepopulatedFile(markerPath, payload);
 			if (status === "ok") return true;
 			if (status === "error") return false;
@@ -277,17 +207,18 @@ export class WorkerDirectoryLock {
 					continue;
 				}
 				if (holder.ownerId === this.ownerId) return true;
-				if (typeof holder.pid !== "number" || (holder.pid !== process.pid && isPidAlive(holder.pid))) {
+				if (!Number.isInteger(holder.pid) || this.isLockEntryAlive(holder) !== undefined) {
 					this.sleepSync(25);
 					continue;
 				}
-				// Proven dead PID holder: serialize cleanup via per-dead-owner suffix.
+				// A process can also die while holding the GC guard. Reclaim it by
+				// the same owner-checked protocol, never by unguarded unlink.
+				if (depth >= 3) return false;
 				const holderTag = String(holder.ownerId ?? "dead").replace(/[^a-zA-Z0-9_-]/g, "_");
 				const guardPath = `${markerPath}.gc.${holderTag}`;
-				if (this.linkPrepopulatedFile(guardPath, payload) === "ok") {
+				if (this.acquireMarkerExclusive(guardPath, payload, depth + 1)) {
 					try {
-						const recheck = JSON.parse(fs.readFileSync(markerPath, "utf-8")) as Partial<OwnerLock>;
-						if (recheck.ownerId === holder.ownerId) {
+						if (fs.readFileSync(markerPath, "utf-8") === raw) {
 							fs.unlinkSync(markerPath);
 						}
 					} catch {
@@ -295,6 +226,7 @@ export class WorkerDirectoryLock {
 					} finally {
 						this.releaseOwnedFile(guardPath);
 					}
+					if (this.linkPrepopulatedFile(markerPath, payload) === "ok") return true;
 					continue;
 				}
 			} catch {
@@ -309,9 +241,8 @@ export class WorkerDirectoryLock {
 		try {
 			const raw = fs.readFileSync(legacyLockPath, "utf-8");
 			if (!raw.trim()) return undefined;
-			const parsed = JSON.parse(raw) as Partial<OwnerLock>;
-			if (typeof parsed.pid !== "number") return undefined;
-			if (this.isLockEntryAlive(parsed) !== undefined) return undefined;
+			const parsed = JSON.parse(raw) as LegacyOwnerLock;
+			if (this.isLockEntryAlive(parsed) !== undefined || !this.canReclaimEntry(parsed)) return undefined;
 			return typeof parsed.ownerId === "string" && parsed.ownerId.trim() ? parsed.ownerId : undefined;
 		} catch {
 			return undefined;
@@ -344,16 +275,11 @@ export class WorkerDirectoryLock {
 					this.sleepSync(40);
 					continue;
 				}
-				const existing = JSON.parse(raw) as Partial<OwnerLock>;
+				const existing = JSON.parse(raw) as LegacyOwnerLock;
 				if (existing.ownerId === this.ownerId) return { ok: true };
-				if (typeof existing.pid !== "number") {
-					this.sleepSync(40);
-					continue;
-				}
 				const livePid = this.isLockEntryAlive(existing);
-				if (livePid !== undefined) {
-					return { ok: false, holderPid: livePid };
-				}
+				if (livePid !== undefined) return { ok: false, holderPid: livePid };
+				if (!this.canReclaimEntry(existing)) return { ok: false };
 				existingOwnerId = typeof existing.ownerId === "string" && existing.ownerId.trim()
 					? existing.ownerId
 					: undefined;
@@ -372,14 +298,10 @@ export class WorkerDirectoryLock {
 				continue;
 			}
 			try {
-				const recheck = JSON.parse(fs.readFileSync(legacyLockPath, "utf-8")) as Partial<OwnerLock>;
-				if (typeof recheck.pid !== "number") {
-					return { ok: false };
-				}
+				const recheck = JSON.parse(fs.readFileSync(legacyLockPath, "utf-8")) as LegacyOwnerLock;
 				const livePid = this.isLockEntryAlive(recheck);
-				if (livePid !== undefined) {
-					return { ok: false, holderPid: livePid };
-				}
+				if (livePid !== undefined) return { ok: false, holderPid: livePid };
+				if (!this.canReclaimEntry(recheck)) return { ok: false };
 				if (recheck.ownerId === existingOwnerId) {
 					fs.unlinkSync(legacyLockPath);
 				}
@@ -390,31 +312,6 @@ export class WorkerDirectoryLock {
 			}
 		}
 		return { ok: false };
-	}
-
-	private cleanupStaleReclaimArtifacts(dir: string, lockBase: string, currentOwnerId?: string): void {
-		try {
-			for (const entry of fs.readdirSync(dir)) {
-				if (!entry.startsWith(`${lockBase}.reclaim.`)) continue;
-				const full = path.join(dir, entry);
-				try {
-					const stat = fs.statSync(full);
-					if (stat.isDirectory()) continue;
-					const raw = fs.readFileSync(full, "utf-8");
-					if (!raw.trim()) continue;
-					const rec = JSON.parse(raw) as Partial<OwnerLock>;
-					const suffixId = entry.slice(`${lockBase}.reclaim.`.length);
-					const deadHolder = typeof rec.pid === "number" && !isPidAlive(rec.pid);
-					if (deadHolder || (currentOwnerId && suffixId !== currentOwnerId && Date.now() - stat.mtimeMs > 60_000)) {
-						fs.rmSync(full, { force: true });
-					}
-				} catch {
-					// Leave alone if unreadable/changing.
-				}
-			}
-		} catch {
-			// Ignore scan errors.
-		}
 	}
 
 	/**
@@ -435,69 +332,43 @@ export class WorkerDirectoryLock {
 			if (mainLock.ownerId !== this.ownerId) {
 				this.provisionalLockOwned = false;
 			}
-			this.hasTrackedLockAttempt =
-				this.hasTrackedLockAttempt ||
-				mainLock.ownerId === this.ownerId ||
-				legacyLock.ownerId === this.ownerId;
 			return { ok: false, holderPid };
 		} catch {
 			this.ownsDirectory = false;
-			this.hasTrackedLockAttempt = true;
 			return { ok: false };
 		}
 	}
 
-	acquireOwnership(
-		retryMigration?: () => boolean,
-	): { ok: true; continuousOwnership: boolean } | { ok: false; holderPid?: number } {
-		if (this.migrationBlocked) {
-			this.migrationBlocked = false;
-			this.migrationBlockedHolderPid = undefined;
-			if (retryMigration && !retryMigration()) {
-				return { ok: false, holderPid: this.migrationBlockedHolderPid };
-			}
-			if (this.migrationBlocked) {
-				return { ok: false, holderPid: this.migrationBlockedHolderPid };
-			}
-			if (this.ownsDirectory) {
-				return { ok: true, continuousOwnership: false };
-			}
-		}
+	acquireOwnership(): { ok: true; continuousOwnership: boolean } | { ok: false; holderPid?: number } {
 		if (this.ownsDirectory) {
 			const current = this.verifyCurrentOwnership();
 			if (current.ok) return { ok: true, continuousOwnership: true };
 			if (current.holderPid !== undefined) return current;
 			// Ownership was stolen/lost while cached; continue into full re-acquisition.
 		}
-		this.hasTrackedLockAttempt = true;
-		const res = this.acquireLockPair(this.lockPath, this.legacyLockPath, this.dir, true);
-		if (res.ok) {
-			this.ownsDirectory = true;
-		}
-		return { ...res, continuousOwnership: false } as
-			| { ok: true; continuousOwnership: boolean }
-			| { ok: false; holderPid?: number };
-	}
-
-	acquireLockPair(
-		lockPath: string,
-		legacyLockPath: string,
-		workerDirPath: string,
-		trackProvisional = false,
-	): { ok: true } | { ok: false; holderPid?: number } {
-		const lockParent = path.dirname(lockPath);
-		fs.mkdirSync(lockParent, { recursive: true });
-		this.cleanupStaleReclaimArtifacts(lockParent, path.basename(lockPath));
-		this.cleanupStaleReclaimArtifacts(workerDirPath, path.basename(legacyLockPath));
-
+		fs.mkdirSync(path.dirname(this.lockPath), { recursive: true });
 		const payload = JSON.stringify({
 			ownerId: this.ownerId,
 			pid: process.pid,
 			foregroundPid: process.pid,
 			createdAt: Date.now(),
 		} satisfies OwnerLock);
-		const legacySharedReclaim = `${lockPath}.reclaim`;
+		// Even a fresh hard-link claim must not land in the gap between an old
+		// reclaimer's read of a dead lock and its replacement of the primary file.
+		const sharedReclaim = `${this.lockPath}.reclaim`;
+		if (!this.acquireMarkerExclusive(sharedReclaim, payload)) return { ok: false };
+		try {
+			const res = this.acquireLockPair(payload);
+			if (!res.ok) return res;
+			this.ownsDirectory = true;
+			return { ok: true, continuousOwnership: false };
+		} finally {
+			this.releaseOwnedFile(sharedReclaim);
+		}
+	}
 
+	private acquireLockPair(payload: string): { ok: true } | { ok: false; holderPid?: number } {
+		const { lockPath, legacyLockPath, dir: workerDirPath } = this;
 		for (let attempt = 0; attempt < 5; attempt++) {
 			const strictLink = this.linkStrictPrepopulatedFile(lockPath, payload);
 			if (strictLink === "error") return { ok: false };
@@ -520,32 +391,21 @@ export class WorkerDirectoryLock {
 			}
 
 			if (strictLink === "no_hardlink") {
-				// On filesystems without hard links, hold `owner.lock.reclaim` before
-				// creating `owner.lock` via `openSync("wx")` so a concurrent `5f774dc`
-				// reclaimer cannot overwrite our lock with `renameSync`.
-				if (!this.acquireMarkerExclusive(legacySharedReclaim, payload)) {
-					this.sleepSync(25);
-					continue;
-				}
-				try {
-					const fallbackCreate = this.exclusiveCreatePrepopulatedFile(lockPath, payload);
-					if (fallbackCreate === "error") return { ok: false };
-					if (fallbackCreate === "ok") {
-						let legacyRes = this.acquireLegacyLockExclusive(undefined, legacyLockPath, workerDirPath);
-						if (!legacyRes.ok && legacyRes.holderPid === undefined) {
-							const orphanLegacyId = this.readDeadLegacyOwnerId(legacyLockPath);
-							if (orphanLegacyId) {
-								legacyRes = this.acquireLegacyLockExclusive(new Set([orphanLegacyId]), legacyLockPath, workerDirPath);
-							}
+				const fallbackCreate = this.exclusiveCreatePrepopulatedFile(lockPath, payload);
+				if (fallbackCreate === "error") return { ok: false };
+				if (fallbackCreate === "ok") {
+					let legacyRes = this.acquireLegacyLockExclusive(undefined, legacyLockPath, workerDirPath);
+					if (!legacyRes.ok && legacyRes.holderPid === undefined) {
+						const orphanLegacyId = this.readDeadLegacyOwnerId(legacyLockPath);
+						if (orphanLegacyId) {
+							legacyRes = this.acquireLegacyLockExclusive(new Set([orphanLegacyId]), legacyLockPath, workerDirPath);
 						}
-						if (!legacyRes.ok) {
-							this.releaseOwnedFile(lockPath);
-							return legacyRes;
-						}
-						return { ok: true };
 					}
-				} finally {
-					this.releaseOwnedFile(legacySharedReclaim);
+					if (!legacyRes.ok) {
+						this.releaseOwnedFile(lockPath);
+						return legacyRes;
+					}
+					return { ok: true };
 				}
 			}
 
@@ -565,7 +425,7 @@ export class WorkerDirectoryLock {
 					this.sleepSync(40);
 					continue;
 				}
-				const existing = JSON.parse(existingRaw) as Partial<OwnerLock>;
+				const existing = JSON.parse(existingRaw) as LegacyOwnerLock;
 				if (existing.ownerId === this.ownerId) {
 					const retryAllowed = new Set<string>();
 					if (typeof existing.migratedFromOwnerId === "string" && existing.migratedFromOwnerId.trim()) {
@@ -579,20 +439,13 @@ export class WorkerDirectoryLock {
 						workerDirPath,
 					);
 					if (!legacyRes.ok) return legacyRes;
-					if (trackProvisional) {
-						this.updateLockWorkerPid(undefined, true);
-						this.provisionalLockOwned = false;
-					}
+					this.updateLockWorkerPid(undefined, true);
+					this.provisionalLockOwned = false;
 					return { ok: true };
 				}
-				if (typeof existing.pid !== "number") {
-					this.sleepSync(40);
-					continue;
-				}
 				const livePid = this.isLockEntryAlive(existing);
-				if (livePid !== undefined) {
-					return { ok: false, holderPid: livePid };
-				}
+				if (livePid !== undefined) return { ok: false, holderPid: livePid };
+				if (!this.canReclaimEntry(existing)) return { ok: false };
 				if (typeof existing.ownerId === "string" && existing.ownerId.trim()) {
 					deadOwnerId = existing.ownerId;
 				}
@@ -605,99 +458,78 @@ export class WorkerDirectoryLock {
 				continue;
 			}
 
-			// Acquire BOTH the 5f774dc-compatible `owner.lock.reclaim` marker AND
-			// the per-dead-owner marker so mixed revisions serialize stale takeovers.
-			if (!this.acquireMarkerExclusive(legacySharedReclaim, payload)) {
+			// Also use the per-dead-owner mutex honored by mixed revisions.
+			const reclaimMutex = `${lockPath}.reclaim.${deadTag}`;
+			if (!this.acquireMarkerExclusive(reclaimMutex, payload)) {
 				this.sleepSync(25);
 				continue;
 			}
 			try {
-				const reclaimMutex = `${lockPath}.reclaim.${deadTag}`;
-				if (!this.acquireMarkerExclusive(reclaimMutex, payload)) {
-					this.sleepSync(25);
+				let recheckOwnerId: string | undefined;
+				let recheckMigrated: string | undefined;
+				try {
+					const recheckRaw = fs.readFileSync(lockPath, "utf-8");
+					const recheck = JSON.parse(recheckRaw) as LegacyOwnerLock;
+					recheckOwnerId = typeof recheck.ownerId === "string" ? recheck.ownerId : undefined;
+					recheckMigrated = typeof recheck.migratedFromOwnerId === "string" ? recheck.migratedFromOwnerId : undefined;
+					const livePid = this.isLockEntryAlive(recheck);
+					if (livePid !== undefined) return { ok: false, holderPid: livePid };
+					if (!this.canReclaimEntry(recheck)) return { ok: false };
+				} catch {
+					return { ok: false };
+				}
+				if (deadOwnerId !== undefined && recheckOwnerId !== deadOwnerId) {
 					continue;
 				}
+				// Record migratedFromOwnerId while replacing owner.lock so if this process
+				// crashes before updating worker/owner.lock.json, the next reclaimer can
+				// cleanly finish migrating the two-lock pair.
+				const rootLegacyId = recheckMigrated ?? priorMigratedOwnerId ?? recheckOwnerId ?? deadOwnerId;
+				const takeoverPayload = JSON.stringify({
+					ownerId: this.ownerId,
+					pid: process.pid,
+					foregroundPid: process.pid,
+					...(rootLegacyId ? { migratedFromOwnerId: rootLegacyId } : {}),
+					createdAt: Date.now(),
+				} satisfies OwnerLock);
 				try {
-					let recheckOwnerId: string | undefined;
-					let recheckMigrated: string | undefined;
-					try {
-						const recheckRaw = fs.readFileSync(lockPath, "utf-8");
-						const recheck = JSON.parse(recheckRaw) as Partial<OwnerLock>;
-						recheckOwnerId = typeof recheck.ownerId === "string" ? recheck.ownerId : undefined;
-						recheckMigrated = typeof recheck.migratedFromOwnerId === "string" ? recheck.migratedFromOwnerId : undefined;
-						if (typeof recheck.pid !== "number") {
-							return { ok: false };
-						}
-						const livePid = this.isLockEntryAlive(recheck);
-						if (livePid !== undefined) {
-							return { ok: false, holderPid: livePid };
-						}
-					} catch {
-						return { ok: false };
-					}
-					if (deadOwnerId !== undefined && recheckOwnerId !== deadOwnerId) {
+					fs.unlinkSync(lockPath);
+				} catch (unlinkErr) {
+					if ((unlinkErr as NodeJS.ErrnoException).code !== "ENOENT") {
+						this.sleepSync(15);
 						continue;
 					}
-					// Record migratedFromOwnerId while replacing owner.lock so if this process
-					// crashes before updating worker/owner.lock.json, the next reclaimer can
-					// cleanly finish migrating the two-lock pair.
-					const rootLegacyId = recheckMigrated ?? priorMigratedOwnerId ?? recheckOwnerId ?? deadOwnerId;
-					const takeoverPayload = JSON.stringify({
-						ownerId: this.ownerId,
-						pid: process.pid,
-						foregroundPid: process.pid,
-						...(rootLegacyId ? { migratedFromOwnerId: rootLegacyId } : {}),
-						createdAt: Date.now(),
-					} satisfies OwnerLock);
-					try {
-						fs.unlinkSync(lockPath);
-					} catch (unlinkErr) {
-						if ((unlinkErr as NodeJS.ErrnoException).code !== "ENOENT") {
-							this.sleepSync(15);
-							continue;
-						}
-					}
-					if (this.linkPrepopulatedFile(lockPath, takeoverPayload) !== "ok") {
-						continue;
-					}
-					const verified = JSON.parse(fs.readFileSync(lockPath, "utf-8")) as Partial<OwnerLock>;
-					if (verified.ownerId !== this.ownerId) {
-						return { ok: false };
-					}
-					if (trackProvisional) {
-						this.provisionalLockOwned = true;
-					}
-					const allowedLegacyIds = new Set<string>();
-					if (recheckOwnerId) allowedLegacyIds.add(recheckOwnerId);
-					if (deadOwnerId) allowedLegacyIds.add(deadOwnerId);
-					if (rootLegacyId) allowedLegacyIds.add(rootLegacyId);
-					// Also include any verified dead legacy lock left behind when a previous
-					// acquirer crashed between creating primary `owner.lock` and claiming
-					// `worker/owner.lock.json`.
-					const orphanLegacyId = this.readDeadLegacyOwnerId(legacyLockPath);
-					if (orphanLegacyId) allowedLegacyIds.add(orphanLegacyId);
-					const legacyRes = this.acquireLegacyLockExclusive(allowedLegacyIds, legacyLockPath, workerDirPath);
-					if (!legacyRes.ok) {
-						if (legacyRes.holderPid !== undefined) {
-							this.releaseOwnedFile(lockPath);
-							if (trackProvisional) this.provisionalLockOwned = false;
-						}
-						return legacyRes;
-					}
-					if (trackProvisional) {
-						this.updateLockWorkerPid(undefined, true);
+				}
+				if (this.linkPrepopulatedFile(lockPath, takeoverPayload) !== "ok") {
+					continue;
+				}
+				const verified = JSON.parse(fs.readFileSync(lockPath, "utf-8")) as Partial<OwnerLock>;
+				if (verified.ownerId !== this.ownerId) {
+					return { ok: false };
+				}
+				this.provisionalLockOwned = true;
+				const allowedLegacyIds = new Set<string>();
+				if (recheckOwnerId) allowedLegacyIds.add(recheckOwnerId);
+				if (deadOwnerId) allowedLegacyIds.add(deadOwnerId);
+				if (rootLegacyId) allowedLegacyIds.add(rootLegacyId);
+				// Also include any verified dead legacy lock left behind when a previous
+				// acquirer crashed between creating primary `owner.lock` and claiming
+				// `worker/owner.lock.json`.
+				const orphanLegacyId = this.readDeadLegacyOwnerId(legacyLockPath);
+				if (orphanLegacyId) allowedLegacyIds.add(orphanLegacyId);
+				const legacyRes = this.acquireLegacyLockExclusive(allowedLegacyIds, legacyLockPath, workerDirPath);
+				if (!legacyRes.ok) {
+					if (legacyRes.holderPid !== undefined) {
+						this.releaseOwnedFile(lockPath);
 						this.provisionalLockOwned = false;
 					}
-					this.cleanupStaleReclaimArtifacts(lockParent, path.basename(lockPath), this.ownerId);
-					this.cleanupStaleReclaimArtifacts(workerDirPath, path.basename(legacyLockPath), this.ownerId);
-					return { ok: true };
-				} finally {
-					this.releaseOwnedFile(reclaimMutex);
+					return legacyRes;
 				}
-			} catch {
-				this.sleepSync(15);
+				this.updateLockWorkerPid(undefined, true);
+				this.provisionalLockOwned = false;
+				return { ok: true };
 			} finally {
-				this.releaseOwnedFile(legacySharedReclaim);
+				this.releaseOwnedFile(reclaimMutex);
 			}
 		}
 		return { ok: false };
@@ -748,64 +580,224 @@ export class WorkerDirectoryLock {
 		return allOk;
 	}
 
-	private rollbackProvisionalLockPreservingProvenance(): void {
+	private rollbackProvisionalLockPreservingProvenance(): boolean {
+		const tmp = `${this.lockPath}.${randomUUID()}.rollback.tmp`;
 		try {
-			const raw = fs.readFileSync(this.lockPath, "utf-8");
-			const existing = JSON.parse(raw) as Partial<OwnerLock>;
-			if (existing.ownerId !== this.ownerId) return;
-			if (typeof existing.migratedFromOwnerId === "string" && existing.migratedFromOwnerId.trim()) {
-				// Preserve dead legacy ownerId provenance with an invalid dead PID (-1)
-				// so the next manager can finish reclaiming `worker/owner.lock.json`
-				// while our live foreground PID no longer blocks anyone.
-				const placeholder = JSON.stringify({
-					ownerId: existing.migratedFromOwnerId,
-					pid: -1,
-					createdAt: typeof existing.createdAt === "number" ? existing.createdAt : Date.now(),
-				} satisfies OwnerLock);
-				const tmp = `${this.lockPath}.${process.pid}.${this.ownerId}.rollback.tmp`;
-				let fd: number | undefined;
-				try {
-					fd = fs.openSync(tmp, "wx");
-					fs.writeFileSync(fd, placeholder, "utf-8");
-					const toClose = fd;
-					fd = undefined;
-					fs.closeSync(toClose);
-					fs.renameSync(tmp, this.lockPath);
-					return;
-				} catch {
-					if (fd !== undefined) {
-						const toClose = fd;
-						fd = undefined;
-						try {
-							fs.closeSync(toClose);
-						} catch {
-							// Ignore.
-						}
-					}
-					fs.rmSync(tmp, { force: true });
-					// Keep the provenance-bearing main lock intact if rollback write failed
-					// so the next owner can still read `migratedFromOwnerId`.
-					return;
-				}
+			const existing = JSON.parse(fs.readFileSync(this.lockPath, "utf-8")) as Partial<OwnerLock>;
+			if (existing.ownerId !== this.ownerId || !existing.migratedFromOwnerId?.trim()) {
+				return this.releaseOwnedFile(this.lockPath);
 			}
-			this.releaseOwnedFile(this.lockPath);
-		} catch {
-			// Best effort rollback.
+			// Retain the dead predecessor's provenance for legacy lock reclaimers.
+			fs.writeFileSync(tmp, JSON.stringify({
+				ownerId: existing.migratedFromOwnerId,
+				pid: -1,
+				createdAt: existing.createdAt ?? Date.now(),
+			} satisfies OwnerLock), { flag: "wx" });
+			fs.renameSync(tmp, this.lockPath);
+			this.ownedFiles.delete(this.lockPath);
+			return true;
+		} catch (error) {
+			return (error as NodeJS.ErrnoException).code === "ENOENT" && this.releaseOwnedFile(this.lockPath);
+		} finally {
+			try { fs.rmSync(tmp, { force: true }); } catch { /* Keep the current lock intact. */ }
 		}
 	}
 
-	releaseOwnership(): void {
-		if (!this.ownsDirectory && !this.provisionalLockOwned && !this.hasTrackedLockAttempt) return;
-		const wasFullOwner = this.ownsDirectory;
-		const wasProvisional = this.provisionalLockOwned;
+	releaseOwnership(): boolean {
 		this.ownsDirectory = false;
-		this.provisionalLockOwned = false;
-		this.hasTrackedLockAttempt = false;
-		if (!wasFullOwner && wasProvisional) {
-			this.rollbackProvisionalLockPreservingProvenance();
-		} else {
-			this.releaseOwnedFile(this.lockPath);
+		if (this.provisionalLockOwned && this.rollbackProvisionalLockPreservingProvenance()) {
+			this.provisionalLockOwned = false;
 		}
-		this.releaseOwnedFile(this.legacyLockPath);
+		for (const owned of this.ownedFiles) {
+			if (this.provisionalLockOwned && owned === this.lockPath) continue;
+			this.releaseOwnedFile(owned);
+		}
+		return !this.provisionalLockOwned && this.ownedFiles.size === 0;
 	}
 }
+
+interface LeaseHead {
+	epoch: number;
+	record?: OwnerLock;
+}
+
+/**
+ * The next numbered directory is an uncontended atomic claim, not a stale
+ * file to check and unlink. Its staged replacement is non-empty, so rename
+ * cannot overwrite another published claim. A closed claim is a tombstone;
+ * neither close nor stale recovery ever removes the highest epoch.
+ */
+export class RelayLifecycleLock {
+	readonly ownerId = randomUUID();
+	private epoch: number | undefined;
+	private readonly dir: string;
+
+	constructor(dir: string) {
+		this.dir = dir;
+	}
+
+	private recordPath(epoch: number): string {
+		return path.join(this.dir, String(epoch), "owner.json");
+	}
+
+	private head(): LeaseHead {
+		let entries: string[];
+		try {
+			if (!fs.lstatSync(this.dir).isDirectory()) throw new Error(`Not a lease directory: ${this.dir}`);
+			entries = fs.readdirSync(this.dir);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return { epoch: 0 };
+			throw error;
+		}
+		let epoch = 0;
+		for (const entry of entries) {
+			if (!/^[1-9]\d*$/.test(entry)) continue;
+			const number = Number(entry);
+			if (!Number.isSafeInteger(number)) throw new Error(`Invalid relay lease epoch: ${entry}`);
+			epoch = Math.max(epoch, number);
+		}
+		if (!epoch) return { epoch };
+		const record: OwnerLock = JSON.parse(fs.readFileSync(this.recordPath(epoch), "utf8"));
+		const validPid = (pid: number) => Number.isSafeInteger(pid) && pid > 0;
+		if (!record || typeof record.ownerId !== "string" || !record.ownerId ||
+			(!validPid(record.pid) && record.pid !== -1) ||
+			(record.foregroundPid !== undefined && !validPid(record.foregroundPid)) ||
+			(record.workerPid !== undefined && !validPid(record.workerPid))) {
+			throw new Error(`Unverified relay lease: ${this.dir}`);
+		}
+		return { epoch, record };
+	}
+
+	private livePid(record?: OwnerLock): number | undefined {
+		return [record?.pid, record?.foregroundPid, record?.workerPid]
+			.find((pid) => pid !== undefined && isPidAlive(pid));
+	}
+
+	/** Unknown or unreadable ownership throws rather than reporting the directory is idle. */
+	activePid(): number | undefined {
+		return this.livePid(this.head().record);
+	}
+
+	get ownsDirectory(): boolean {
+		return this.epoch !== undefined;
+	}
+
+	verifyCurrentOwnership(): { ok: true } | { ok: false; holderPid?: number } {
+		try {
+			const head = this.head();
+			return this.epoch === head.epoch && head.record?.ownerId === this.ownerId && head.record.pid !== -1
+				? { ok: true }
+				: { ok: false, holderPid: this.livePid(head.record) };
+		} catch {
+			return { ok: false };
+		}
+	}
+
+	acquireOwnership(): { ok: true; continuousOwnership: boolean } | { ok: false; holderPid?: number } {
+		if (this.ownsDirectory && this.verifyCurrentOwnership().ok) return { ok: true, continuousOwnership: true };
+		this.epoch = undefined;
+		try {
+			fs.mkdirSync(this.dir, { recursive: true });
+			const head = this.head();
+			const holderPid = this.livePid(head.record);
+			if (holderPid !== undefined) return { ok: false, holderPid };
+			const epoch = head.epoch + 1;
+			if (!Number.isSafeInteger(epoch)) return { ok: false };
+			const staged = fs.mkdtempSync(path.join(this.dir, ".claim-"));
+			try {
+				fs.writeFileSync(path.join(staged, "owner.json"), this.payload(process.pid), { flag: "wx" });
+				fs.renameSync(staged, path.join(this.dir, String(epoch)));
+			} finally {
+				try { fs.rmSync(staged, { recursive: true, force: true }); } catch { /* Unpublished staging is inert. */ }
+			}
+			this.epoch = epoch;
+			const verified = this.verifyCurrentOwnership();
+			if (!verified.ok) {
+				this.epoch = undefined;
+				return verified;
+			}
+			return { ok: true, continuousOwnership: false };
+		} catch {
+			return { ok: false };
+		}
+	}
+
+	private payload(pid: number, workerPid?: number): string {
+		return JSON.stringify({
+			ownerId: this.ownerId,
+			pid,
+			...(workerPid !== undefined ? { foregroundPid: process.pid, workerPid } : {}),
+			createdAt: Date.now(),
+		} satisfies OwnerLock);
+	}
+
+	private publish(pid: number, workerPid?: number): boolean {
+		if (this.epoch === undefined || !this.verifyCurrentOwnership().ok) return false;
+		const recordPath = this.recordPath(this.epoch);
+		const tmp = `${recordPath}.${randomUUID()}.tmp`;
+		try {
+			fs.writeFileSync(tmp, this.payload(pid, workerPid), { flag: "wx" });
+			fs.renameSync(tmp, recordPath);
+			return true;
+		} catch {
+			return false;
+		} finally {
+			try { fs.rmSync(tmp, { force: true }); } catch { /* Leave the last published record intact. */ }
+		}
+	}
+
+	updateLockWorkerPid(workerPid: number | undefined): boolean {
+		return this.publish(workerPid ?? process.pid, workerPid);
+	}
+
+	releaseOwnership(): boolean {
+		if (this.epoch === undefined) return true;
+		if (!this.publish(-1)) {
+			try {
+				const current = this.head();
+				if (current.epoch === this.epoch && current.record?.ownerId === this.ownerId && current.record.pid !== -1) {
+					return false; // Keep the epoch so a later release can retry the tombstone.
+				}
+			} catch {
+				return false;
+			}
+		}
+		this.epoch = undefined;
+		return true;
+	}
+
+	/** The worker cannot enter Pi until its own PID is durably visible to a future owner. */
+	workerStartupEnv(): Record<string, string> {
+		if (this.epoch === undefined || !this.verifyCurrentOwnership().ok) throw new Error("Relay worker lease was lost before spawn.");
+		const nodeOptions = process.env.NODE_OPTIONS;
+		const gate = JSON.stringify({ file: this.recordPath(this.epoch), owner: this.ownerId, parent: process.pid, nodeOptions });
+		return {
+			MPEP_RELAY_START_GATE: gate,
+			NODE_OPTIONS: `${nodeOptions ? `${nodeOptions} ` : ""}--import=data:text/javascript,${encodeURIComponent(WORKER_START_GATE)}`,
+		};
+	}
+}
+
+// A foreground crash between spawn() and PID publication must not leave an
+// unrecorded writer running Pi. Restore NODE_OPTIONS before loading Pi so its
+// own subprocesses never inherit this process-specific startup gate.
+const WORKER_START_GATE = `
+import { readFileSync } from "node:fs";
+if (process.env.MPEP_RELAY_START_GATE) {
+	const gate = JSON.parse(process.env.MPEP_RELAY_START_GATE);
+	delete process.env.MPEP_RELAY_START_GATE;
+	if (gate.nodeOptions === undefined) delete process.env.NODE_OPTIONS;
+	else process.env.NODE_OPTIONS = gate.nodeOptions;
+	const wait = new Int32Array(new SharedArrayBuffer(4));
+	const deadline = Date.now() + 5000;
+	for (;;) {
+		let record;
+		try { record = JSON.parse(readFileSync(gate.file, "utf8")); } catch { process.exit(1); }
+		if (record.ownerId !== gate.owner || record.pid === -1) process.exit(1);
+		if (record.workerPid === process.pid && record.foregroundPid === gate.parent) break;
+		try { process.kill(gate.parent, 0); } catch (error) { if (error.code !== "EPERM") process.exit(1); }
+		if (Date.now() >= deadline) process.exit(1);
+		Atomics.wait(wait, 0, 0, 20);
+	}
+}
+`;

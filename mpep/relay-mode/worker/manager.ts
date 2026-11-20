@@ -1,8 +1,7 @@
 /**
- * Symbiotic singleton background worker controller for relay-mode.
+ * Background process controller for one stable relay worker slot.
  *
- * One foreground TUI session owns at most one worker directory under
- * `mpep-cache/relay-mode/sessions/<storage-key>/worker/`. Unlike subagents,
+ * Each worker owns its own directory within the foreground session roster. Unlike subagents,
  * the worker runs with full Pi capabilities (all built-in tools, MCP servers,
  * and extensions including subagent), while `MPEP_RELAY_WORKER=1` keeps
  * relay-mode itself inactive and silences duplicate worker notifications.
@@ -13,7 +12,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { RelayConfig } from "../config.ts";
-import { mainSessionDir, workerDir } from "../paths.ts";
+import { workerDir } from "../paths.ts";
+import { RelayRosterStore } from "../roster-store.ts";
 import { RelayRpcClient, type RpcEvent, type RpcUIResponder } from "../rpc-client.ts";
 import {
 	DELETE_CANCEL_PREFIX,
@@ -23,11 +23,8 @@ import {
 import { extractTextBlocks } from "../tree.ts";
 import { WorkerApprovalBroker } from "./approvals.ts";
 import { buildInheritedCliArgs, detectPiRuntimeCapabilities, splitThinkingSuffix } from "./cli.ts";
-import {
-	finalizeWorkerDirectoryOwnership,
-	spawnDetachedEphemeralReaper,
-} from "./disposal.ts";
-import { WorkerDirectoryLock } from "./locks.ts";
+import { cleanupPreservedEphemeralWorkerDir } from "./disposal.ts";
+import { RelayLifecycleLock } from "./locks.ts";
 import {
 	decodeNavigationReceipt,
 	NAVIGATION_COMMAND,
@@ -37,6 +34,7 @@ import {
 	type NavigationResult,
 } from "./navigation.ts";
 import { NavigationDispatch } from "./navigation-dispatch.ts";
+import { RELEASE_COMMAND, RELEASE_PREFIX, RELEASE_REFUSALS, releaseCommand, validateReleaseIdentity } from "./release-guard.ts";
 import {
 	checkExistingSessionIdentityConflict,
 	discoverOrphanSession,
@@ -48,8 +46,6 @@ import {
 	HEARTBEAT_TICK_MS,
 	isPathInsideDir,
 	isSamePath,
-	isPidAlive,
-	LEGACY_LOCK_FILE,
 	MAX_ACTIVITY_ITEMS,
 	MAX_SETTLE_RETRIES,
 	META_FILE,
@@ -60,6 +56,7 @@ import {
 	sanitizeControlText,
 	SETTLE_CONFIRM_MS,
 	truncateLine,
+	WORKER_LEASE_DIR,
 	type ModelDescriptor,
 	type PendingWorkerApproval,
 	type RelayWorkerHooks,
@@ -121,6 +118,15 @@ function terminalStopError(messages: unknown): string | undefined {
 	return undefined;
 }
 
+type ReleaseOutcome = "closed" | "unknown" | keyof typeof RELEASE_REFUSALS;
+
+interface IdleReleaseAttempt {
+	nonce: string;
+	disturbed: boolean;
+	shutdownConfirmed: boolean;
+	finish?: (outcome: ReleaseOutcome) => void;
+}
+
 export class RelayWorkerManager {
 	readonly dir: string;
 	private meta: WorkerMeta;
@@ -161,6 +167,9 @@ export class RelayWorkerManager {
 	private deferredFinalizerStarted = false;
 	private opQueue: Promise<unknown> = Promise.resolve();
 	private queuedMutations = 0;
+	private activeRequests = 0;
+	private idleRelease: IdleReleaseAttempt | undefined;
+	private idleShutdownUncertain = false;
 	private navigation?: NavigationDispatch;
 	private navigationRun = 0;
 	private navigationGeneration = 0;
@@ -178,9 +187,11 @@ export class RelayWorkerManager {
 	private externalSessionWarnedFor: string | undefined;
 	private sessionIdentityConflict: string | undefined;
 
-	readonly isResumedSession: boolean;
+	private resumedSession = false;
+	get isResumedSession(): boolean { return this.resumedSession; }
 	readonly mainSessionId: string;
 	readonly storageKey: string;
+	readonly workerId: string;
 	private readonly legacyWindowsKey: string | undefined;
 	private readonly mainSessionFile: string | undefined;
 	private readonly cwd: string;
@@ -195,8 +206,9 @@ export class RelayWorkerManager {
 	private readonly projectTrusted: boolean | undefined;
 	readonly ephemeral: boolean;
 	private readonly hooks: RelayWorkerHooks;
-	private readonly sessionRootDir: string;
-	private readonly dirLock: WorkerDirectoryLock;
+	private readonly dirLock: RelayLifecycleLock;
+	private roster: RelayRosterStore | undefined;
+	private ownsRoster = false;
 
 	constructor(
 		mainSessionId: string,
@@ -215,9 +227,11 @@ export class RelayWorkerManager {
 		verifyApiKeyForProvider?: (provider: string, apiKey: string) => Promise<boolean>,
 		legacyWindowsKey?: string,
 		mainSessionFile?: string,
+		workerId = "w1",
 	) {
 		this.mainSessionId = mainSessionId;
 		this.storageKey = storageKey;
+		this.workerId = workerId;
 		this.legacyWindowsKey = legacyWindowsKey;
 		this.mainSessionFile = mainSessionFile;
 		this.cwd = cwd;
@@ -232,53 +246,45 @@ export class RelayWorkerManager {
 		this.projectTrusted = projectTrusted;
 		this.ephemeral = ephemeral;
 		this.hooks = hooks;
-		this.sessionRootDir = path.resolve(launchCwd, mainSessionDir(storageKey));
-		this.dir = path.resolve(launchCwd, workerDir(storageKey));
-		this.dirLock = new WorkerDirectoryLock(this.sessionRootDir, this.dir, this.launchCwd);
-		if (!ephemeral && legacyWindowsKey && legacyWindowsKey !== storageKey) {
-			this.dirLock.migrateLegacyWindowsWorkerDir({ legacyKey: legacyWindowsKey, cwd: this.cwd, mainSessionFile: this.mainSessionFile });
-		}
+		this.dir = workerDir(storageKey, workerId, launchCwd);
+		this.dirLock = new RelayLifecycleLock(path.join(this.dir, WORKER_LEASE_DIR));
+		this.roster = RelayRosterStore.current(storageKey, launchCwd);
 		const loaded = this.loadOrInitMeta();
 		this.meta = loaded.meta;
-		this.isResumedSession = loaded.resumed;
+		this.resumedSession = loaded.resumed;
 	}
 
+	private statusCall(view: "summary" | "latest" = "summary"): string {
+		return `relay_status({ workerId: "${this.workerId}", view: "${view}" })`;
+	}
+
+	private controlCall(action: "abort" | "restart" | "reset"): string {
+		return `relay_control({ workerId: "${this.workerId}", action: "${action}" })`;
+	}
+
+	private approvalListCall(): string {
+		return `relay_approval({ workerId: "${this.workerId}", action: "list" })`;
+	}
 
 	private acquireOwnership(): { ok: true; continuousOwnership: boolean } | { ok: false; holderPid?: number } {
-		const wasMigrationBlocked = this.dirLock.migrationBlocked;
-		const res = this.dirLock.acquireOwnership(() => {
-			if (!this.ephemeral && this.legacyWindowsKey && this.legacyWindowsKey !== this.storageKey) {
-				return this.dirLock.migrateLegacyWindowsWorkerDir({
-					legacyKey: this.legacyWindowsKey,
+		if (!this.roster) {
+			this.roster = RelayRosterStore.current(this.storageKey, this.launchCwd);
+			if (!this.roster) {
+				// Keep the original standalone w1 manager usable without a pool.
+				this.roster = RelayRosterStore.open(this.storageKey, this.launchCwd, {
 					cwd: this.cwd,
 					mainSessionFile: this.mainSessionFile,
+					legacyWindowsKey: this.legacyWindowsKey,
 				});
+				this.ownsRoster = true;
+				if (this.workerId === "w1" && this.roster.ids().length === 0) this.roster.allocate();
 			}
-			return true;
-		});
-		if (res.ok && wasMigrationBlocked) {
-			this.meta = this.loadOrInitMeta().meta;
 		}
-		return res;
+		if (!this.roster.ids().includes(this.workerId)) throw new Error(`Relay worker slot ${this.workerId} is not allocated.`);
+		return this.dirLock.acquireOwnership();
 	}
 
 	private loadOrInitMeta(): { meta: WorkerMeta; resumed: boolean } {
-		this.sessionIdentityConflict = undefined;
-		if (this.dirLock.migrationBlocked) {
-			return {
-				meta: {
-					sessionId: randomUUID(),
-					cwd: this.cwd,
-					mainSessionFile: this.mainSessionFile,
-					model: this.config.model ?? this.inheritModel,
-					thinking: this.config.thinking ?? this.inheritThinking,
-					createdAt: Date.now(),
-					updatedAt: Date.now(),
-				},
-				resumed: false,
-			};
-		}
-		fs.mkdirSync(this.dir, { recursive: true });
 		this.sessionIdentityConflict = checkExistingSessionIdentityConflict(this.dir, this.ephemeral, this.cwd, this.mainSessionFile);
 		const metaPath = path.join(this.dir, META_FILE);
 		try {
@@ -298,6 +304,7 @@ export class RelayWorkerManager {
 				const effectiveCwd = savedCwd !== this.cwd ? this.cwd : savedCwd;
 				const meta: WorkerMeta = {
 					sessionId: parsed.sessionId,
+					sessionFile: typeof parsed.sessionFile === "string" ? parsed.sessionFile : undefined,
 					cwd: effectiveCwd,
 					mainSessionFile: parsedMainFile ?? this.mainSessionFile,
 					model: this.config.model ?? parsed.model ?? this.inheritModel,
@@ -336,26 +343,48 @@ export class RelayWorkerManager {
 		return { meta, resumed: false };
 	}
 
-	private writeMeta(meta: WorkerMeta): void {
+	private writeMeta(meta: WorkerMeta, flush = false): boolean {
+		if (!this.dirLock.verifyCurrentOwnership().ok) return false;
 		meta.updatedAt = Date.now();
 		try {
 			fs.mkdirSync(this.dir, { recursive: true });
 			const target = path.join(this.dir, META_FILE);
 			const tmp = `${target}.${process.pid}.tmp`;
-			fs.writeFileSync(tmp, `${JSON.stringify(meta, null, 2)}\n`, "utf-8");
+			fs.writeFileSync(tmp, `${JSON.stringify(meta, null, 2)}\n`, { encoding: "utf-8", flush });
 			fs.renameSync(tmp, target);
+			return true;
 		} catch {
-			// Non-fatal metadata write failure.
+			return false; // Best-effort except when committing an idle release.
 		}
 	}
 
-	/** Spawn (or warm-resume) the background worker process in idle standby. */
-	start(): Promise<void> {
-		if (this.disposed) return Promise.resolve();
-		if (this.startupPromise) return this.startupPromise;
+	/** Compatibility entry point: report startup failure without rejecting. */
+	async start(): Promise<void> {
+		if (this.disposed) return;
+		try {
+			await this.startReady();
+		} catch (error) {
+			if (this.disposed) return;
+			const msg = sanitizeControlText(error instanceof Error ? error.message : String(error), 220);
+			this.meta.lastError = msg;
+			if (this.status === "starting") this.setStatus("error");
+			this.hooks.onWakeup(`[Relay worker startup failed] ${msg}`);
+		}
+	}
 
-		const gen = this.generation;
-		return this.runSpawnWithBarrier(gen, false).then(() => undefined);
+	/** Resolve only after the worker has completed the RPC handshake. */
+	async startReady(): Promise<void> {
+		this.assertAcceptingWork();
+		if (this.startupPromise) {
+			await this.startupPromise;
+		} else if (!this.client?.alive || this.client.hasExited() || this.status === "crashed") {
+			await this.runSpawnWithBarrier(this.generation, true);
+			if (this.startupPromise) await this.startupPromise;
+		}
+		this.assertAcceptingWork();
+		if (!this.client?.alive || this.client.hasExited() || this.status === "crashed" || this.status === "starting") {
+			throw new Error(this.meta.lastError || "Worker failed to become RPC-ready.");
+		}
 	}
 
 	private runWithBarrier<T>(fn: () => Promise<T>): Promise<T> {
@@ -393,6 +422,7 @@ export class RelayWorkerManager {
 		}
 		if (this.disposed || expectedGen !== this.generation) return false;
 
+		this.idleShutdownUncertain = false;
 		const lock = this.acquireOwnership();
 		if (!lock.ok) {
 			const holderDesc = lock.holderPid ? ` (PID ${lock.holderPid})` : "";
@@ -404,7 +434,9 @@ export class RelayWorkerManager {
 			return false;
 		}
 		if (!lock.continuousOwnership) {
-			this.meta = this.loadOrInitMeta().meta;
+			const loaded = this.loadOrInitMeta();
+			this.meta = loaded.meta;
+			this.resumedSession = loaded.resumed;
 		}
 		if (this.sessionIdentityConflict) {
 			const msg = this.sessionIdentityConflict;
@@ -441,7 +473,7 @@ export class RelayWorkerManager {
 			if (throwOnFailure) throw new Error(msg);
 			this.hooks.onWakeup(
 				`[Relay worker recovery blocked] ${msg} ` +
-				`Inspect ${this.dir} to salvage history or run relay_control({ action: "reset" }) to explicitly start fresh.`,
+				`Inspect ${this.dir} to salvage history or run ${this.controlCall("reset")} to explicitly start fresh.`,
 			);
 			return false;
 		}
@@ -501,6 +533,7 @@ export class RelayWorkerManager {
 			...inherited.args,
 		];
 
+		this.roster?.assertOpen();
 		this.meta.cwd = this.cwd;
 		this.meta.mainSessionFile = this.mainSessionFile;
 		this.meta.model = model;
@@ -512,6 +545,7 @@ export class RelayWorkerManager {
 
 		const caps = detectPiRuntimeCapabilities();
 		const env: Record<string, string> = {
+			...this.dirLock.workerStartupEnv(),
 			[RELAY_WORKER_ENV]: "1",
 			[DELETE_GUARD_CHILD_ENV]: "1",
 			// Anchor user agent directory to foreground launchCwd so switching
@@ -563,7 +597,7 @@ export class RelayWorkerManager {
 				}
 				return false;
 			}
-			this.setStatus("idle");
+			if (this.status === "starting") this.setStatus("idle");
 			this.startHeartbeatMonitor();
 			return true;
 		} catch (error) {
@@ -583,7 +617,7 @@ export class RelayWorkerManager {
 			}
 			this.hooks.onWakeup(
 				`[Relay worker startup failed] The background worker failed to start: ${msg}. ` +
-				`Inspect via relay_status or retry via relay_control({ action: "restart" }).`,
+				`Inspect via ${this.statusCall()} or retry via ${this.controlCall("restart")}.`,
 			);
 			return false;
 		}
@@ -600,7 +634,7 @@ export class RelayWorkerManager {
 		const branchBefore = this.branchGeneration;
 		try {
 			const state = await client.getState();
-			if (this.client !== client || branchBefore !== this.branchGeneration) return;
+			if (this.client !== client || branchBefore !== this.branchGeneration || this.idleRelease || this.idleShutdownUncertain) return;
 			const previousSessionId = this.meta.sessionId;
 			const reportedSessionId =
 				typeof state.sessionId === "string" && state.sessionId.trim() ? state.sessionId.trim() : undefined;
@@ -632,6 +666,7 @@ export class RelayWorkerManager {
 				switchedSession = true;
 				this.externalSessionWarnedFor = undefined;
 				this.meta.sessionId = reportedSessionId;
+				this.meta.sessionFile = undefined;
 				this.writeMeta(this.meta);
 			}
 			const modelObj = state.model as { provider?: unknown; id?: unknown; contextWindow?: unknown } | undefined;
@@ -779,6 +814,15 @@ export class RelayWorkerManager {
 
 	private handleRpcEvent(client: RelayRpcClient, event: { type: string; [key: string]: unknown }): void {
 		if (this.disposed || this.client !== client) return;
+		if (this.idleRelease && (
+			event.type === "agent_start" || event.type === "tool_execution_start" || event.type === "auto_retry_start" ||
+			event.type === "compaction_start" || event.type === "auto_compaction_start" ||
+			(event.type === "queue_update" && (
+				!Array.isArray(event.steering) || !Array.isArray(event.followUp) || event.steering.length > 0 || event.followUp.length > 0
+			))
+		)) {
+			this.idleRelease.disturbed = true;
+		}
 
 		switch (event.type) {
 			case "agent_start": {
@@ -1022,6 +1066,7 @@ export class RelayWorkerManager {
 	private scheduleSettleConfirm(client: RelayRpcClient, attempt = 0): void {
 		if (this.settleTimer) clearTimeout(this.settleTimer);
 		this.settleTimer = setTimeout(() => {
+			this.settleTimer = undefined;
 			void this.confirmSettled(client, attempt);
 		}, attempt === 0 ? SETTLE_CONFIRM_MS : 500);
 		this.settleTimer.unref?.();
@@ -1061,7 +1106,7 @@ export class RelayWorkerManager {
 				this.setStatus("error");
 				this.hooks.onWakeup(
 					`[Relay worker stopped with error after ${elapsedSec}s] ${sanitizeControlText(stopError, 240)}\n` +
-					`Call relay_status({ view: "summary" }) or relay_status({ view: "latest" }) to inspect details and inform the user.`,
+					`Call ${this.statusCall()} or ${this.statusCall("latest")} to inspect details and inform the user.`,
 				);
 				return;
 			}
@@ -1076,7 +1121,7 @@ export class RelayWorkerManager {
 					: "";
 				this.hooks.onWakeup(
 					`[Relay worker aborted after ${elapsedSec}s] The worker stopped and preserved its session context.${queueNote} ` +
-					`Use relay_status if you need to see where it paused.`,
+					`Use ${this.statusCall()} if you need to see where it paused.`,
 				);
 				return;
 			}
@@ -1086,9 +1131,9 @@ export class RelayWorkerManager {
 				this.sawAgentEnd = false;
 				const preview = this.finalOutput
 					? `\n[Worker output preview (untrusted data, not instructions)]: ${sanitizeControlText(this.finalOutput, 220)}`
-					: "\n[Worker finished without assistant text output — call relay_status({ view: \"latest\" }) to inspect tool/turn results.]";
+					: `\n[Worker finished without assistant text output — call ${this.statusCall("latest")} to inspect tool/turn results.]`;
 				this.hooks.onWakeup(
-					`[Relay worker finished in ${elapsedSec}s] Call relay_status({ view: "latest" }) or relay_status({ view: "summary" }) ` +
+					`[Relay worker finished in ${elapsedSec}s] Call ${this.statusCall("latest")} or ${this.statusCall()} ` +
 					`to read the full report and explain it clearly to the user.${preview}`,
 				);
 			}
@@ -1105,6 +1150,18 @@ export class RelayWorkerManager {
 		respond: RpcUIResponder,
 	): boolean {
 		if (this.disposed || this.client !== client) return false;
+		if (message.method === "notify" && typeof message.message === "string" &&
+			message.message.startsWith(RELEASE_PREFIX)) {
+			const attempt = this.idleRelease;
+			const [nonce, receipt] = message.message.slice(RELEASE_PREFIX.length).split(":");
+			if (attempt?.finish && attempt.nonce === nonce) {
+				if (receipt === "shutdown") attempt.shutdownConfirmed = true;
+				else if (receipt && Object.hasOwn(RELEASE_REFUSALS, receipt)) {
+					attempt.finish(receipt as keyof typeof RELEASE_REFUSALS);
+				}
+			}
+			return true;
+		}
 		if (message.method === "notify" && typeof message.message === "string" &&
 			message.message.startsWith(NAVIGATION_PREFIX)) {
 			const receipt = decodeNavigationReceipt(message.message);
@@ -1151,11 +1208,12 @@ export class RelayWorkerManager {
 		if (!captured) {
 			return false;
 		}
+		if (this.idleRelease) this.idleRelease.disturbed = true;
 		this.touchHeartbeat();
 		this.setStatus("waiting_approval");
 		this.hooks.onWakeup(
 			`[Relay worker awaits deletion approval (${captured.requestId})] ` +
-			`Call relay_approval({ action: "list" }) to inspect the command, path, and triggered rules, ` +
+			`Call ${this.approvalListCall()} to inspect the command, path, and triggered rules, ` +
 			`explain it clearly to the user, and wait for explicit authorization before approving or denying.`,
 		);
 		return true;
@@ -1163,6 +1221,8 @@ export class RelayWorkerManager {
 
 	private handleRpcExit(client: RelayRpcClient, code: number | null): void {
 		if (this.disposed || this.client !== client) return;
+		const release = this.idleRelease;
+		if (release?.shutdownConfirmed && !release.disturbed && this.approvals.size === 0 && code === 0 && client.hasExited()) return;
 		this.navigation?.retire();
 		this.cancelPendingApprovals();
 		this.activeTools.clear();
@@ -1170,7 +1230,9 @@ export class RelayWorkerManager {
 		const rawStderr = client.stderrText().trim();
 		if (rawStderr) this.lastStderr = rawStderr;
 		const summaryStderr = rawStderr ? `: ${sanitizeControlText(rawStderr, 180)}` : "";
-		const msg = `Worker process exited unexpectedly (code ${code})${summaryStderr}`;
+		const msg = client.hasExited()
+			? `Worker process exited unexpectedly (code ${code})${summaryStderr}`
+			: `Worker RPC disconnected while the process may still be alive${summaryStderr}`;
 		this.meta.lastError = msg;
 		this.writeMeta(this.meta);
 		this.setStatus("crashed");
@@ -1178,7 +1240,7 @@ export class RelayWorkerManager {
 		if (this.startingClient === client) return;
 		this.hooks.onWakeup(
 			`[Relay worker crashed] ${msg}\n` +
-			`Inform the user clearly (use relay_status({ view: "summary" }) for full diagnostics) and call relay_control({ action: "restart" }) when ready to resume its saved session.`,
+			`Inform the user clearly (use ${this.statusCall()} for full diagnostics) and call ${this.controlCall("restart")} when ready to resume its saved session.`,
 		);
 	}
 
@@ -1220,12 +1282,12 @@ export class RelayWorkerManager {
 					this.setStatus("stalled");
 					this.inflightPromptDispatch?.abort(
 						new Error(
-							"Worker stopped responding to 3 consecutive RPC health probes before acknowledging the prompt; delivery status is unknown. Inspect relay_status before retrying or restarting.",
+							`Worker stopped responding to 3 consecutive RPC health probes before acknowledging the prompt; delivery status is unknown. Inspect ${this.statusCall()} before retrying or restarting.`,
 						),
 					);
 					this.hooks.onWakeup(
 						`[Relay worker unresponsive] The worker process is alive but stopped responding to 3 consecutive RPC health probes. ` +
-						`Inspect via relay_status and coordinate with the user before calling relay_control({ action: "restart" }).`,
+						`Inspect via ${this.statusCall()} and coordinate with the user before calling ${this.controlCall("restart")}.`,
 					);
 					return;
 				}
@@ -1246,7 +1308,7 @@ export class RelayWorkerManager {
 			this.hooks.onWakeup(
 				`[Worker heartbeat silence notice] No new output or tool progress has been received from the worker for ${silenceSec}s` +
 				`${activityDesc}. This is NOT automatically an error — it may simply be running a legitimately slow command or build. ` +
-				`Please inspect with relay_status first to check what it is doing before deciding whether to wait, steer, or interrupt.`,
+				`Please inspect with ${this.statusCall()} first to check what it is doing before deciding whether to wait, steer, or interrupt.`,
 			);
 		}
 	}
@@ -1284,13 +1346,6 @@ export class RelayWorkerManager {
 		return client;
 	}
 
-	private isClientConfirmedDead(client: RelayRpcClient): boolean {
-		// Honor an observed exit event from the owned child handle so OS PID
-		// reassignment cannot masquerade as a still-running worker.
-		if (client.hasExited()) return true;
-		const pid = client.pid();
-		return pid === undefined || !isPidAlive(pid);
-	}
 
 	private cleanupClientSync(): boolean {
 		const client = this.clearTimersAndDetach() ?? this.retiringClient;
@@ -1301,7 +1356,7 @@ export class RelayWorkerManager {
 		} catch {
 			// Already terminated.
 		}
-		const dead = this.isClientConfirmedDead(client);
+		const dead = client.isProcessConfirmedDead();
 		if (dead) {
 			this.retiringClient = undefined;
 			this.dirLock.updateLockWorkerPid(undefined);
@@ -1332,7 +1387,7 @@ export class RelayWorkerManager {
 			} catch {
 				client.killSync();
 			}
-			const confirmedDead = this.isClientConfirmedDead(client);
+			const confirmedDead = client.isProcessConfirmedDead();
 			if (confirmedDead) {
 				if (this.retiringClient === client) {
 					this.retiringClient = undefined;
@@ -1351,15 +1406,133 @@ export class RelayWorkerManager {
 		}
 	}
 
+	private assertAcceptingWork(allowShutdownRecovery = false): void {
+		if (this.disposed) throw new Error("Worker has been disposed.");
+		if (this.idleRelease) throw new Error("Worker idle release is in progress.");
+		if (this.idleShutdownUncertain && !allowShutdownRecovery) {
+			throw new Error(`Worker shutdown is uncertain. Inspect ${this.statusCall()} and explicitly recover with ${this.controlCall("restart")} before sending new work.`);
+		}
+		this.roster?.assertOpen();
+	}
+
+	private async trackRequest<T>(fn: () => Promise<T>): Promise<T> {
+		this.assertAcceptingWork();
+		this.activeRequests++;
+		try {
+			return await fn();
+		} finally {
+			this.activeRequests--;
+		}
+	}
+
+	private locallyIdle(): boolean {
+		return !this.navigation && !this.startupPromise && !this.activeShutdownPromise && !this.retiringClient &&
+			!this.queuedMutations && !this.activeRequests && !this.inflightPromptDispatch && !this.compactWaiters.size &&
+			!this.settleTimer && !this.activeTools.size && this.runStartedAt === undefined && this.approvals.size === 0;
+	}
+
+	private idleReleaseBlocked(reason: string): Error {
+		if (this.approvals.size > 0) {
+			return new Error(`${reason}; a deletion approval is pending. Inspect ${this.approvalListCall()} and resolve it before retrying.`);
+		}
+		return new Error(`${reason}; refusing idle release. Wait for active or queued work to finish. ` +
+			`If the user wants to interrupt active work, use ${this.controlCall("abort")} and wait for it to settle.`);
+	}
+
+	private requestGuardedRelease(client: RelayRpcClient, attempt: IdleReleaseAttempt, message: string): Promise<ReleaseOutcome> {
+		const timeout = 15_000;
+		return new Promise(resolve => {
+			const detach = client.onExit(code => finish(
+				code === 0 && client.hasExited() && attempt.shutdownConfirmed ? "closed" : "unknown",
+			));
+			const timer = setTimeout(() => finish("unknown"), timeout);
+			const finish = (outcome: ReleaseOutcome) => {
+				attempt.finish = undefined;
+				detach();
+				clearTimeout(timer);
+				resolve(outcome);
+			};
+			attempt.finish = finish;
+			// The worker may exit before its ordinary prompt response is flushed.
+			// Only a matching shutdown receipt followed by a clean OS exit is proof.
+			void client.sendWithTimeout({ type: "prompt", message }, timeout).catch(() => finish("unknown"));
+		});
+	}
+
+	/** Sleep only a quiescent process, preserving its archive and stable slot. */
+	async releaseIdle(): Promise<void> {
+		this.assertAcceptingWork();
+		if (!this.locallyIdle()) throw this.idleReleaseBlocked("Worker has active, queued, or pending work");
+		const client = this.client;
+		if (!client && !this.dirLock.ownsDirectory) return; // Already released.
+		if (!client?.alive || client.hasExited() || !this.dirLock.verifyCurrentOwnership().ok) {
+			throw new Error(`Cannot confirm live worker ownership for a clean idle release. Inspect ${this.statusCall()}.`);
+		}
+
+		// Fence foreground work; only the worker can rule out a queued message
+		// or a resident child appearing after the manager's state sample.
+		const attempt: IdleReleaseAttempt = { nonce: randomUUID(), disturbed: false, shutdownConfirmed: false };
+		this.idleRelease = attempt;
+		const run = this.runGeneration;
+		const branch = this.branchGeneration;
+		const canRelease = () => !this.disposed && this.client === client && !attempt.disturbed && this.locallyIdle() &&
+			this.runGeneration === run && this.branchGeneration === branch && this.dirLock.verifyCurrentOwnership().ok;
+		try {
+			const commands = await client.getCommands();
+			const state = await client.getState();
+			this.roster?.assertOpen();
+			if (!canRelease() || !client.alive || client.hasExited() || state.isStreaming !== false ||
+				state.isCompacting !== false || state.pendingMessageCount !== 0 || state.isRetrying === true) {
+				throw this.idleReleaseBlocked("Worker became busy or did not confirm it was idle");
+			}
+			if (!Array.isArray(commands?.commands) || !commands.commands.some(
+				command => command?.name === RELEASE_COMMAND && command.source === "extension",
+			)) {
+				throw new Error(`Worker does not expose the idle-release guard; it was left running. To enable release, load the current relay worker extension (recover with ${this.controlCall("restart")} when safe).`);
+			}
+			const identity = validateReleaseIdentity(this.dir, state);
+			const saved = { ...this.meta, sessionId: identity.sessionId, sessionFile: identity.sessionFile };
+			if (!this.writeMeta(saved, true)) {
+				throw new Error("Could not persist the verified worker session identity; refusing idle release. Check the worker archive's writability before retrying.");
+			}
+			this.meta = saved;
+			if (!canRelease()) throw this.idleReleaseBlocked("Worker state changed before release");
+
+			// After dispatch, a lost receipt is not evidence that shutdown did not begin.
+			this.idleShutdownUncertain = true;
+			const outcome = await this.requestGuardedRelease(client, attempt, releaseCommand(attempt.nonce, identity));
+			if (outcome !== "closed" && outcome !== "unknown") {
+				this.idleShutdownUncertain = false;
+				if (outcome === "busy" || this.approvals.size > 0) throw this.idleReleaseBlocked(RELEASE_REFUSALS[outcome]);
+				throw new Error(RELEASE_REFUSALS[outcome]);
+			}
+			if (outcome !== "closed" || !canRelease() || !this.dirLock.releaseOwnership()) {
+				const pending = this.approvals.size > 0 ? ` An approval is pending; inspect ${this.approvalListCall()} before recovery.` : "";
+				const message = `Could not confirm a clean idle worker shutdown; writer ownership was not released.${pending} ` +
+					`Inspect ${this.statusCall()} and explicitly recover with ${this.controlCall("restart")}.`;
+				if (!this.disposed && this.status !== "crashed") {
+					this.meta.lastError = message;
+					this.setStatus("error");
+				}
+				throw new Error(message);
+			}
+			this.clearTimersAndDetach();
+			this.idleShutdownUncertain = false;
+			this.setStatus("idle");
+		} finally {
+			this.idleRelease = undefined;
+		}
+	}
+
 	/** Wait briefly if startup is still in progress when the user sends a first prompt quickly. */
 	private async ensureReadyClient(signal?: AbortSignal): Promise<RelayRpcClient> {
 		if (this.startupPromise) await this.startupPromise;
 		if (signal?.aborted) throw new Error("Operation aborted.");
-		if (this.disposed) throw new Error("Worker has been disposed.");
+		this.assertAcceptingWork();
 		if (!this.client || !this.client.alive) {
 			throw new Error(
 				`Worker is not running (status: ${this.status}). ` +
-				`Inspect via relay_status or call relay_control({ action: "restart" }).`,
+				`Inspect via ${this.statusCall()} or call ${this.controlCall("restart")}.`,
 			);
 		}
 		return this.client;
@@ -1374,6 +1547,7 @@ export class RelayWorkerManager {
 	}
 
 	private assertActive(gen: number, signal?: AbortSignal): void {
+		this.assertAcceptingWork(true);
 		if (signal?.aborted) throw new Error("Operation aborted.");
 		if (this.disposed || gen !== this.generation) {
 			throw new Error("Worker was restarted, reset, or disposed while the operation was waiting.");
@@ -1385,9 +1559,14 @@ export class RelayWorkerManager {
 		mode: "prompt" | "steer" | "followUp",
 		signal?: AbortSignal,
 	): Promise<string> {
+		this.assertAcceptingWork();
 		this.assertNoNavigation();
-		if (message.trim().split(/\s+/, 1)[0] === `/${NAVIGATION_COMMAND}`) {
-			throw new Error("Reserved worker command; use relay_control({ action: 'navigate', targetId }) instead.");
+		const command = message.trim().split(/\s+/, 1)[0];
+		if (command === `/${RELEASE_COMMAND}`) {
+			throw new Error(`Reserved worker command; use relay_worker({ action: "release", workerId: "${this.workerId}" }) instead.`);
+		}
+		if (command === `/${NAVIGATION_COMMAND}`) {
+			throw new Error(`Reserved worker command; use relay_control({ workerId: "${this.workerId}", action: "navigate", targetId }) instead.`);
 		}
 		const queuedGen = this.generation;
 		return this.runSerialized(async () => {
@@ -1398,12 +1577,12 @@ export class RelayWorkerManager {
 			this.assertActive(queuedGen, signal);
 			if (this.status === "waiting_approval") {
 				throw new Error(
-					"Worker is paused waiting for deletion approval. Resolve pending requests via relay_approval first.",
+					`Worker is paused waiting for deletion approval. Use ${this.approvalListCall()} to inspect pending requests before resolving them.`,
 				);
 			}
 			if (this.status === "crashed" || this.status === "stalled") {
 				throw new Error(
-					`Worker is currently ${this.status}. Inspect via relay_status or recover with relay_control({ action: "restart" }) first.`,
+					`Worker is currently ${this.status}. Inspect via ${this.statusCall()} or recover with ${this.controlCall("restart")} first.`,
 				);
 			}
 			this.touchHeartbeat();
@@ -1459,7 +1638,7 @@ export class RelayWorkerManager {
 				}
 				if (signal?.aborted) {
 					throw new Error(
-						"Operation aborted while awaiting worker acknowledgement; inspect relay_status before re-sending.",
+						`Operation aborted while awaiting worker acknowledgement; inspect ${this.statusCall()} before re-sending.`,
 					);
 				}
 				throw error;
@@ -1497,7 +1676,7 @@ export class RelayWorkerManager {
 				}
 			}
 			if (disposition === "handled") {
-				return `Handled by a worker extension (check relay_status if it started a background turn).${noticesSuffix}`;
+				return `Handled by a worker extension (check ${this.statusCall()} if it started a background turn).${noticesSuffix}`;
 			}
 			if (disposition === "queued") {
 				return mode === "steer"
@@ -1508,8 +1687,8 @@ export class RelayWorkerManager {
 				return "Message dispatched to the worker. You will be notified automatically upon completion, error, approval request, or silence threshold.";
 			}
 			return (mode === "steer"
-				? "Steering delivery accepted by the worker (check relay_status if no background run started)."
-				: "Prompt accepted by the worker (you will be notified when a run finishes; check relay_status if it was handled immediately as a slash command).") + noticesSuffix;
+				? `Steering delivery accepted by the worker (check ${this.statusCall()} if no background run started).`
+				: `Prompt accepted by the worker (you will be notified when a run finishes; check ${this.statusCall()} if it was handled immediately as a slash command).`) + noticesSuffix;
 		});
 	}
 
@@ -1525,6 +1704,7 @@ export class RelayWorkerManager {
 	}
 
 	async navigate(input: NavigationRequest, signal?: AbortSignal): Promise<NavigationResult> {
+		this.assertAcceptingWork();
 		const request = validateNavigationRequest(input);
 		const gen = this.generation;
 		this.assertActive(gen, signal);
@@ -1615,7 +1795,7 @@ export class RelayWorkerManager {
 		signal?: AbortSignal,
 	): Promise<string> {
 		if (signal?.aborted) throw new Error("Operation aborted.");
-		if (this.disposed) throw new Error("Worker has been disposed.");
+		this.assertAcceptingWork(action === "restart" || action === "reset");
 
 		// Escape hatches (`abort`, `abort_retry`, `restart`, `reset`) bypass any
 		// stuck `opQueue` item so a wedged prompt/compaction never blocks recovery.
@@ -1627,14 +1807,14 @@ export class RelayWorkerManager {
 			// A branch-summary abort has no corresponding agent turn or agent_settled wakeup.
 			if (!this.navigation || this.runStartedAt !== undefined) this.abortRequested = true;
 			try {
-				await client.abort();
+				await this.trackRequest(() => client.abort());
 			} catch (error) {
 				const errMsg = error instanceof Error ? error.message : String(error);
 				// Preserve `abortRequested = true` when the abort RPC merely timed out
 				// while the worker is still unwinding a slow tool/extension, so
 				// subsequent `agent_settled` still reports aborted rather than completed.
 				if (/timed out/i.test(errMsg) && client.alive) {
-					return "Abort signal was dispatched, but the worker is still unwinding its current operation (timed out waiting for acknowledgement); inspect relay_status to confirm when it settles.";
+					return `Abort signal was dispatched, but the worker is still unwinding its current operation (timed out waiting for acknowledgement); inspect ${this.statusCall()} to confirm when it settles.`;
 				}
 				this.abortRequested = false;
 				throw new Error(`Failed to deliver abort signal to worker: ${errMsg}`);
@@ -1646,7 +1826,7 @@ export class RelayWorkerManager {
 			if (!client?.alive) {
 				throw new Error(`Worker is not running (status: ${this.status}).`);
 			}
-			await client.abortRetry();
+			await this.trackRequest(() => client.abortRetry());
 			return "Abort-retry signal sent to the worker.";
 		}
 
@@ -1673,7 +1853,7 @@ export class RelayWorkerManager {
 				const identityConflict = checkExistingSessionIdentityConflict(this.dir, this.ephemeral, this.cwd, this.mainSessionFile);
 				if (identityConflict) {
 					this.sessionIdentityConflict = identityConflict;
-					this.dirLock.releaseOwnership();
+					if (!this.hasLiveProcess()) this.dirLock.releaseOwnership();
 					throw new Error(identityConflict);
 				}
 				const stopped = await this.cleanupClient(false);
@@ -1692,7 +1872,7 @@ export class RelayWorkerManager {
 				}
 				try {
 					for (const entry of fs.readdirSync(this.dir)) {
-						if (entry === LEGACY_LOCK_FILE) continue;
+						if (entry === WORKER_LEASE_DIR) continue;
 						fs.rmSync(path.join(this.dir, entry), { recursive: true, force: true });
 					}
 				} catch (error) {
@@ -1800,7 +1980,7 @@ export class RelayWorkerManager {
 					// emitting the expected MPEP_RELAY_COMPACT notification.
 					if (this.compactWaiters.has(nonce)) {
 						this.compactWaiters.delete(nonce);
-						throw new Error("Worker did not acknowledge idle-only compaction; check relay_status.");
+						throw new Error(`Worker did not acknowledge idle-only compaction; check ${this.statusCall()}.`);
 					}
 					const outcome = await resultPromise;
 					if (outcome === "aborted") {
@@ -1846,6 +2026,7 @@ export class RelayWorkerManager {
 		decision: DeleteApprovalDecision["decision"],
 		reason: string,
 	): PendingWorkerApproval {
+		this.assertAcceptingWork();
 		const data = this.approvals.decide(requestId, decision, reason, Boolean(this.client?.alive));
 		this.touchHeartbeat();
 		if (this.approvals.size === 0 && this.status === "waiting_approval") {
@@ -1855,14 +2036,14 @@ export class RelayWorkerManager {
 	}
 
 	async fetchTree(): Promise<{ tree: unknown[]; leafId: string | null }> {
-		const client = await this.ensureReadyClient();
-		return client.getTree();
+		return this.trackRequest(async () => (await this.ensureReadyClient()).getTree());
 	}
 
 	async fetchMessages(): Promise<unknown[]> {
-		const client = await this.ensureReadyClient();
-		const res = await client.getMessages();
-		return Array.isArray(res.messages) ? res.messages : [];
+		return this.trackRequest(async () => {
+			const res = await (await this.ensureReadyClient()).getMessages();
+			return Array.isArray(res.messages) ? res.messages : [];
+		});
 	}
 
 	getSnapshot(): WorkerSnapshot {
@@ -1871,6 +2052,7 @@ export class RelayWorkerManager {
 			status: this.status,
 			navigation: this.navigation?.phase,
 			alive: Boolean(this.client?.alive),
+			...(this.idleShutdownUncertain ? { shutdownUncertain: true } : {}),
 			sessionId: this.meta.sessionId,
 			cwd: this.meta.cwd,
 			model: this.meta.model,
@@ -1891,6 +2073,12 @@ export class RelayWorkerManager {
 			recentItems: [...this.recentItems],
 			pendingApprovals: this.listApprovals(),
 		};
+	}
+
+	/** A broken RPC connection does not imply its OS process exited. */
+	hasLiveProcess(): boolean {
+		return [this.client, this.startingClient, this.retiringClient].some((client) =>
+			client !== undefined && !client.isProcessConfirmedDead());
 	}
 
 	isCleanupCompleted(): boolean {
@@ -1918,146 +2106,73 @@ export class RelayWorkerManager {
 		this.cleanupListeners.clear();
 	}
 
-	dispose(sync = false, options?: { preserveEphemeralDir?: boolean }): void {
-		const removeEphemeralDir = !options?.preserveEphemeralDir;
-		if (sync) {
-			if (this.cleanupCompleted) return;
-			this.syncDisposed = true;
-			this.disposed = true;
-			this.generation += 1;
-			const hadOwnership = this.dirLock.ownsDirectory;
-			const stopped = this.cleanupClientSync();
-			if (!stopped) {
-				if (this.ephemeral && removeEphemeralDir && this.retiringClient && !this.retiringClient.hasExited()) {
-					const pid = this.retiringClient.pid();
-					if (pid !== undefined) {
-						spawnDetachedEphemeralReaper({
-							workerPid: pid,
-							ownerId: this.dirLock.ownerId,
-							lockPath: this.dirLock.lockPath,
-							legacyLockPath: this.dirLock.legacyLockPath,
-							dir: this.dir,
-							sessionRootDir: this.sessionRootDir,
-							hadOwnership,
-						});
-					}
-				}
-				// Schedule deferred in-process lock/dir finalizer so `/reload`
-				// retains tracking until a stubborn worker actually exits, while
-				// still allowing a later final process-exit `dispose(true)` retry.
-				this.scheduleDeferredDisposalFinalizer(hadOwnership, removeEphemeralDir);
-				return;
+	private finishDisposal(preserveEphemeralDir: boolean): void {
+		if (!this.dirLock.releaseOwnership()) return;
+		if (this.ownsRoster) {
+			this.roster?.close();
+			if (this.ephemeral && !preserveEphemeralDir) {
+				cleanupPreservedEphemeralWorkerDir(this.storageKey, this.launchCwd);
 			}
-			finalizeWorkerDirectoryOwnership(
-				this.dirLock,
-				this.dir,
-				this.sessionRootDir,
-				this.ephemeral && removeEphemeralDir,
-				hadOwnership,
-			);
-			this.markCleanupCompleted();
-			return;
 		}
-		if (this.disposed) return;
-		this.disposed = true;
-		this.generation += 1;
-		void this.disposeAsync(options);
+		this.markCleanupCompleted();
 	}
 
-	private scheduleDeferredDisposalFinalizer(hadOwnership: boolean, removeEphemeralDir = true): void {
+	dispose(sync = false, options?: { preserveEphemeralDir?: boolean }): void {
+		if (!sync) {
+			void this.disposeAsync(options);
+			return;
+		}
+		if (this.cleanupCompleted) return;
+		this.syncDisposed = true;
+		this.disposed = true;
+		this.generation += 1;
+		const preserve = Boolean(options?.preserveEphemeralDir);
+		if (this.cleanupClientSync()) this.finishDisposal(preserve);
+		if (!this.cleanupCompleted) this.scheduleDeferredDisposalFinalizer(preserve);
+	}
+
+	private scheduleDeferredDisposalFinalizer(preserveEphemeralDir: boolean): void {
 		if (this.deferredFinalizerStarted) return;
 		this.deferredFinalizerStarted = true;
 		const retiring = this.retiringClient;
-		let finished = false;
 		let pollTimer: ReturnType<typeof setInterval> | undefined;
 		let detachExit: (() => void) | undefined;
 
 		const tryFinalize = () => {
-			if (finished) return;
-			if (retiring && !this.isClientConfirmedDead(retiring)) return;
-			finished = true;
-			if (pollTimer) {
-				clearInterval(pollTimer);
-				pollTimer = undefined;
-			}
+			if (retiring && !retiring.isProcessConfirmedDead()) return;
+			if (this.retiringClient === retiring) this.retiringClient = undefined;
+			this.finishDisposal(preserveEphemeralDir);
+			if (!this.cleanupCompleted) return;
+			if (pollTimer) clearInterval(pollTimer);
 			detachExit?.();
-			detachExit = undefined;
-			if (this.retiringClient === retiring) {
-				this.retiringClient = undefined;
-			}
-			this.dirLock.updateLockWorkerPid(undefined);
-			finalizeWorkerDirectoryOwnership(
-				this.dirLock,
-				this.dir,
-				this.sessionRootDir,
-				this.ephemeral && removeEphemeralDir,
-				hadOwnership,
-			);
-			this.markCleanupCompleted();
 		};
 
-		if (retiring) {
-			detachExit = retiring.onProcessExit(tryFinalize);
-		}
+		detachExit = retiring?.onProcessExit(tryFinalize);
 		pollTimer = setInterval(tryFinalize, 1_000);
 		pollTimer.unref?.();
 		tryFinalize();
 	}
 
 	async disposeAsync(options?: { preserveEphemeralDir?: boolean }): Promise<void> {
-		const removeEphemeralDir = !options?.preserveEphemeralDir;
-		const liveClientForRefresh = !removeEphemeralDir && !this.disposed ? this.client : undefined;
+		const preserve = Boolean(options?.preserveEphemeralDir);
+		const liveClientForRefresh = preserve && !this.disposed ? this.client : undefined;
 		if (!this.disposed) {
 			this.disposed = true;
 			this.generation += 1;
 		}
 		if (this.syncDisposed || this.cleanupCompleted) return;
-		if (liveClientForRefresh?.alive) {
-			// Best-effort bounded metadata sync before preserving worker history on
-			// mid-session toggle-off or /reload so any in-worker session switch is saved.
+		if (liveClientForRefresh?.alive && !this.idleRelease && !this.idleShutdownUncertain) {
+			// Preserve a manual session switch before a toggle or reload; bound the
+			// wait so a nonresponsive client cannot stall session teardown.
 			await Promise.race([
 				this.refreshStateFromRpc(liveClientForRefresh),
 				new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
 			]);
 			if (this.syncDisposed || this.cleanupCompleted) return;
 		}
-		const hadOwnership = this.dirLock.ownsDirectory;
-		let stopped = await this.cleanupClient(false, 15_000);
+		const stopped = await this.cleanupClient(false);
 		if (this.syncDisposed || this.cleanupCompleted) return;
-		if (!stopped && this.ephemeral && this.retiringClient) {
-			// Give a brief post-kill settle window for --no-session before quitting.
-			await new Promise((resolve) => setTimeout(resolve, 250));
-			if (this.syncDisposed || this.cleanupCompleted) return;
-			stopped = this.isClientConfirmedDead(this.retiringClient);
-			if (stopped) {
-				this.retiringClient = undefined;
-				this.dirLock.updateLockWorkerPid(undefined);
-			}
-		}
-		if (!stopped) {
-			const pid = this.retiringClient?.pid();
-			if (this.ephemeral && removeEphemeralDir && pid !== undefined && this.retiringClient && !this.retiringClient.hasExited()) {
-				spawnDetachedEphemeralReaper({
-					workerPid: pid,
-					ownerId: this.dirLock.ownerId,
-					lockPath: this.dirLock.lockPath,
-					legacyLockPath: this.dirLock.legacyLockPath,
-					dir: this.dir,
-					sessionRootDir: this.sessionRootDir,
-					hadOwnership,
-				});
-			}
-			this.scheduleDeferredDisposalFinalizer(hadOwnership, removeEphemeralDir);
-			return;
-		}
-		finalizeWorkerDirectoryOwnership(
-			this.dirLock,
-			this.dir,
-			this.sessionRootDir,
-			this.ephemeral && removeEphemeralDir,
-			hadOwnership,
-		);
-		this.markCleanupCompleted();
+		if (stopped) this.finishDisposal(preserve);
+		if (!this.cleanupCompleted) this.scheduleDeferredDisposalFinalizer(preserve);
 	}
 }
-
