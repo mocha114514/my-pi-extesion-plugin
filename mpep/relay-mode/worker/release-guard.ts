@@ -1,8 +1,9 @@
-import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { childStatus } from "./release-children.ts";
+import { configuredMcpSpecs, snapshotMcpFiles } from "./release-mcp.ts";
 import { readSessionHeader } from "./session-files.ts";
 import { isPathInsideDir, isSamePath } from "./types.ts";
 
@@ -93,46 +94,11 @@ function checkpointLazySession(session: ExtensionContext["sessionManager"], iden
 	}
 }
 
-/**
- * No public subagent API can fence its pool. At the final check, look for ANY
- * direct child (a resident or detached subagent still has this parent). Do not
- * guess which children are safe to stop. Verify the scanner sees itself so a
- * restricted or malformed process listing cannot be mistaken for an empty one.
- */
-function childStatus(): "clear" | "children" | "unverified" {
-	const options = { encoding: "utf8", windowsHide: true, timeout: 5_000, maxBuffer: 4 * 1024 * 1024 } as const;
-	if (process.platform === "win32") {
-		const systemRoot = process.env.SystemRoot;
-		if (!systemRoot || !path.isAbsolute(systemRoot)) return "unverified";
-		const ps = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-		const scan = spawnSync(ps, ["-NoProfile", "-NonInteractive", "-Command",
-			`$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process -Filter 'ParentProcessId = ${process.pid}' | ForEach-Object { $_.ProcessId }`,
-		], options);
-		if (scan.error || scan.status !== 0 || !scan.pid) return "unverified";
-		const pids = scan.stdout.trim().split(/\s+/);
-		if (!pids.every(pid => /^\d+$/.test(pid)) || !pids.includes(String(scan.pid))) return "unverified";
-		return pids.some(pid => Number(pid) !== scan.pid) ? "children" : "clear";
-	}
-
-	const ps = ["/bin/ps", "/usr/bin/ps"].find(file => fs.existsSync(file));
-	if (!ps) return "unverified";
-	const scan = spawnSync(ps, ["-axo", "pid=,ppid="], options);
-	if (scan.error || scan.status !== 0 || !scan.pid) return "unverified";
-	let verified = false;
-	let child = false;
-	for (const line of scan.stdout.trim().split(/\r?\n/)) {
-		const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
-		if (!match) return "unverified";
-		if (Number(match[2]) !== process.pid) continue;
-		if (Number(match[1]) === scan.pid) verified = true;
-		else child = true;
-	}
-	return !verified ? "unverified" : child ? "children" : "clear";
-}
-
 /** Register only in the relay RPC worker. A release asks Pi to shut itself down, never sends EOF on a stale sample. */
 export function registerWorkerReleaseGuard(pi: ExtensionAPI): void {
 	let committed: string | undefined;
+	let sessionMcpFiles: ReturnType<typeof snapshotMcpFiles>;
+	pi.on("session_start", (_event, ctx) => { sessionMcpFiles = snapshotMcpFiles(ctx); });
 	pi.on("session_shutdown", (event, ctx) => {
 		if (committed && event.reason === "quit") ctx.ui.notify(`${RELEASE_PREFIX}${committed}:shutdown`, "info");
 	});
@@ -162,7 +128,7 @@ export function registerWorkerReleaseGuard(pi: ExtensionAPI): void {
 			} catch {
 				return refuse("identity");
 			}
-			const children = childStatus();
+			const children = childStatus(() => configuredMcpSpecs(pi, ctx, sessionMcpFiles));
 			if (children !== "clear") return refuse(children);
 			// No await between the last checks and handing off to Pi's graceful
 			// shutdown. The manager has fenced RPC work and does not close stdin.
