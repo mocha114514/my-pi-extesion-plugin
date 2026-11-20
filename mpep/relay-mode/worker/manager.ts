@@ -29,6 +29,15 @@ import {
 } from "./disposal.ts";
 import { WorkerDirectoryLock } from "./locks.ts";
 import {
+	decodeNavigationReceipt,
+	NAVIGATION_COMMAND,
+	NAVIGATION_PREFIX,
+	validateNavigationRequest,
+	type NavigationRequest,
+	type NavigationResult,
+} from "./navigation.ts";
+import { NavigationDispatch } from "./navigation-dispatch.ts";
+import {
 	checkExistingSessionIdentityConflict,
 	discoverOrphanSession,
 	ensureSessionMatchesCwd,
@@ -151,6 +160,12 @@ export class RelayWorkerManager {
 	private activeShutdownPromise: Promise<boolean> | undefined;
 	private deferredFinalizerStarted = false;
 	private opQueue: Promise<unknown> = Promise.resolve();
+	private queuedMutations = 0;
+	private navigation?: NavigationDispatch;
+	private navigationRun = 0;
+	private navigationGeneration = 0;
+	// Same process and session ID do not imply the same branch for a stats request already in flight.
+	private branchGeneration = 0;
 	private heartbeatTimer: ReturnType<typeof setInterval> | undefined;
 	private settleTimer: ReturnType<typeof setTimeout> | undefined;
 	private statsHydrationTimer: ReturnType<typeof setTimeout> | undefined;
@@ -402,6 +417,12 @@ export class RelayWorkerManager {
 		}
 
 		this.setStatus("starting");
+		// A stopped process cannot produce another settle event. Its half-finished turn must
+		// not keep the replacement worker permanently ineligible for idle-only navigation.
+		this.sawAgentEnd = false;
+		this.abortRequested = false;
+		this.settledAborted = undefined;
+		this.runStartedAt = undefined;
 		this.activeTools.clear();
 		this.approvals.clearSeen();
 		this.retryAttempt = undefined;
@@ -576,9 +597,10 @@ export class RelayWorkerManager {
 		const requireIdle = options?.requireIdle === true;
 		const retryBudget = options?.retryBudget ?? 1;
 		const genBefore = this.runGeneration;
+		const branchBefore = this.branchGeneration;
 		try {
 			const state = await client.getState();
-			if (this.client !== client) return;
+			if (this.client !== client || branchBefore !== this.branchGeneration) return;
 			const previousSessionId = this.meta.sessionId;
 			const reportedSessionId =
 				typeof state.sessionId === "string" && state.sessionId.trim() ? state.sessionId.trim() : undefined;
@@ -645,7 +667,7 @@ export class RelayWorkerManager {
 			if (!includeStats && !idleAfterSessionSwitch) return;
 			const statsSessionId = this.meta.sessionId;
 			const stats = await client.getSessionStats();
-			if (this.client !== client) return;
+			if (this.client !== client || branchBefore !== this.branchGeneration) return;
 			if (this.meta.sessionId !== statsSessionId) return;
 			// Always reject stats whenever real run activity (`runGeneration`)
 			// crossed `get_state` / `get_session_stats` (even on ordinary startup or
@@ -1084,6 +1106,16 @@ export class RelayWorkerManager {
 	): boolean {
 		if (this.disposed || this.client !== client) return false;
 		if (message.method === "notify" && typeof message.message === "string" &&
+			message.message.startsWith(NAVIGATION_PREFIX)) {
+			const receipt = decodeNavigationReceipt(message.message);
+			const op = this.navigation;
+			if (receipt && this.navigationGeneration === this.generation && op?.claim(client, receipt.nonce, receipt.result)) {
+				void this.finishNavigation(client, op, receipt.result);
+			}
+			// Even unclaimed/late receipts are protocol traffic, never worker output or a wakeup.
+			return true;
+		}
+		if (message.method === "notify" && typeof message.message === "string" &&
 			message.message.startsWith(RELAY_COMPACT_PREFIX)) {
 			const rest = message.message.slice(RELAY_COMPACT_PREFIX.length);
 			const sep = rest.indexOf(":");
@@ -1131,6 +1163,7 @@ export class RelayWorkerManager {
 
 	private handleRpcExit(client: RelayRpcClient, code: number | null): void {
 		if (this.disposed || this.client !== client) return;
+		this.navigation?.retire();
 		this.cancelPendingApprovals();
 		this.activeTools.clear();
 		this.runStartedAt = undefined;
@@ -1226,6 +1259,7 @@ export class RelayWorkerManager {
 	}
 
 	private clearTimersAndDetach(): RelayRpcClient | undefined {
+		this.navigation?.retire();
 		for (const [nonce, resolve] of this.compactWaiters) {
 			this.compactWaiters.delete(nonce);
 			resolve("err:Worker stopped before compaction finished.");
@@ -1333,7 +1367,8 @@ export class RelayWorkerManager {
 
 	/** Serialize state-mutating operations (`sendInstruction`, `compact`) cleanly. */
 	private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
-		const next = this.opQueue.then(fn, fn);
+		this.queuedMutations++;
+		const next = this.opQueue.then(fn, fn).finally(() => { this.queuedMutations--; });
 		this.opQueue = next.catch(() => undefined);
 		return next;
 	}
@@ -1350,6 +1385,10 @@ export class RelayWorkerManager {
 		mode: "prompt" | "steer" | "followUp",
 		signal?: AbortSignal,
 	): Promise<string> {
+		this.assertNoNavigation();
+		if (message.trim().split(/\s+/, 1)[0] === `/${NAVIGATION_COMMAND}`) {
+			throw new Error("Reserved worker command; use relay_control({ action: 'navigate', targetId }) instead.");
+		}
 		const queuedGen = this.generation;
 		return this.runSerialized(async () => {
 			this.assertActive(queuedGen, signal);
@@ -1474,6 +1513,103 @@ export class RelayWorkerManager {
 		});
 	}
 
+	private assertNoNavigation(): void {
+		if (this.navigation) {
+			throw new Error(`Worker navigation is ${this.navigation.phase}; wait for confirmation or explicitly restart before sending, compacting, or navigating again.`);
+		}
+	}
+
+	private navigationBusy(): boolean {
+		return (this.status !== "idle" && this.status !== "error") || this.approvals.size > 0 ||
+			this.sawAgentEnd || this.runStartedAt !== undefined || this.activeTools.size > 0;
+	}
+
+	async navigate(input: NavigationRequest, signal?: AbortSignal): Promise<NavigationResult> {
+		const request = validateNavigationRequest(input);
+		const gen = this.generation;
+		this.assertActive(gen, signal);
+		// Only join an already-started worker. Never create a fresh session to resolve an old entry ID.
+		const client = this.startupPromise ? await this.ensureReadyClient(signal) : this.client;
+		this.assertActive(gen, signal);
+		const refusal = (outcome: "error" | "busy", message: string): NavigationResult => ({
+			outcome, message, targetId: request.targetId, sessionId: this.meta.sessionId,
+		});
+		if (!client?.alive || this.status === "stalled" || this.status === "crashed") {
+			return refusal("error", `Worker is not ready (${this.status}); inspect or restart it before navigating.`);
+		}
+		if (this.navigation || this.queuedMutations || this.navigationBusy()) {
+			return refusal("busy", this.navigation
+				? `Worker navigation is ${this.navigation.phase}; inspect its state before retrying.`
+				: `Worker is ${this.status} with pending activity; wait until idle before navigating.`);
+		}
+
+		// Reserve before RPC capability discovery. Calls made while the old branch is visible must not
+		// silently queue and later execute on the new branch (especially after a caller times out).
+		const op: NavigationDispatch = new NavigationDispatch(
+			request,
+			this.meta.sessionId,
+			() => this.hooks.onStateChange(),
+			() => {
+				if (this.navigation !== op) return;
+				this.navigation = undefined;
+				this.hooks.onStateChange();
+			},
+		);
+		this.navigation = op;
+		this.navigationGeneration = gen;
+		this.hooks.onStateChange();
+		return this.runSerialized(async () => {
+			try {
+				const [commands, state] = await Promise.all([client.getCommands(), client.getState()]);
+				this.assertActive(gen, signal);
+				if (!client.alive || this.client !== client || this.navigation !== op) {
+					throw new Error("Worker changed before navigation could be dispatched.");
+				}
+				if (!commands.commands?.some((cmd) => cmd.name === NAVIGATION_COMMAND && cmd.source === "extension")) {
+					throw new Error("Idle-only navigation helper is unavailable; refusing to send its command as ordinary text.");
+				}
+				if (this.navigationBusy() || state.isStreaming || state.isCompacting || Number(state.pendingMessageCount) > 0) {
+					const result = refusal("busy", "Worker has active or queued work; navigation did not run.");
+					op.finish(result);
+					return result;
+				}
+				if (typeof state.sessionId !== "string" || !state.sessionId) throw new Error("Worker did not report its session identity.");
+				this.navigationRun = this.runGeneration;
+				return await op.dispatch(client, state.sessionId, signal);
+			} catch (error) {
+				// All post-dispatch uncertainties are handled by NavigationDispatch, without releasing its lock.
+				const result = refusal("error", error instanceof Error ? error.message : String(error));
+				op.finish(result);
+				return result;
+			}
+		});
+	}
+
+	private async finishNavigation(client: RelayRpcClient, op: NavigationDispatch, result: NavigationResult): Promise<void> {
+		try {
+			// An explicit terminal 'unknown' receipt means the handler finished but could not attest its
+			// final position. Invalidate branch-specific data, unlike a timeout with no receipt at all.
+			if (result.outcome !== "navigated" && result.outcome !== "unknown") return;
+			this.branchGeneration++;
+			if (this.runGeneration === this.navigationRun && !this.navigationBusy()) {
+				// Leave real activity intact if a session_tree handler already started a new turn.
+				if (this.status === "error" && this.meta.lastError === terminalStopError(this.lastMessages)) {
+					this.meta.lastError = undefined;
+					this.setStatus("idle");
+				}
+				this.lastMessages = undefined;
+				this.finalOutput = "";
+				this.currentTextItem = "";
+				this.recentItems = [];
+			}
+			this.contextTokens = null;
+			this.pendingStatsHydration = true;
+			await this.refreshStateFromRpc(client, { includeStats: true, requireIdle: true });
+		} finally {
+			op.finish(result);
+		}
+	}
+
 	async control(
 		action: "abort" | "abort_retry" | "compact" | "restart" | "reset",
 		signal?: AbortSignal,
@@ -1488,7 +1624,8 @@ export class RelayWorkerManager {
 			if (!client?.alive) {
 				throw new Error(`Worker is not running (status: ${this.status}).`);
 			}
-			this.abortRequested = true;
+			// A branch-summary abort has no corresponding agent turn or agent_settled wakeup.
+			if (!this.navigation || this.runStartedAt !== undefined) this.abortRequested = true;
 			try {
 				await client.abort();
 			} catch (error) {
@@ -1590,6 +1727,7 @@ export class RelayWorkerManager {
 		}
 
 		if (action === "compact") {
+			this.assertNoNavigation();
 			if (
 				this.status === "running" ||
 				this.status === "retrying" ||
@@ -1731,6 +1869,7 @@ export class RelayWorkerManager {
 		const now = Date.now();
 		return {
 			status: this.status,
+			navigation: this.navigation?.phase,
 			alive: Boolean(this.client?.alive),
 			sessionId: this.meta.sessionId,
 			cwd: this.meta.cwd,

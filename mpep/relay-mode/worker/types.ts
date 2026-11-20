@@ -47,6 +47,8 @@ export interface PendingWorkerApproval {
 
 export interface WorkerSnapshot {
 	status: WorkerStatus;
+	/** Maintenance is independent of an actual agent run (including a run started by a tree hook). */
+	navigation?: "pending" | "unknown";
 	alive: boolean;
 	sessionId: string;
 	cwd: string;

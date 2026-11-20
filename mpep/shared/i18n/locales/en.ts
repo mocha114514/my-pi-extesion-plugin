@@ -298,6 +298,8 @@ export const en = {
   "relay.status.running": "Relay:",
   "relay.status.retrying": "Relay: retrying #{attempt}",
   "relay.status.compacting": "Relay: compacting",
+  "relay.status.navigating": "Relay: navigating session tree",
+  "relay.status.navigationUnknown": "Relay: tree navigation unconfirmed",
   "relay.status.waitingApproval": "Relay: awaiting approval",
   "relay.status.abnormal": "Relay: {status}",
   "relay.panel.title": "Relay Mode",

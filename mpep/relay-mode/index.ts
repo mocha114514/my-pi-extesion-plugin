@@ -41,6 +41,7 @@ import {
 	RelayWorkerManager,
 	type ModelDescriptor,
 } from "./worker/index.ts";
+import { registerWorkerNavigation } from "./worker/navigation.ts";
 
 const LAUNCH_CWD = process.cwd();
 const SLOT = Symbol.for("mpep.relay-mode.dispose.v1");
@@ -528,6 +529,7 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 	if (process.env[RELAY_WORKER_ENV] === "1") {
 		if (registeredWorkerApis.has(pi as unknown as object)) return;
 		registeredWorkerApis.add(pi as unknown as object);
+		registerWorkerNavigation(pi);
 		const trustedCwd = process.env[RELAY_TRUSTED_CWD_ENV];
 		if (trustedCwd && trustedCwd.length > 0) {
 			// Scope inherited foreground project trust strictly to the exact

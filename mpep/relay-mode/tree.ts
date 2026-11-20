@@ -179,7 +179,8 @@ function collapseTree(nodes: TreeNodeLike[], leafId: string | null, includeTools
 function summarizeEntryLine(node: TreeNodeLike, leafId: string | null): string {
 	const entry = node.entry ?? {};
 	const id = typeof entry.id === "string" ? entry.id : "?";
-	const label = node.label ? ` [label: ${node.label}]` : "";
+	// Preserve the full label on the entry, but keep a multiline label on one outline row.
+	const label = node.label ? ` [label: ${singleLine(node.label)}]` : "";
 	const leafMark = id === leafId ? "  <-- current" : "";
 	const entryType = typeof entry.type === "string" ? entry.type : "entry";
 
@@ -241,12 +242,14 @@ export function formatTreeIndex(
 	offset = 0,
 	limit = 200,
 ): string {
+	// A null leaf can coexist with recorded branches; it is not an empty-tree signal.
+	const beforeRoot = leafId === null ? ["Current leaf: null (before-root; no active entry)"] : [];
 	if (!Array.isArray(tree) || tree.length === 0) {
-		return "Worker session tree is empty (no messages recorded yet).";
+		return ["Worker session tree is empty (no messages recorded yet).", ...beforeRoot].join("\n");
 	}
 	const collapsed = collapseTree(tree as TreeNodeLike[], leafId, includeTools);
 	if (collapsed.length === 0) {
-		return "Worker session tree has no visible conversation nodes yet.";
+		return ["Worker session tree has no visible conversation nodes yet.", ...beforeRoot].join("\n");
 	}
 
 	const lines: string[] = [];
@@ -290,12 +293,12 @@ export function formatTreeIndex(
 	const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
 	const safeOffset = Math.max(0, Math.min(lines.length, Math.floor(offset)));
 	if (safeOffset === 0 && lines.length <= safeLimit) {
-		return [`Worker session tree (${lines.length} entries):`, ...lines].join("\n");
+		return [`Worker session tree (${lines.length} entries):`, ...beforeRoot, ...lines].join("\n");
 	}
 
 	const slice = lines.slice(safeOffset, safeOffset + safeLimit);
 	const nextOffset = safeOffset + slice.length;
-	const leafLine = lines.find((line) => line.includes("  <-- current"));
+	const leafLine = leafId === null ? undefined : lines.find((line) => line.endsWith("  <-- current"));
 	const header =
 		`Worker session tree (${lines.length} entries; showing ${safeOffset + 1}..${nextOffset}` +
 		`${leafId ? `, current leaf: ${leafId}` : ""}):`;
@@ -306,7 +309,7 @@ export function formatTreeIndex(
 	const includeLeafHint = leafLine && !slice.includes(leafLine)
 		? [`Current leaf node: ${leafLine.trim()}`]
 		: [];
-	return [header, ...includeLeafHint, ...slice, footer].join("\n");
+	return [header, ...beforeRoot, ...includeLeafHint, ...slice, footer].join("\n");
 }
 
 function findNode(nodes: TreeNodeLike[], targetId: string): TreeNodeLike | undefined {

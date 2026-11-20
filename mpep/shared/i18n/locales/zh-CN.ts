@@ -299,6 +299,8 @@ export const zhCN = {
   "relay.status.running": "Relay:",
   "relay.status.retrying": "Relay: 重试 #{attempt}",
   "relay.status.compacting": "Relay: 压缩中",
+  "relay.status.navigating": "Relay: 正在导航会话树",
+  "relay.status.navigationUnknown": "Relay: 会话树导航结果未确认",
   "relay.status.waitingApproval": "Relay: 待审批",
   "relay.status.abnormal": "Relay: {status}",
   "relay.panel.title": "传话模式 (Relay Mode)",

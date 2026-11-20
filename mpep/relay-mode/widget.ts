@@ -218,6 +218,17 @@ export function updateRelayStatusBar(ctx: ExtensionContext | undefined, snapshot
 	}
 
 	const theme = ctx.ui.theme;
+	// An idle branch can retain a prior turn error. Show maintenance in either case,
+	// but keep genuine activity and process failures (such as a crash) visible.
+	if ((snapshot.status === "idle" || snapshot.status === "error") && snapshot.navigation) {
+		const pending = snapshot.navigation === "pending";
+		const badge = pending
+			? theme.fg("accent", t("relay.status.navigating"))
+			: theme.fg("warning", t("relay.status.navigationUnknown"));
+		ctx.ui.setStatus(STATUS_KEY, badge);
+		return;
+	}
+
 	const elapsed = snapshot.runStartedAt
 		? ` ${formatCompactDuration(Math.max(0, (Date.now() - snapshot.runStartedAt) / 1000))}`
 		: "";
