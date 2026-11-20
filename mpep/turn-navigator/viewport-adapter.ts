@@ -31,7 +31,7 @@ interface LayoutBox {
 	scrollContentLines?: readonly string[];
 }
 
-// Pi 0.85.x has no transcript-layout extension API. Keep all internal access here.
+// Pi 1.6.x has no transcript-layout extension API. Keep all internal access here.
 interface FullscreenInternals {
 	layoutRoot?: Component;
 	currentLayout?: { root: LayoutBox; primaryScrollView?: ScrollView };
@@ -44,8 +44,15 @@ interface RootInternals {
 	entries: StackEntry[];
 }
 
+interface ContainerChildLines {
+	readonly width: number;
+	readonly children: readonly Component[];
+	readonly parts: readonly (readonly string[])[];
+	readonly lines: readonly string[];
+}
+
 interface RenderedContainerInternals {
-	mouseLayout?: { width: number; children: Array<{ component: Component; height: number }> };
+	childLines?: ContainerChildLines;
 }
 
 export interface NavigatorOptions {
@@ -157,18 +164,21 @@ class ViewportAttachment {
 			}
 			// Only plain vertical containers concatenate child rows without adding their own offsets.
 			if (!(component instanceof Container) || component.render !== Container.prototype.render) return true;
-			const layout = (component as unknown as RenderedContainerInternals).mouseLayout;
+			const layout = (component as unknown as RenderedContainerInternals).childLines;
 			if (
 				layout?.width !== width ||
 				layout.children.length !== component.children.length ||
-				layout.children.some((child, index) => child.component !== component.children[index]) ||
-				layout.children.reduce((sum, child) => sum + child.height, 0) !== renderedHeight
+				layout.parts.length !== layout.children.length ||
+				layout.children.some((child, index) => child !== component.children[index]) ||
+				layout.lines.length !== renderedHeight ||
+				layout.parts.reduce((sum, part) => sum + part.length, 0) !== renderedHeight
 			)
 				return false;
 			let offset = row;
-			for (const child of layout.children) {
-				if (!visit(child.component, offset, child.height)) return false;
-				offset += child.height;
+			for (let index = 0; index < layout.children.length; index++) {
+				const childHeight = layout.parts[index]!.length;
+				if (!visit(layout.children[index]!, offset, childHeight)) return false;
+				offset += childHeight;
 			}
 			return true;
 		};

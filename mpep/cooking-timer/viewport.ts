@@ -14,13 +14,18 @@ interface LayoutBox {
 	children: LayoutBox[];
 	scrollContentLines?: readonly string[];
 }
-interface RenderedChild { component: Component; height: number }
+interface ContainerChildLines {
+	readonly width: number;
+	readonly children: readonly Component[];
+	readonly parts: readonly (readonly string[])[];
+	readonly lines: readonly string[];
+}
 type RenderedMessage = { top: number; bottom: number } & (
 	| { role: "user"; text: string }
 	| { role: "assistant"; message: AssistantMessage }
 );
 
-// Pi 0.85.x exposes no transcript-geometry extension API. Confine the read-only
+// Pi 1.6.x exposes no transcript-geometry extension API. Confine the read-only
 // internal access to this module, and use only the host's completed render caches.
 function readViewport(reference: TUI): { atEnd: boolean; center: number; messages: RenderedMessage[] } | undefined {
 	const tui = reference.valueOf() as TUI & {
@@ -58,16 +63,20 @@ function readViewport(reference: TUI): { atEnd: boolean; center: number; message
 		// Tools, custom renderers and summaries have their own offsets. Do not infer
 		// message identities from their text or from OSC markers shared by both roles.
 		if (!(component instanceof Container) || component.render !== Container.prototype.render) return true;
-		const cached = (component as unknown as { mouseLayout?: { width: number; children: RenderedChild[] } }).mouseLayout;
+		const cached = (component as unknown as { childLines?: ContainerChildLines }).childLines;
 		if (
-			cached?.width !== width || cached.children.length !== component.children.length ||
-			cached.children.some((child, index) => child.component !== component.children[index]) ||
-			cached.children.reduce((sum, child) => sum + child.height, 0) !== height
+			cached?.width !== width ||
+			cached.children.length !== component.children.length ||
+			cached.parts.length !== cached.children.length ||
+			cached.children.some((child, index) => child !== component.children[index]) ||
+			cached.lines.length !== height ||
+			cached.parts.reduce((sum, part) => sum + part.length, 0) !== height
 		) return false;
 		let offset = row;
-		for (const child of cached.children) {
-			if (!visit(child.component, offset, child.height)) return false;
-			offset += child.height;
+		for (let index = 0; index < cached.children.length; index++) {
+			const childHeight = cached.parts[index]!.length;
+			if (!visit(cached.children[index]!, offset, childHeight)) return false;
+			offset += childHeight;
 		}
 		return true;
 	};
