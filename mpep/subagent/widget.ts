@@ -55,7 +55,7 @@ function shortModel(model: string | undefined): string {
 }
 
 class SubagentOverlay implements Component {
-	private scrollOffset = 0;
+	private scrollOffset: number;
 
 	constructor(
 		private readonly tui: TUI,
@@ -68,7 +68,11 @@ class SubagentOverlay implements Component {
 		 * on the panel is the always-available escape hatch (pi's mouse dispatcher
 		 * does not route clicks on overlay area to components underneath). */
 		private readonly onClose: () => void,
-	) {}
+		initialScrollOffset = 0,
+		private readonly onScroll?: (offset: number) => void,
+	) {
+		this.scrollOffset = Math.max(0, initialScrollOffset);
+	}
 
 	invalidate(): void {}
 
@@ -81,6 +85,7 @@ class SubagentOverlay implements Component {
 		const maxOffset = Math.max(0, this.pool.list().length - this.viewportCap);
 		// wheelDelta is in logical lines; negative scrolls up.
 		this.scrollOffset = Math.max(0, Math.min(maxOffset, this.scrollOffset + event.wheelDelta));
+		this.onScroll?.(this.scrollOffset);
 		return { handled: true };
 	}
 
@@ -88,6 +93,11 @@ class SubagentOverlay implements Component {
 		const theme = this.ctx.ui.theme;
 		const items = this.pool.list();
 		if (items.length === 0) return [];
+		const maxOffset = Math.max(0, items.length - this.viewportCap);
+		if (this.scrollOffset > maxOffset) {
+			this.scrollOffset = maxOffset;
+			this.onScroll?.(this.scrollOffset);
+		}
 
 		const title = ` ${t("subagent.overlayTitle")} (${items.length}) `;
 		const rows = items.map((item) => {
@@ -175,6 +185,7 @@ export function installSubagentWidget(ctx: ExtensionContext, pool: InstancePool)
 	let tui: TUI | undefined;
 	let overlayHandle: OverlayHandle | undefined;
 	let overlayAnchorRow: number | undefined;
+	let overlayScrollOffset = 0;
 
 	// Request a generous allocation so wide terminals actually get a wide
 	// panel; the component renders within whatever width it is given.
@@ -196,29 +207,40 @@ export function installSubagentWidget(ctx: ExtensionContext, pool: InstancePool)
 			const cap = Math.min(MAX_VIEWPORT_ROWS, anchorRow - 2);
 			if (cap >= 1) {
 				const height = Math.min(pool.list().length, cap) + 2;
-				overlayHandle = tui.showOverlay(new SubagentOverlay(tui, ctx, pool, cap, closeOverlay), {
-					row: Math.max(0, anchorRow - height),
-					col: 1,
-					width: overlayWidth(),
-					maxHeight: MAX_VIEWPORT_ROWS + 2,
-					nonCapturing: true,
-				});
+				overlayHandle = tui.showOverlay(
+					new SubagentOverlay(tui, ctx, pool, cap, closeOverlay, overlayScrollOffset, (o) => {
+						overlayScrollOffset = o;
+					}),
+					{
+						row: Math.max(0, anchorRow - height),
+						col: 1,
+						width: overlayWidth(),
+						maxHeight: MAX_VIEWPORT_ROWS + 2,
+						nonCapturing: true,
+					},
+				);
 				return;
 			}
 		}
 		// No click coordinates or no room above: legacy anchor.
-		overlayHandle = tui.showOverlay(new SubagentOverlay(tui, ctx, pool, undefined, closeOverlay), {
-			anchor: "bottom-left",
-			margin: 1,
-			width: overlayWidth(),
-			maxHeight: MAX_VIEWPORT_ROWS + 2,
-			nonCapturing: true,
-		});
+		overlayHandle = tui.showOverlay(
+			new SubagentOverlay(tui, ctx, pool, undefined, closeOverlay, overlayScrollOffset, (o) => {
+				overlayScrollOffset = o;
+			}),
+			{
+				anchor: "bottom-left",
+				margin: 1,
+				width: overlayWidth(),
+				maxHeight: MAX_VIEWPORT_ROWS + 2,
+				nonCapturing: true,
+			},
+		);
 	};
 	const toggleOverlay = (anchorRow?: number) => {
 		if (overlayHandle) {
 			closeOverlay();
 		} else {
+			overlayScrollOffset = 0;
 			openOverlay(anchorRow);
 		}
 	};

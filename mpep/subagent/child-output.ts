@@ -19,22 +19,54 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Compile } from "typebox/compile";
-import type { TSchema } from "typebox";
 import { isOutputSchema, toTypeBox } from "./schema.ts";
+
+const LINK_UNAVAILABLE = new Set(["ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EPERM", "EXDEV"]);
+
+/** Publish complete JSON, returning false if a result already owns the destination. */
+function publishResult(outputPath: string, payload: string): boolean {
+	const resultExists = () => fs.lstatSync(outputPath, { throwIfNoEntry: false }) !== undefined;
+	if (resultExists()) return false;
+
+	const directory = path.dirname(outputPath);
+	fs.mkdirSync(directory, { recursive: true });
+	// Stage on the same filesystem. A crash before publication leaves only a uniquely named
+	// staging directory, so a replacement process can retry without clearing the destination.
+	const stagingDir = fs.mkdtempSync(path.join(directory, ".submit-result-"));
+	const stagingPath = path.join(stagingDir, "result.json");
+	try {
+		fs.writeFileSync(stagingPath, payload, "utf-8");
+		try {
+			fs.linkSync(stagingPath, outputPath);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "EEXIST") return false;
+			if (!code || !LINK_UNAVAILABLE.has(code)) throw error;
+
+			// One active child owns this run's output path. Keep the existence check and rename
+			// synchronous so another tool call cannot race them. Never write to the final path:
+			// even on a filesystem without hard links, a crash must not leave partial JSON there.
+			if (resultExists()) return false;
+			fs.renameSync(stagingPath, outputPath);
+		}
+		return true;
+	} finally {
+		try {
+			fs.rmSync(stagingDir, { recursive: true, force: true });
+		} catch {
+			// Cleanup failure cannot undo publication or prevent a retry.
+		}
+	}
+}
 
 export default function (pi: ExtensionAPI): void {
 	const schemaJson = process.env.MPEP_SUBAGENT_SCHEMA;
 	const outputPath = process.env.MPEP_SUBAGENT_OUTPUT;
 	if (!schemaJson || !outputPath) return;
 
-	let schema: TSchema;
-	try {
-		const node: unknown = JSON.parse(schemaJson);
-		if (!isOutputSchema(node)) return;
-		schema = toTypeBox(node);
-	} catch {
-		return; // A broken schema must not break the subagent entirely.
-	}
+	const node: unknown = JSON.parse(schemaJson);
+	if (!isOutputSchema(node)) throw new Error("Invalid structured output schema for submit_result.");
+	const schema = toTypeBox(node);
 	const validator = Compile(schema);
 
 	pi.registerTool({
@@ -59,11 +91,14 @@ export default function (pi: ExtensionAPI): void {
 				// reaches the real error channel so the model fixes and resubmits.
 				throw new Error(`submit_result validation failed: ${problems}. Fix the fields and call submit_result again.`);
 			}
+			let published: boolean;
 			try {
-				fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-				fs.writeFileSync(outputPath, `${JSON.stringify(params, null, 2)}\n`, "utf-8");
+				published = publishResult(outputPath, `${JSON.stringify(params, null, 2)}\n`);
 			} catch (error) {
 				throw new Error(`Failed to record the result: ${error instanceof Error ? error.message : String(error)}. Call submit_result again.`);
+			}
+			if (!published) {
+				throw new Error("Result has already been submitted for this run; stop now without calling submit_result again.");
 			}
 			return {
 				content: [{ type: "text" as const, text: "Result submitted. The task is complete; stop now." }],

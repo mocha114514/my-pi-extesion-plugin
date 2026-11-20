@@ -41,6 +41,11 @@ export function mcpToolNames(names: readonly string[]): string[] {
 		"list_mcp_resources",
 		"list_mcp_resource_templates",
 		"read_mcp_resource",
-		...names.map((name) => `mcp__${name.replace(/-/g, "_")}__*`),
+		// Pi hashes MCP tool names over 64 chars as `<first 55 chars>_<8hex>`.
+		...names.flatMap((name) => {
+			const prefix = `mcp__${name}__`.replace(/[^A-Za-z0-9_]/g, "_");
+			// A short tool can still fit in 64 characters even when its namespace exceeds 55.
+			return prefix.length <= 55 ? [`${prefix}*`] : [`${prefix}*`, `${prefix.slice(0, 55)}_*`];
+		}),
 	];
 }

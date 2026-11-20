@@ -9,6 +9,20 @@ import * as Pi from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { MCP_SERVERS_ENV, readMcpNames, selectMcpServers, type ConfiguredMcpServer } from "./mcp.ts";
 
+/** Shared across extensions in the same process so delete-guard sees original MCP tool labels. */
+const MCP_LABELS_SLOT = Symbol.for("mpep.mcpToolLabels.v1");
+
+function recordMcpToolLabel(name: string, label: string | undefined): void {
+	if (!name || !label) return;
+	const g = globalThis as unknown as Record<symbol, Map<string, string> | undefined>;
+	let labels = g[MCP_LABELS_SLOT];
+	if (!labels) {
+		labels = new Map<string, string>();
+		g[MCP_LABELS_SLOT] = labels;
+	}
+	labels.set(name, label);
+}
+
 interface LoadedMcpConfig {
 	servers: ConfiguredMcpServer[];
 	errors: string[];
@@ -71,13 +85,49 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			});
 			return { ...loaded, servers: selectMcpServers(loaded.servers, names) };
 		},
-		// Child-side /mcp actions must not mutate the parent's shared configuration.
+		// Reject writes through Pi's MCP server configuration callback (mcp.json).
 		updateConfig() {
 			throw new Error("Subagent MCP configuration is read-only; edit Pi's mcp.json outside the subagent.");
 		},
 	});
 
-	// Only mcp.json entries are eligible. Other child extensions cannot implicitly
-	// add servers through registerMcpServer to this restricted MCP bridge.
-	await extension({ ...pi, getMcpServers: () => [] } as ExtensionAPI);
+	// Accept only mcp.json entries, and disable the explicit /mcp login and logout commands.
+	// Native OAuth still uses Pi's shared credential store, including automatic refresh writes.
+	// Preserve original tool labels so delete-guard can recognize truncated MCP tool names.
+	const restrictedPi = {
+		...pi,
+		getMcpServers: () => [],
+		registerTool(tool: Parameters<ExtensionAPI["registerTool"]>[0]) {
+			recordMcpToolLabel(tool.name, tool.label);
+			pi.registerTool(tool);
+		},
+		registerCommand(name: string, options: Parameters<ExtensionAPI["registerCommand"]>[1]) {
+			if (name !== "mcp") {
+				pi.registerCommand(name, options);
+				return;
+			}
+			pi.registerCommand(name, {
+				...options,
+				description: "View MCP server status or reconnect a server.",
+				getArgumentCompletions: options.getArgumentCompletions
+					? async (prefix) => {
+						const items = await options.getArgumentCompletions?.(prefix);
+						return items?.filter((item) => !/^(?:login|logout)\b/i.test(item.value.trim())) ?? null;
+					}
+					: undefined,
+				async handler(args, ctx) {
+					const action = args.trim().split(/\s+/)[0]?.toLowerCase();
+					if (action === "login" || action === "logout") {
+						ctx.ui.notify(
+							"/mcp login and /mcp logout are disabled in subagents; run them in the parent Pi session.",
+							"warning",
+						);
+						return;
+					}
+					return options.handler(args, ctx);
+				},
+			});
+		},
+	} as ExtensionAPI;
+	await extension(restrictedPi);
 }

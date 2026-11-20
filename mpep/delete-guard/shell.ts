@@ -307,6 +307,41 @@ function afterOptions(args: string[], valued: Set<string>): {
 	return { rest: args.slice(i), flags };
 }
 
+/** Follow Git's option/value boundaries before deciding whether clean is a dry-run. */
+function gitCleanReadOnly(args: string[]): boolean {
+	let dryRun = false;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (arg === "--" || arg === "--end-of-options") break;
+		if (arg.startsWith("--")) {
+			const equals = arg.indexOf("=");
+			const name = arg.slice(2, equals < 0 ? undefined : equals);
+			// Git allows unambiguous long option prefixes; exclude takes one value even if it looks like a flag.
+			if (name && "exclude".startsWith(name)) {
+				if (equals < 0) i++;
+			} else if (equals < 0) {
+				if (name === "help" || name === "help-all") return true;
+				const negated = name.startsWith("no-");
+				const flag = negated ? name.slice(3) : name;
+				if (flag && "dry-run".startsWith(flag)) dryRun = !negated;
+			}
+		} else if (arg.startsWith("-")) {
+			for (let j = 1; j < arg.length; j++) {
+				const flag = arg[j];
+				if (flag === "e") {
+					// The remainder of the group is the pattern, not a list of flags.
+					if (j === arg.length - 1) i++;
+					break;
+				}
+				if (flag === "h") return true;
+				if (flag === "n") dryRun = true;
+				else if (!"dfiqxX".includes(flag)) break;
+			}
+		}
+	}
+	return dryRun;
+}
+
 /**
  * Deterministic recognition of common literal shell deletion forms, not a shell interpreter
  * or sandbox. Dynamic command construction, aliases/functions, external scripts and full
@@ -412,10 +447,20 @@ export function detectShellDeletion(command: string, dialect?: ShellDialect): st
 			if (name === "git") {
 				const { rest, flags: globalFlags } = afterOptions(args, gitValues);
 				if (globalFlags.some((flag) => flag.name === "--help" || flag.name === "-h" || flag.name === "--version")) return;
-				const flags = options(rest.slice(1));
-				if ((rest[0] === "rm" || rest[0] === "clean") && !helpOnly(rest.slice(1))
-					&& !flags.some((arg) => arg === "--dry-run" || /^-[^-]*n/.test(arg))
-					&& !(rest[0] === "rm" && flags.includes("--cached"))) add(`git ${rest[0]}`);
+				if (rest[0] === "clean") {
+					if (!gitCleanReadOnly(rest.slice(1))) add("git clean");
+				} else if (rest[0] === "rm") {
+					const subArgs = options(rest.slice(1));
+					const flags: string[] = [];
+					for (let i = 0; i < subArgs.length; i++) {
+						const arg = subArgs[i];
+						if (arg.startsWith("-")) flags.push(arg);
+						if (arg === "--pathspec-from-file") i++;
+					}
+					if (!helpOnly(flags)
+						&& !flags.some((arg) => arg === "--dry-run" || /^-[^-]*n/.test(arg))
+						&& !flags.includes("--cached")) add("git rm");
+				}
 				return;
 			}
 			if (deletionCommands.has(name) && !deletionReadOnly(name, args)) add(name);

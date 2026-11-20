@@ -18,15 +18,50 @@
  *     otherwise raise an asynchronous EPIPE that crashes the parent;
  *   - extension UI requests default to cancellation; a scoped handler may
  *     retain deletion-approval selects until the supervising agent decides;
- *   - kill() escalates: cooperative abort, SIGTERM/group-TERM, then a hard
- *     kill on a short fuse; on Windows the tree is killed via taskkill
- *     resolved from System32 with spawn errors consumed.
+ *   - transport closure and OS process reaping are separate: closed pipes
+ *     do not prove that all the child processes have stopped.
  */
 
-import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { type ChildProcess, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { OwnedProcessReaper } from "./process-reaper.ts";
+
+export { getSelfStartId, isProcessInstanceAlive, readProcessStartId } from "./process-reaper.ts";
+
+/** Bound a single incomplete JSONL stdout line to prevent OOM from malformed child output. */
+const MAX_RPC_LINE_CHARS = 64 * 1024 * 1024;
+/** Cap seen extension UI request IDs on long-lived resident children. */
+const MAX_SEEN_UI_REQUESTS = 2048;
+const PROMPT_FIRST_PROBE_MS = 30_000;
+const PROMPT_PROBE_INTERVAL_MS = 5_000;
+const PROMPT_IDLE_TIMEOUT_MS = 120_000;
+const STATE_TIMEOUT_MS = 5_000;
+const MAX_PROMPT_PROBE_FAILURES = 3;
+
+/** A negative response from Pi, not a broken connection. */
+export class RpcCommandError extends Error {
+	readonly command: string;
+
+	constructor(command: string, message: string) {
+		super(message);
+		this.name = "RpcCommandError";
+		this.command = command;
+	}
+}
+
+/** Responsive but idle: the original prompt might still be inside an extension's preflight. */
+export class RpcPromptUnconfirmedError extends Error {}
+
+/** The request could not be sent, or the transport stopped answering. */
+export class RpcTransportError extends Error {
+	constructor(message: string, options?: ErrorOptions) {
+		super(message, options);
+		this.name = "RpcTransportError";
+	}
+}
 
 /** Loosely typed on purpose: we only read a handful of event fields. */
 export interface RpcEvent {
@@ -35,8 +70,15 @@ export interface RpcEvent {
 }
 
 interface PendingRequest {
+	command: string;
 	resolve: (data: unknown) => void;
 	reject: (error: Error) => void;
+}
+
+interface RpcState {
+	isStreaming?: boolean;
+	isCompacting?: boolean;
+	pendingMessageCount?: number;
 }
 
 export type RpcUIResponse = { value: string } | { cancelled: true };
@@ -59,24 +101,31 @@ export function getPiInvocation(extraArgs: string[]): { command: string; args: s
 	return { command: "pi", args: extraArgs };
 }
 
-/** Windows tree kill; taskkill is resolved from System32 and its asynchronous
- * spawn errors are consumed so a restricted PATH cannot crash the parent. */
-function taskkillTree(pid: number, force: boolean): void {
+function resolveChildAgentDir(override: string | undefined): string {
+	if (override === undefined) return path.resolve(getAgentDir());
+	// Pi interprets tilde and file URLs before path.resolve. Scope an explicit
+	// child override to this synchronous call; never leave it in the parent env.
+	const key = "PI_CODING_AGENT_DIR";
+	const previous = process.env[key];
+	process.env[key] = override;
 	try {
-		const root = process.env.SystemRoot || "C:\\Windows";
-		const exe = path.join(root, "System32", "taskkill.exe");
-		const args = force ? ["/pid", String(pid), "/T", "/F"] : ["/pid", String(pid), "/T"];
-		const killer = spawn(exe, args, { stdio: "ignore" });
-		killer.on("error", () => {});
-		killer.unref();
-	} catch {
-		// Best effort only.
+		return path.resolve(getAgentDir());
+	} finally {
+		if (previous === undefined) delete process.env[key];
+		else process.env[key] = previous;
 	}
+}
+
+interface SpawnObserver {
+	beforeSpawn(): void;
+	afterSpawn(pid: number | undefined): void;
 }
 
 export class RpcSubprocess {
 	private proc: ChildProcess | null = null;
+	private spawnObserver: SpawnObserver | undefined;
 	private buffer = "";
+	private bufferScanOffset = 0;
 	private stdoutDecoder = new StringDecoder("utf-8");
 	private stderrDecoder = new StringDecoder("utf-8");
 	private nextId = 0;
@@ -86,13 +135,16 @@ export class RpcSubprocess {
 	private uiRequestHandler: RpcUIRequestHandler | undefined;
 	private seenUIRequests = new Set<string>();
 	private stderrTail: string[] = [];
-	private exited = false;
-	private rootStartId: string | undefined;
+	private reaper: OwnedProcessReaper | undefined;
+	private stopping: Promise<void> | undefined;
+	private stopFailure: Error | undefined;
+	private eventVersion = 0;
+	private lastEventAt = 0;
 	private readonly cwd: string;
 	private readonly args: string[];
 	private readonly env: Record<string, string> | undefined;
 
-	/** The subprocess is considered dead once close fires. */
+	/** True while RPC is usable; use hasConfirmedExit() for OS process state. */
 	alive = false;
 
 	constructor(cwd: string, args: string[], env?: Record<string, string>) {
@@ -121,25 +173,36 @@ export class RpcSubprocess {
 	}
 
 	stderrText(): string {
-		return this.stderrTail.join("\n");
+		const lines = this.stopFailure ? [...this.stderrTail, this.stopFailure.message] : this.stderrTail;
+		return lines.join("\n");
+	}
+
+	/** Register the pool's synchronous writer journal before this client starts. */
+	observeSpawn(observer: SpawnObserver): void {
+		if (this.proc || this.stopping || this.spawnObserver) throw new Error("pi RPC spawn is already observed or has started");
+		this.spawnObserver = observer;
 	}
 
 	async start(): Promise<void> {
+		if (this.proc || this.stopping) throw new Error("pi RPC client has already been started or is stopping");
 		const invocation = getPiInvocation(this.args);
+		const childEnv: NodeJS.ProcessEnv = {
+			...process.env,
+			...this.env,
+			PI_CODING_AGENT_DIR: resolveChildAgentDir(this.env?.PI_CODING_AGENT_DIR),
+		};
+		this.spawnObserver?.beforeSpawn();
 		const proc = spawn(invocation.command, invocation.args, {
 			cwd: this.cwd,
 			shell: false,
 			stdio: ["pipe", "pipe", "pipe"],
-			env: this.env ? { ...process.env, ...this.env } : process.env,
-			// Own process group on Unix so kill() can signal the whole group.
+			env: childEnv,
+			// Isolate the POSIX session so confirmed group members can be tracked.
 			detached: process.platform !== "win32",
 		});
 		this.proc = proc;
+		this.reaper = new OwnedProcessReaper(proc);
 		this.alive = true;
-		this.exited = false;
-		if (process.platform !== "win32" && proc.pid !== undefined) {
-			this.rootStartId = this.readUnixStartId(proc.pid);
-		}
 
 		proc.stdout?.on("data", (chunk: Buffer) => this.handleData(this.stdoutDecoder.write(chunk)));
 		proc.stderr?.on("data", (chunk: Buffer) => {
@@ -148,36 +211,38 @@ export class RpcSubprocess {
 		});
 		// A child closing stdin mid-write raises EPIPE asynchronously; without a
 		// listener this is an unhandled error that terminates the parent.
-		proc.stdin?.on("error", () => {
-			if (this.alive) this.handleClose(null);
+		proc.stdin?.on("error", (cause) => {
+			this.handleClose(null, new RpcTransportError(`pi RPC stdin failed: ${cause.message}`, { cause }));
 		});
-		proc.on("exit", () => {
-			this.exited = true;
+		proc.on("error", (cause) => {
+			this.handleClose(null, new RpcTransportError(`pi RPC process error: ${cause.message}`, { cause }));
 		});
-		proc.on("error", () => {
-			this.exited = true;
-			this.handleClose(null);
-		});
-		proc.on("close", (code) => {
-			this.exited = true;
-			this.handleClose(code);
-		});
+		proc.on("close", (code) => this.handleClose(code));
 
-		// The child must not hold the parent's event loop open: in print mode the
-		// main process exits right after the run even when an instance is kept
-		// resident. Unref everything; the exit handler still reaps children.
-		proc.unref();
-		for (const stream of [proc.stdin, proc.stdout, proc.stderr]) {
-			(stream as unknown as { unref?: () => void } | null)?.unref?.();
+		try {
+			this.spawnObserver?.afterSpawn(proc.pid);
+		} catch (error) {
+			// A child with an unpublished writer identity must not be used.
+			await this.stopAndConfirm();
+			throw error;
 		}
 
-		// Wait until the RPC loop answers. Startup includes config/auth loading
-		// and can take a moment; each attempt is bounded by a real timer so a
-		// stalled (but alive) child cannot hang the dispatch forever.
+		// Wait until the RPC loop answers BEFORE unref'ing handles, so a headless
+		// parent with no other active handles cannot exit mid-handshake. Each
+		// attempt is bounded by a real timer so a stalled child cannot hang forever.
 		const deadline = Date.now() + 60_000;
 		for (;;) {
 			try {
-				await this.sendWithTimeout({ type: "get_state" }, 5_000);
+				await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS, false);
+				if (!this.alive) throw new RpcTransportError("pi RPC connection closed during startup");
+				this.reaper.capture();
+				// The child must not hold the parent's event loop open after startup:
+				// in print mode the main process exits right after the run even when an
+				// instance is kept resident. Exit handlers still reap children.
+				proc.unref();
+				for (const stream of [proc.stdin, proc.stdout, proc.stderr]) {
+					(stream as unknown as { unref?: () => void } | null)?.unref?.();
+				}
 				return;
 			} catch (error) {
 				if (!this.alive) throw new Error(`pi RPC process exited during startup. ${this.stderrText()}`);
@@ -190,47 +255,73 @@ export class RpcSubprocess {
 		}
 	}
 
-	private handleClose(code: number | null): void {
+	private handleClose(code: number | null, customError?: Error): void {
 		if (!this.alive) return;
 		this.alive = false;
+		if (!this.stopping) this.reaper?.capture();
 		this.uiRequestHandler = undefined;
 		this.seenUIRequests.clear();
-		const error = new Error(`pi RPC process exited (code ${code}). ${this.stderrText()}`);
+		const error = customError ?? new RpcTransportError(`pi RPC process exited (code ${code}). ${this.stderrText()}`.trim());
 		for (const { reject } of this.pending.values()) reject(error);
 		this.pending.clear();
 		const listeners = [...this.exitListeners];
 		this.exitListeners.clear();
-		for (const listener of listeners) listener(code);
+		for (const listener of listeners) {
+			try {
+				listener(code);
+			} catch (cause) {
+				// A user callback must not prevent other callbacks or OS teardown.
+				process.emitWarning(`pi RPC exit listener failed: ${String(cause)}`);
+			}
+		}
 	}
 
 	private handleData(data: string): void {
+		if (!this.alive) return;
 		this.buffer += data;
-		for (;;) {
-			const newline = this.buffer.indexOf("\n");
-			if (newline < 0) return;
+		while (this.alive) {
+			const newline = this.buffer.indexOf("\n", this.bufferScanOffset);
+			if (newline < 0) {
+				if (this.buffer.length > MAX_RPC_LINE_CHARS) {
+					this.buffer = "";
+					this.bufferScanOffset = 0;
+					const protocolError = new RpcTransportError(
+						`pi RPC protocol error: stdout frame exceeded ${MAX_RPC_LINE_CHARS} characters without newline.`,
+					);
+					this.handleClose(null, protocolError);
+					this.kill();
+					return;
+				}
+				this.bufferScanOffset = this.buffer.length;
+				return;
+			}
 			const line = this.buffer.slice(0, newline).trim();
 			this.buffer = this.buffer.slice(newline + 1);
+			this.bufferScanOffset = 0;
 			if (line) this.handleLine(line);
 		}
 	}
 
 	private handleLine(line: string): void {
-		let message: Record<string, unknown>;
+		let parsed: unknown;
 		try {
-			message = JSON.parse(line) as Record<string, unknown>;
+			parsed = JSON.parse(line);
 		} catch {
 			return;
 		}
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+		const message = parsed as Record<string, unknown>;
 
 		if (message.type === "response") {
 			const id = typeof message.id === "string" ? message.id : "";
 			const entry = this.pending.get(id);
-			if (!entry) return;
+			if (!entry || typeof message.success !== "boolean" ||
+				(message.command !== undefined && message.command !== entry.command)) return;
 			this.pending.delete(id);
 			if (message.success) {
 				entry.resolve(message.data);
 			} else {
-				entry.reject(new Error(typeof message.error === "string" ? message.error : "RPC command failed"));
+				entry.reject(new RpcCommandError(entry.command, typeof message.error === "string" ? message.error : "RPC command failed"));
 			}
 			return;
 		}
@@ -239,7 +330,12 @@ export class RpcSubprocess {
 		// are single-use and bound to this exact process, including after teardown.
 		if (message.type === "extension_ui_request" && typeof message.id === "string") {
 			if (this.seenUIRequests.has(message.id)) return;
+			if (this.seenUIRequests.size >= MAX_SEEN_UI_REQUESTS) {
+				const oldest = this.seenUIRequests.values().next().value;
+				if (oldest !== undefined) this.seenUIRequests.delete(oldest);
+			}
 			this.seenUIRequests.add(message.id);
+			this.noteEvent();
 			const proc = this.proc;
 			let answered = false;
 			const respond: RpcUIResponder = (response) => {
@@ -265,49 +361,121 @@ export class RpcSubprocess {
 
 		// Everything else is a session event emitted as-is ({ type: "agent_end", ... }).
 		if (typeof message.type === "string") {
+			this.noteEvent();
 			const event = message as unknown as RpcEvent;
 			for (const listener of this.listeners) listener(event);
 		}
 	}
 
+	private noteEvent(): void {
+		this.eventVersion++;
+		this.lastEventAt = performance.now();
+	}
+
 	/** Send a command and wait for its response (matched by id). */
 	send(command: Record<string, unknown>): Promise<unknown> {
+		return this.sendInternal(command).promise;
+	}
+
+	private sendInternal(command: Record<string, unknown>): { id: string; promise: Promise<unknown> } {
 		const proc = this.proc;
-		if (!proc?.stdin || !this.alive) return Promise.reject(new Error("pi RPC process is not running"));
+		if (!proc?.stdin || !this.alive) {
+			return { id: "", promise: Promise.reject(new RpcTransportError("pi RPC process is not running")) };
+		}
 		const id = `req-${++this.nextId}`;
-		return new Promise((resolve, reject) => {
-			this.pending.set(id, { resolve, reject });
+		const type = typeof command.type === "string" ? command.type : "unknown";
+		const promise = new Promise((resolve, reject) => {
+			this.pending.set(id, { command: type, resolve, reject });
+			const onWriteError = (cause: unknown) => {
+				this.pending.delete(id);
+				const detail = cause instanceof Error ? cause.message : String(cause);
+				reject(new RpcTransportError(`pi RPC write failed for ${type}: ${detail}`, { cause }));
+			};
 			try {
-				proc.stdin!.write(`${JSON.stringify({ id, ...command })}\n`, (error) => {
-					if (error) {
-						this.pending.delete(id);
-						reject(error);
-					}
+				proc.stdin!.write(`${JSON.stringify({ ...command, id })}\n`, (error) => {
+					if (error) onWriteError(error);
 				});
 			} catch (error) {
-				this.pending.delete(id);
-				reject(error instanceof Error ? error : new Error(String(error)));
+				onWriteError(error);
 			}
 		});
+		return { id, promise };
 	}
 
-	/** send() bounded by a real timer; the pending entry is dropped on timeout. */
-	private sendWithTimeout(command: Record<string, unknown>, ms: number): Promise<unknown> {
-		return new Promise((resolve, reject) => {
-			const timer = setTimeout(() => reject(new Error(`RPC command timed out after ${ms}ms`)), ms);
-			timer.unref?.();
-			this.send(command).then(
-				(value) => { clearTimeout(timer); resolve(value); },
-				(error: unknown) => { clearTimeout(timer); reject(error instanceof Error ? error : new Error(String(error))); },
-			);
+	private failRequest(id: string, error: Error): void {
+		const entry = this.pending.get(id);
+		this.pending.delete(id);
+		entry?.reject(error);
+	}
+
+	/** A timed-out or abandoned probe never leaves a pending request behind. */
+	private sendWithTimeout(command: Record<string, unknown>, ms: number, unrefTimer = true, signal?: AbortSignal): Promise<unknown> {
+		const { id, promise } = this.sendInternal(command);
+		if (!id) return promise;
+		const timer = setTimeout(() => {
+			this.failRequest(id, new RpcTransportError(`RPC command timed out after ${ms}ms`));
+		}, ms);
+		if (unrefTimer) timer.unref();
+		const onAbort = () => this.failRequest(id, new RpcTransportError("RPC state probe was abandoned"));
+		signal?.addEventListener("abort", onAbort, { once: true });
+		if (signal?.aborted) onAbort();
+		return promise.finally(() => {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
 		});
 	}
 
-	/** Fire a prompt; the returned promise resolves once the run is accepted.
-	 * followUp queueing: a busy child (e.g. mid-compaction from the injected
-	 * compact-forewarn) queues the task instead of rejecting it. */
+	/**
+	 * Pi responds after preflight, not when it reads the prompt. Keep waiting
+	 * for the authoritative response while events or busy state show progress.
+	 * An idle state reply proves the transport works, not that the prompt ran.
+	 */
 	prompt(message: string): Promise<unknown> {
-		return this.send({ type: "prompt", message, streamingBehavior: "followUp" });
+		const { id, promise } = this.sendInternal({ type: "prompt", message, streamingBehavior: "followUp" });
+		if (!id) return promise;
+		const cancellation = new AbortController();
+		let lastProgressAt = performance.now();
+		let seenEvents = this.eventVersion;
+		let failures = 0;
+		const observeEvents = () => {
+			if (seenEvents === this.eventVersion) return false;
+			seenEvents = this.eventVersion;
+			lastProgressAt = Math.max(lastProgressAt, this.lastEventAt);
+			failures = 0;
+			return true;
+		};
+		const probe = async () => {
+			if (!this.pending.has(id)) return;
+			const recentEvent = observeEvents();
+			try {
+				const state = await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS, false, cancellation.signal) as RpcState | undefined;
+				if (!state || (typeof state.isStreaming !== "boolean" && typeof state.isCompacting !== "boolean" &&
+					typeof state.pendingMessageCount !== "number")) throw new RpcTransportError("Invalid RPC state response");
+				failures = 0;
+				if (state.isStreaming === true || state.isCompacting === true || (state.pendingMessageCount ?? 0) > 0) {
+					lastProgressAt = performance.now();
+				}
+			} catch (cause) {
+				if (!this.pending.has(id)) return;
+				const eventDuringProbe = observeEvents();
+				if (!recentEvent && !eventDuringProbe && ++failures >= MAX_PROMPT_PROBE_FAILURES) {
+					this.failRequest(id, new RpcTransportError("pi RPC stopped answering while accepting a prompt", { cause }));
+					return;
+				}
+			}
+			if (!this.pending.has(id)) return;
+			observeEvents();
+			if (performance.now() - lastProgressAt >= PROMPT_IDLE_TIMEOUT_MS) {
+				this.failRequest(id, new RpcPromptUnconfirmedError("Prompt not confirmed after 120s without activity; no new task will be sent on this connection."));
+				return;
+			}
+			timer = setTimeout(() => void probe(), PROMPT_PROBE_INTERVAL_MS);
+		};
+		let timer = setTimeout(() => void probe(), PROMPT_FIRST_PROBE_MS);
+		return promise.finally(() => {
+			clearTimeout(timer);
+			cancellation.abort();
+		});
 	}
 
 	abort(): Promise<unknown> {
@@ -319,290 +487,53 @@ export class RpcSubprocess {
 	 * auto-compaction asynchronously after settle, and a compaction-resumed run
 	 * would otherwise look like fresh output arriving after delivery.
 	 * Bounded: a child whose event loop is stalled must not hang the probe. */
-	async getState(): Promise<{ isStreaming?: boolean; isCompacting?: boolean; pendingMessageCount?: number }> {
-		const state = (await this.sendWithTimeout({ type: "get_state" }, 5_000)) as Record<string, unknown>;
-		return state;
-	}
-
-	/**
-	 * Terminate the child with escalation: cooperative RPC abort, a soft
-	 * kill (process group on Unix, tree kill on Windows), then a hard kill
-	 * on a short fuse. Pending requests reject immediately via handleClose;
-	 * the escalation only concerns reaping the OS processes.
-	 */
-	private isLiveChildProc(proc: ChildProcess | null): proc is ChildProcess {
-		return Boolean(proc && !this.exited && proc.exitCode === null && proc.signalCode === null && !proc.killed);
-	}
-
-	private readUnixProcessTable(): Array<{ pid: number; ppid: number; pgid: number; startId: string }> {
-		const psBin = ["/bin/ps", "/usr/bin/ps"].find((p) => fs.existsSync(p));
-		if (!psBin) return [];
-		try {
-			const out = execFileSync(psBin, ["-eo", "pid=,ppid=,pgid=,lstart="], {
-				encoding: "utf-8",
-				timeout: 500,
-				env: { ...process.env, PATH: "/bin:/usr/bin" },
-			});
-			const rows: Array<{ pid: number; ppid: number; pgid: number; startId: string }> = [];
-			for (const line of out.split("\n")) {
-				const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(.+)$/);
-				if (!m) continue;
-				const pid = Number(m[1]);
-				const ppid = Number(m[2]);
-				const pgid = Number(m[3]);
-				const startId = m[4]!.trim();
-				if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(ppid) || !startId) continue;
-				rows.push({ pid, ppid, pgid: Number.isInteger(pgid) && pgid > 0 ? pgid : 0, startId });
-			}
-			return rows;
-		} catch {
-			return [];
-		}
-	}
-
-	private readUnixStartId(pid: number): string | undefined {
-		return this.readUnixProcessTable().find((r) => r.pid === pid)?.startId;
-	}
-
-	private collectUnixTreeSnapshot(rootPid: number): { rootPid: number; rootStartId?: string; members: Map<number, string>; pgids: Set<number> } | null {
-		const initialRows = this.readUnixProcessTable();
-		if (initialRows.length === 0) return null;
-		const rootRow = initialRows.find((r) => r.pid === rootPid);
-		if (!rootRow) return null;
-		// Abort if ps proves the OS recycled rootPid since spawn.
-		if (this.rootStartId && rootRow.startId !== this.rootStartId) {
-			return { rootPid, rootStartId: undefined, members: new Map(), pgids: new Set() };
-		}
-		const byParent = new Map<number, Array<{ pid: number; pgid: number; startId: string }>>();
-		for (const row of initialRows) {
-			let list = byParent.get(row.ppid);
-			if (!list) {
-				list = [];
-				byParent.set(row.ppid, list);
-			}
-			list.push({ pid: row.pid, pgid: row.pgid, startId: row.startId });
-		}
-		const members = new Map<number, string>();
-		const pgids = new Set<number>();
-		const queue = [rootPid];
-		members.set(rootPid, rootRow.startId);
-		pgids.add(rootPid);
-		// Also include any existing members of the child's process group.
-		for (const row of initialRows) {
-			if (row.pgid === rootPid && row.pid !== process.pid && !members.has(row.pid)) {
-				members.set(row.pid, row.startId);
-				queue.push(row.pid);
-			}
-		}
-		while (queue.length > 0) {
-			const cur = queue.shift()!;
-			for (const child of byParent.get(cur) ?? []) {
-				if (child.pid === process.pid || members.has(child.pid)) continue;
-				members.set(child.pid, child.startId);
-				if (child.pgid > 0 && child.pgid !== process.pid) {
-					pgids.add(child.pgid);
-				}
-				queue.push(child.pid);
-			}
-		}
-		return { rootPid, rootStartId: rootRow.startId, members, pgids };
-	}
-
-	private reapVerifiedUnixSnapshot(
-		snapshot: { rootPid: number; rootStartId?: string; members: Map<number, string>; pgids: Set<number> },
-	): boolean {
-		if (snapshot.members.size === 0) return true;
-		const verifyRows = this.readUnixProcessTable();
-		if (verifyRows.length === 0) return false;
-		const liveByPid = new Map<number, { pgid: number; startId: string }>();
-		const liveByParent = new Map<number, Array<{ pid: number; pgid: number; startId: string }>>();
-		const liveByPgid = new Map<number, number[]>();
-		for (const row of verifyRows) {
-			liveByPid.set(row.pid, { pgid: row.pgid, startId: row.startId });
-			let children = liveByParent.get(row.ppid);
-			if (!children) {
-				children = [];
-				liveByParent.set(row.ppid, children);
-			}
-			children.push({ pid: row.pid, pgid: row.pgid, startId: row.startId });
-			if (row.pgid > 0) {
-				let list = liveByPgid.get(row.pgid);
-				if (!list) {
-					list = [];
-					liveByPgid.set(row.pgid, list);
-				}
-				list.push(row.pid);
-			}
-		}
-
-		// Expand from all identity-verified survivors (including rootPid and group
-		// members) to catch newly forked children before checking PGIDs.
-		const verified = new Map<number, string>();
-		const verifiedPgids = new Set<number>(snapshot.pgids);
-		const queue: number[] = [];
-		for (const [pid, expectedStart] of snapshot.members) {
-			const live = liveByPid.get(pid);
-			if (live && live.startId === expectedStart) {
-				verified.set(pid, live.startId);
-				queue.push(pid);
-			}
-		}
-		while (queue.length > 0) {
-			const cur = queue.shift()!;
-			for (const child of liveByParent.get(cur) ?? []) {
-				if (child.pid === process.pid || verified.has(child.pid)) continue;
-				verified.set(child.pid, child.startId);
-				if (child.pgid > 0 && child.pgid !== process.pid) {
-					verifiedPgids.add(child.pgid);
-				}
-				queue.push(child.pid);
-			}
-		}
-
-		const ownPgid = liveByPid.get(process.pid)?.pgid;
-		for (const pgid of verifiedPgids) {
-			if (pgid === process.pid || (ownPgid !== undefined && pgid === ownPgid)) continue;
-			const members = liveByPgid.get(pgid) ?? [];
-			if (members.length === 0) continue;
-			const allVerified = members.every((m) => {
-				const expected = verified.get(m);
-				const live = liveByPid.get(m);
-				return Boolean(expected && live && live.startId === expected);
-			});
-			// Also allow killing the group when an identity-verified original snapshot
-			// member is currently in `pgid`, catching late reparented group members.
-			const hasVerifiedGroupMember = members.some((m) => {
-				const expected = snapshot.members.get(m);
-				const live = liveByPid.get(m);
-				return Boolean(expected && live && live.startId === expected && live.pgid === pgid);
-			});
-			if (allVerified || hasVerifiedGroupMember) {
-				try {
-					process.kill(-pgid, "SIGKILL");
-				} catch {
-					// Already gone.
-				}
-			}
-		}
-		for (const [pid, expectedStart] of verified) {
-			const live = liveByPid.get(pid);
-			if (!live || live.startId !== expectedStart) continue;
-			try {
-				process.kill(pid, "SIGKILL");
-			} catch {
-				// Already gone.
-			}
-		}
-		return true;
+	async getState(): Promise<RpcState> {
+		return await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS) as RpcState;
 	}
 
 	hasConfirmedExit(): boolean {
-		const proc = this.proc;
-		if (this.exited || !proc || proc.exitCode !== null || proc.signalCode !== null) return true;
-		const pid = proc.pid;
-		if (pid === undefined) return true;
-		try {
-			process.kill(pid, 0);
-			return false;
-		} catch (err) {
-			return (err as NodeJS.ErrnoException).code !== "EPERM";
-		}
+		return this.reaper?.hasConfirmedExit() ?? true;
 	}
 
+	/** Close RPC immediately, then wait for verified OS cleanup. Failure rejects. */
+	async stopAndConfirm(): Promise<void> {
+		if (!this.stopping) {
+			const reaper = this.reaper;
+			reaper?.capture();
+			if (process.platform !== "win32" && this.alive) void this.abort();
+			// Publish the operation before notifying exit listeners, which may
+			// themselves request teardown. A later stream close cannot cancel it.
+			this.stopping = Promise.resolve().then(() => reaper?.stop()).then(
+				() => { this.stopFailure = undefined; },
+				(error: unknown) => { throw this.recordStopFailure(error); },
+			).finally(() => { this.stopping = undefined; });
+			this.handleClose(null);
+		}
+		return this.stopping;
+	}
+
+	private recordStopFailure(cause: unknown): Error {
+		const detail = cause instanceof Error ? cause.message : String(cause);
+		return this.stopFailure = new Error(`pi RPC process cleanup failed: ${detail}`, { cause });
+	}
+
+	/** Compatibility for callbacks that cannot await; use stopAndConfirm() when possible. */
 	kill(): void {
-		const proc = this.proc;
-		if (this.isLiveChildProc(proc)) {
-			void this.abort();
-			const pid = proc.pid;
-			const capturedRootStartId = this.rootStartId;
-			const unixSnapshot =
-				process.platform !== "win32" && pid !== undefined
-					? this.collectUnixTreeSnapshot(pid)
-					: null;
-			const leaderPid = pid;
-			try {
-				if (process.platform === "win32") {
-					if (pid !== undefined) taskkillTree(pid, false);
-				} else if (pid !== undefined) {
-					const liveStartId = capturedRootStartId ? this.readUnixStartId(pid) : undefined;
-					if (!capturedRootStartId || liveStartId === undefined || liveStartId === capturedRootStartId) {
-						// Always send SIGTERM first (even when `ps` is unavailable) so Pi's
-						// own SIGTERM handler can cleanly kill any detached Bash tool subtrees
-						// it tracks before the 1.5s SIGKILL escalation runs.
-						process.kill(-pid, "SIGTERM");
-					}
-				}
-			} catch {
-				// Already gone.
-			}
-			const timer = setTimeout(() => {
-				try {
-					if (process.platform === "win32") {
-						if (pid !== undefined) taskkillTree(pid, true);
-					} else if (leaderPid !== undefined) {
-						const reaped = unixSnapshot ? this.reapVerifiedUnixSnapshot(unixSnapshot) : false;
-						// Without a verified `ps` snapshot, only escalate to SIGKILL while
-						// Node still confirms our own child process handle (`proc`) is alive;
-						// never send an unverified delayed group SIGKILL after the leader
-						// has exited (its PID could have been reused by an unrelated group).
-						if (!reaped && this.isLiveChildProc(proc)) {
-							const liveStartId = capturedRootStartId ? this.readUnixStartId(leaderPid) : undefined;
-							if (!capturedRootStartId || liveStartId === undefined || liveStartId === capturedRootStartId) {
-								process.kill(-leaderPid, "SIGKILL");
-							}
-						}
-					}
-				} catch {
-					// Already gone.
-				}
-			}, 1_500);
-			timer.unref?.();
-		}
-		this.handleClose(null);
+		if (this.stopping) return;
+		void this.stopAndConfirm().catch((error: Error) => process.emitWarning(error));
 	}
 
-	/**
-	 * Synchronous hard kill for process-exit and reload paths, where kill()'s
-	 * escalation timer would never fire (unref'd timers do not run during
-	 * exit). Blocks briefly; only ever called at teardown.
-	 */
-	private reapUnixDescendants(rootPid: number): void {
-		const snapshot = this.collectUnixTreeSnapshot(rootPid);
-		if (snapshot === null || !this.reapVerifiedUnixSnapshot(snapshot)) {
-			// Process-table lookup unavailable or verification read failed: fall
-			// back to killing the owned child group/PID directly.
-			if (this.isLiveChildProc(this.proc)) {
-				try {
-					process.kill(-rootPid, "SIGKILL");
-				} catch {
-					try {
-						process.kill(rootPid, "SIGKILL");
-					} catch {
-						// Already gone.
-					}
-				}
-			}
-			return;
+	/** Force and confirm during shutdown. Returns an Error on failure, without
+	 * throwing through legacy exit callbacks; the error is also in stderrText(). */
+	killSync(): Error | undefined {
+		try {
+			this.reaper?.force();
+			this.stopFailure = undefined;
+		} catch (error) {
+			this.recordStopFailure(error);
 		}
-	}
-
-	killSync(): void {
-		const proc = this.proc;
-		if (this.isLiveChildProc(proc)) {
-			const pid = proc.pid;
-			try {
-				if (process.platform === "win32") {
-					if (pid !== undefined) {
-						const root = process.env.SystemRoot || "C:\\Windows";
-						spawnSync(path.join(root, "System32", "taskkill.exe"), ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", timeout: 3_000 });
-					}
-				} else if (pid !== undefined) {
-					this.reapUnixDescendants(pid);
-				}
-			} catch {
-				// Already gone.
-			}
-		}
+		const failure = this.stopFailure;
 		this.handleClose(null);
+		return failure;
 	}
 }

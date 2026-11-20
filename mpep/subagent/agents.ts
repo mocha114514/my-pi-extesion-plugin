@@ -96,6 +96,11 @@ function loadAgentFile(filePath: string): AgentConfig | undefined {
 		return undefined;
 	}
 
+	// Only an absent output field opts out of structured delivery. An invalid declared
+	// contract makes this agent unavailable rather than silently dispatching without it.
+	const output = frontmatter.output;
+	if (output !== undefined && !isOutputSchema(output)) return undefined;
+
 	const thinking =
 		typeof frontmatter.thinking === "string" && THINKING_LEVELS.has(frontmatter.thinking)
 			? frontmatter.thinking
@@ -110,7 +115,7 @@ function loadAgentFile(filePath: string): AgentConfig | undefined {
 		thinking,
 		extensions: parseStringList(frontmatter.extensions) ?? [],
 		mcp: normalizeMcpNames(parseStringList(frontmatter.mcp)),
-		output: isOutputSchema(frontmatter.output) ? frontmatter.output : undefined,
+		output,
 		systemPrompt: body,
 		filePath,
 	};

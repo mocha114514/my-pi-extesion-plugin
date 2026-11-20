@@ -6,9 +6,18 @@ import { ApprovalQueue, askHuman, askSupervisor } from "./approval.ts";
 import { detectDeletion } from "./detection.ts";
 
 const SLOT = Symbol.for("mpep.delete-guard.dispose.v1");
+/** Shared across extensions in the same process to recover original MCP tool labels after 64-char truncation. */
+const MCP_LABELS_SLOT = Symbol.for("mpep.mcpToolLabels.v1");
 const installations = globalThis as unknown as Record<symbol, (() => void) | undefined>;
 const blocked = (reason: string) => ({ block: true as const, reason });
 const doNotBypass = "Do not automatically retry, disguise the command, or delegate it to a subagent to bypass approval.";
+
+function detectToolDeletion(pi: ExtensionAPI, toolName: string, input: unknown, cwd: string) {
+	const labels = (globalThis as unknown as Record<symbol, Map<string, string> | undefined>)[MCP_LABELS_SLOT];
+	const recordedLabel = labels?.get(toolName);
+	const info = pi.getAllTools().find((candidate) => candidate.name === toolName);
+	return detectDeletion(toolName, input, cwd, recordedLabel ? [recordedLabel] : [], info);
+}
 
 /** Preserve visible content while preventing command text from controlling the terminal. */
 function visible(text: string): string {
@@ -52,12 +61,14 @@ export default function deleteGuard(pi: ExtensionAPI): void {
 		// already-pending call still observes its aborted lifetime below.
 		if (!active) return;
 		try {
-			const intent = detectDeletion(event.toolName, event.input, ctx.cwd);
+			const intent = detectToolDeletion(pi, event.toolName, event.input, ctx.cwd);
 			if (!intent) return;
 			bind(ctx);
+			const parentToolCallId = (event as { parentToolCallId?: unknown }).parentToolCallId;
 			const request: DeleteApprovalRequest = {
 				...intent,
 				toolCallId: event.toolCallId,
+				...(typeof parentToolCallId === "string" && parentToolCallId.length > 0 ? { parentToolCallId } : {}),
 				arguments: structuredClone(event.input),
 			};
 			const originalInput = JSON.stringify(event.input);

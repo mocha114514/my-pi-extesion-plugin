@@ -12,6 +12,8 @@ export const DELETE_CANCEL_PREFIX = "mpep.delete-guard.cancel.v1:";
 
 export interface DeleteApprovalRequest {
 	toolCallId: string;
+	/** Owning outer tool call when invoked as a nested call (e.g. inside codemode). */
+	parentToolCallId?: string;
 	toolName: string;
 	cwd: string;
 	command: string;
@@ -40,6 +42,8 @@ export function decodeDeleteRequest(title: unknown): DeleteApprovalRequest | und
 		if (!["toolCallId", "toolName", "cwd", "command"].every(key =>
 			typeof value[key] === "string" && value[key].length > 0,
 		)) return;
+		if (value.parentToolCallId !== undefined &&
+			(typeof value.parentToolCallId !== "string" || value.parentToolCallId.length === 0)) return;
 		if (!Array.isArray(value.reasons) || value.reasons.length === 0 ||
 			!value.reasons.every(reason => typeof reason === "string")) return;
 		if (!isRecord(value.arguments)) return;

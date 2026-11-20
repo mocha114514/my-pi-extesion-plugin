@@ -1,85 +1,162 @@
-/**
- * Subagent instance pool.
- *
- * An instance is a (possibly resident) `pi --mode rpc` subprocess plus a
- * directory on disk holding its session file. The directory is the source of
- * truth that survives crashes; the process is a warm cache on top of it.
- *
- * Status machine:
- *   running            a task is executing right now
- *   awaiting_decision  delivered a result; the main agent must keep or drop it.
- *                      turn_end sweeps undecided instances into `drop`.
- *   kept               explicitly retained for follow-up prompts (resident)
- *   recovered          loaded from disk after a crash/restart; no live process
- *
- * drop = kill the process (if any) + delete the instance directory.
- * keep = leave the resident process alive and the directory in place.
- */
-
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { RpcSubprocess } from "./client.ts";
+import { claimInstanceLease, type InstanceLease } from "./lease.ts";
+import { canonicalId, instanceDir, instanceLeaseDir, mainSessionDir } from "./paths.ts";
+import { getSelfStartId } from "./process-reaper.ts";
 import type { DisplayItem, UsageStats } from "./render.ts";
-import { instanceDir, mainSessionDir } from "./paths.ts";
 import { finishRunTiming, type RunTiming } from "./timing.ts";
 
 export type InstanceStatus = "running" | "awaiting_decision" | "kept" | "recovered";
 
 export interface InstanceMeta extends RunTiming {
-	id: string;
+	readonly id: string;
 	agent: string;
-	/** Absolute working directory, fixed at creation; absent only in legacy metadata. */
+	/** Absolute working directory, fixed at creation; absent on older metadata. */
 	cwd?: string;
-	/** Pi session id (uuid); the session file is <dir>/<sessionId>.jsonl. */
-	sessionId: string;
+	/** Pi session id (uuid); the session file is <dir>/<timestamp>_<sessionId>.jsonl. */
+	readonly sessionId: string;
 	task: string;
-	/** Resolved spawn-time values (inheritance already applied); for display. */
 	model?: string;
 	thinking?: string;
 	createdAt: number;
 	updatedAt: number;
 	status: InstanceStatus;
-	/** Persisted mailbox state: an unread result survives a main-session
-	 * restart; the settle sweep spares it until subagent_check reads it. */
+	/** Informational only; the lease, not meta.json, authorizes writes. */
+	ownerPid?: number;
+	ownerStartId?: string;
+	/** An unread result survives restart and is spared by the settle sweep. */
 	unread?: boolean;
-	/** Persisted interruption detail, shown by subagent_check on recovery. */
 	lastError?: string;
-	/** Spawn-time structured-output contract: warm continuations must honor it
-	 * even if the agent definition was edited or deleted meanwhile. */
+	/** Warm continuations honor the spawn-time contract, not edited agent definitions. */
 	hasStructuredOutput?: boolean;
 }
 
 export interface Instance {
 	meta: InstanceMeta;
-	dir: string;
-	/** Live RPC subprocess; absent for recovered/crashed instances. */
+	readonly dir: string;
 	client?: RpcSubprocess;
-	/** Transient display state of the latest run. */
+	/** True while client.start() is in flight, before runPromise exists. */
+	starting?: boolean;
+	/** Read-only until a recheck wins ownership. An unconfirmed reap can outlive the PID. */
+	foreignOwner?: { pid: number; unconfirmedReap?: true };
 	displayItems: DisplayItem[];
 	usage: UsageStats;
 	finalOutput: string;
-	/** Set when the main agent deliberately aborted this run: the background
-	 * completion handler consumes the flag and skips the wake-up notification. */
+	/** Suppresses the background wake-up notification after an intentional abort. */
 	abortInitiated?: boolean;
-	/** In-flight background run handler; subagent_abort awaits it so a
-	 * continuation can never overlap the run it just interrupted. */
 	runPromise?: Promise<void>;
 }
 
 const META_FILE = "meta.json";
 const RESULT_FILE = "result.md";
+const OUTPUT_FILE = "output.json";
+const SAFE_ID = /^[A-Za-z0-9_-]+$/;
+
+function errorCode(error: unknown): string | undefined {
+	return (error as NodeJS.ErrnoException).code;
+}
+
+function isTimestamp(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 8.64e15;
+}
+
+function isValidMeta(value: unknown): value is InstanceMeta {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	const r = value as Record<string, unknown>;
+	return (
+		typeof r.id === "string" && r.id.length > 0 && !r.id.includes("\0") &&
+		typeof r.agent === "string" && r.agent.length > 0 &&
+		typeof r.sessionId === "string" && SAFE_ID.test(r.sessionId) &&
+		typeof r.task === "string" &&
+		(r.status === "running" || r.status === "awaiting_decision" || r.status === "kept" || r.status === "recovered") &&
+		isTimestamp(r.createdAt) && isTimestamp(r.updatedAt) && r.updatedAt >= r.createdAt &&
+		(r.runStartedAt === undefined || isTimestamp(r.runStartedAt)) &&
+		(r.runEndedAt === undefined || (isTimestamp(r.runEndedAt) && isTimestamp(r.runStartedAt) && r.runEndedAt >= r.runStartedAt)) &&
+		(r.cwd === undefined || (typeof r.cwd === "string" && path.isAbsolute(r.cwd))) &&
+		(r.ownerPid === undefined || (typeof r.ownerPid === "number" && Number.isInteger(r.ownerPid) && r.ownerPid > 0 && r.ownerPid <= 0x7fffffff)) &&
+		(r.ownerStartId === undefined || (typeof r.ownerStartId === "string" && r.ownerStartId.length > 0)) &&
+		(r.model === undefined || typeof r.model === "string") &&
+		(r.thinking === undefined || typeof r.thinking === "string") &&
+		(r.unread === undefined || typeof r.unread === "boolean") &&
+		(r.lastError === undefined || typeof r.lastError === "string") &&
+		(r.hasStructuredOutput === undefined || typeof r.hasStructuredOutput === "boolean")
+	);
+}
+
+function statEntry(entry: string): fs.Stats | undefined {
+	try {
+		return fs.lstatSync(entry);
+	} catch (error) {
+		if (errorCode(error) === "ENOENT") return undefined;
+		throw error;
+	}
+}
+
+function readMeta(dir: string): InstanceMeta | undefined {
+	if (!statEntry(dir)?.isDirectory()) return undefined;
+	try {
+		const raw: unknown = JSON.parse(fs.readFileSync(path.join(dir, META_FILE), "utf8"));
+		if (isValidMeta(raw) && canonicalId(raw.id) === path.basename(dir)) return raw;
+	} catch (error) {
+		if (errorCode(error) !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+	}
+	return undefined;
+}
+
+function readResult(dir: string, structured: boolean): string | undefined {
+	try {
+		return fs.readFileSync(path.join(dir, RESULT_FILE), "utf8");
+	} catch (error) {
+		if (errorCode(error) !== "ENOENT") throw error;
+	}
+	if (!structured) return undefined;
+	try {
+		return JSON.stringify(JSON.parse(fs.readFileSync(path.join(dir, OUTPUT_FILE), "utf8")), null, 2);
+	} catch (error) {
+		if (errorCode(error) !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+		return undefined;
+	}
+}
+
+/** Never mkdir here: a late callback must not bring a deleted instance back. */
+function writeAtomic(dir: string, file: string, text: string): void {
+	const temporary = path.join(dir, `.${file}.${randomUUID()}.tmp`);
+	const fd = fs.openSync(temporary, "wx", 0o600);
+	try {
+		try {
+			fs.writeFileSync(fd, text, "utf8");
+		} finally {
+			fs.closeSync(fd);
+		}
+		fs.renameSync(temporary, path.join(dir, file));
+	} finally {
+		try { fs.unlinkSync(temporary); } catch { /* Never touch another writer's name. */ }
+	}
+}
 
 export function emptyUsage(): UsageStats {
 	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 };
 }
 
 export class InstancePool {
-	private instances = new Map<string, Instance>();
-	private listeners = new Set<() => void>();
+	private readonly instances = new Map<string, Instance>();
+	private readonly leases = new Map<Instance, InstanceLease>();
+	private readonly guardedClients = new Map<Instance, RpcSubprocess>();
+	private readonly dropping = new Map<Instance, Promise<boolean>>();
+	private readonly listeners = new Set<() => void>();
+	private closed = false;
+	readonly sessionKey: string;
 
-	constructor(private readonly mainSessionId: string) {}
+	constructor(sessionKey: string) {
+		this.sessionKey = sessionKey;
+	}
 
-	/** Subscribe to pool mutations (add/drop/status change/recovery). */
+	directoryFor(id: string): string {
+		return instanceDir(this.sessionKey, id);
+	}
+
 	onChange(listener: () => void): () => void {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);
@@ -90,146 +167,332 @@ export class InstancePool {
 	}
 
 	get(id: string): Instance | undefined {
-		return this.instances.get(id);
+		const instance = this.instances.get(canonicalId(id));
+		return instance?.meta.id === id ? instance : undefined;
 	}
 
 	list(): Instance[] {
 		return [...this.instances.values()].sort((a, b) => a.meta.createdAt - b.meta.createdAt);
 	}
 
+	/** Claim ownership before creating a fresh directory; never adopt an existing one here. */
 	add(instance: Instance): void {
-		this.instances.set(instance.meta.id, instance);
+		const { id } = instance.meta;
+		if (this.closed || instance.client || instance.foreignOwner || !isValidMeta(instance.meta) ||
+			this.directoryFor(id) !== instance.dir || this.instances.has(canonicalId(id))) {
+			throw new Error(`Cannot register new subagent instance "${id}".`);
+		}
+		const claim = claimInstanceLease(instanceLeaseDir(this.sessionKey, id));
+		if ("foreignOwner" in claim) throw new Error(this.foreignMessage(id, claim.foreignOwner));
+		const { lease } = claim;
+		let created = false;
+		try {
+			lease.assertHeld();
+			const parent = path.dirname(instance.dir);
+			for (let attempt = 0; ; attempt++) {
+				fs.mkdirSync(parent, { recursive: true });
+				try {
+					fs.mkdirSync(instance.dir);
+					break;
+				} catch (error) {
+					// A sibling's last-instance cleanup may remove the empty parent first.
+					if (errorCode(error) !== "ENOENT" || attempt === 2) throw error;
+				}
+			}
+			created = true;
+			lease.bindDirectory(instance.dir);
+			this.persistMeta(instance, lease);
+		} catch (error) {
+			if (created) {
+				try { fs.unlinkSync(path.join(instance.dir, "owner.lock")); } catch { /* May not have been bound. */ }
+				try { fs.rmdirSync(instance.dir); } catch { /* Preserve unexpected data. */ }
+			}
+			lease.release();
+			throw error;
+		}
+		this.leases.set(instance, lease);
+		this.instances.set(canonicalId(id), instance);
 		this.emit();
 	}
 
-	/** Persist meta.json so crash recovery can rebuild the pool from disk.
-	 * Written atomically (tmp + rename): a force-kill mid-write must never
-	 * leave a truncated meta behind, or recovery silently skips the instance. */
+	/** Guard delayed callbacks and recheck after awaits; a pending drop revokes write access. */
+	owns(instance: Instance): boolean {
+		try {
+			this.requireLease(instance);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/** Guard an index-side synchronous write block (e.g. prompt creation or result reset). */
+	assertOwned(instance: Instance): void {
+		this.requireLease(instance);
+	}
+
+	/** Use before client.start() so another host can verify a writer after a crash. */
+	attachClient(instance: Instance, client: RpcSubprocess): void {
+		const lease = this.requireLease(instance);
+		if (this.guardedClients.get(instance) === client) return;
+		const previous = this.processFor(instance);
+		if (previous && previous !== client && !previous.hasConfirmedExit()) {
+			throw new Error(`Subagent "${instance.meta.id}" still has an unconfirmed prior process.`);
+		}
+		client.observeSpawn({
+			beforeSpawn: () => {
+				this.assertOwned(instance);
+				if (this.processFor(instance) !== client) throw new Error("Subagent RPC client was replaced before startup.");
+				lease.prepareWriter();
+			},
+			afterSpawn: (pid) => lease.recordWriter(pid),
+		});
+		this.guardedClients.set(instance, client);
+		instance.client = client;
+	}
+
+	private processFor(instance: Instance): RpcSubprocess | undefined {
+		const guarded = this.guardedClients.get(instance);
+		if (guarded && instance.client && instance.client !== guarded) {
+			throw new Error(`Subagent "${instance.meta.id}" changed processes outside pool ownership.`);
+		}
+		return guarded ?? instance.client;
+	}
+
+	private requireLease(instance: Instance): InstanceLease {
+		if (instance.foreignOwner) throw new Error(this.foreignMessage(instance.meta.id, instance.foreignOwner));
+		const lease = this.leases.get(instance);
+		if (this.closed || this.get(instance.meta.id) !== instance || !lease || this.dropping.has(instance)) {
+			throw new Error(`Subagent instance "${instance.meta.id}" is not writable in this pool.`);
+		}
+		lease.assertDirectory(instance.dir);
+		if (!statEntry(instance.dir)?.isDirectory()) throw new Error(`Missing subagent instance directory: ${instance.dir}`);
+		return lease;
+	}
+
+	private persistMeta(instance: Instance, lease: InstanceLease): void {
+		lease.assertDirectory(instance.dir);
+		const { meta } = instance;
+		const { id } = meta;
+		meta.updatedAt = Math.max(Date.now(), meta.createdAt, meta.updatedAt);
+		meta.ownerPid = process.pid;
+		meta.ownerStartId = getSelfStartId();
+		if (!isValidMeta(meta)) throw new Error(`Invalid metadata for subagent "${id}".`);
+		writeAtomic(instance.dir, META_FILE, `${JSON.stringify(meta, null, 2)}\n`);
+	}
+
 	saveMeta(instance: Instance): void {
-		instance.meta.updatedAt = Date.now();
-		try {
-			fs.mkdirSync(instance.dir, { recursive: true });
-			const target = path.join(instance.dir, META_FILE);
-			const tmp = `${target}.${process.pid}.tmp`;
-			fs.writeFileSync(tmp, `${JSON.stringify(instance.meta, null, 2)}\n`, "utf-8");
-			fs.renameSync(tmp, target);
-		} catch {
-			// Metadata is a recovery aid; never fail the tool over it.
-		}
+		this.persistMeta(instance, this.requireLease(instance));
 		this.emit();
 	}
 
-	/** Kill the process if alive, delete the directory, forget the instance. */
-	drop(id: string): boolean {
-		const instance = this.instances.get(id);
+	writeResult(instance: Instance, output: string): void {
+		this.requireLease(instance);
+		writeAtomic(instance.dir, RESULT_FILE, output);
+	}
+
+	/** Share one stop/deletion result between concurrent callers for the same instance. */
+	async drop(id: string): Promise<boolean> {
+		let instance = this.get(id);
+		if (instance?.foreignOwner) instance = this.recheckForeign(instance);
 		if (!instance) return false;
+		const existing = this.dropping.get(instance);
+		if (existing) return existing;
+		const lease = this.requireLease(instance);
+		const target = instance;
+		const pending = Promise.resolve().then(() => this.dropOwned(target, lease));
+		this.dropping.set(target, pending);
 		try {
-			instance.client?.kill();
-		} catch {
-			// Already gone.
+			return await pending;
+		} finally {
+			this.dropping.delete(target);
 		}
+	}
+
+	private async dropOwned(instance: Instance, lease: InstanceLease): Promise<boolean> {
+		const { id } = instance.meta;
+		if (this.closed) return false;
+		const client = this.processFor(instance);
+		if (client) {
+			// A failed stop leaves the client, directory and writer record intact for retry.
+			if (!this.guardedClients.has(instance)) lease.prepareWriter();
+			await client.stopAndConfirm();
+		}
+		if (this.closed || this.get(id) !== instance) return false;
+		if (this.processFor(instance) !== client) throw new Error(`Subagent "${id}" changed processes while being dropped.`);
+		lease.assertDirectory(instance.dir);
+		if (client) lease.recordWriter(undefined);
+		instance.client = undefined;
+		this.guardedClients.delete(instance);
 		try {
 			fs.rmSync(instance.dir, { recursive: true, force: true });
-			// Remove the per-session folder too once its last instance is gone.
-			const parent = path.dirname(instance.dir);
-			if (fs.existsSync(parent) && fs.readdirSync(parent).length === 0) {
-				fs.rmdirSync(parent);
+			if (statEntry(instance.dir)) throw new Error(`Instance path still exists: ${instance.dir}`);
+		} catch (error) {
+			const remaining = statEntry(instance.dir);
+			if (remaining) {
+				instance.meta.status = "recovered";
+				instance.meta.lastError = `Failed to delete instance directory: ${String(error)}`;
+				if (remaining.isDirectory()) {
+					try { this.persistMeta(instance, lease); } catch { /* Keep the in-memory error visible. */ }
+				}
+				this.emit();
+				throw error;
 			}
-		} catch {
-			// Directory removal is best-effort; a leftover dir is recoverable.
+			// Do not recreate a directory already removed by a partially successful rm.
 		}
-		this.instances.delete(id);
-		this.emit();
+		this.instances.delete(canonicalId(id));
+		try {
+			this.release(instance, lease);
+		} finally {
+			// Atomic empty-only cleanup; ENOTEMPTY (sibling creation) and other cleanup
+			// errors don't affect the deletion or resurrect an instance.
+			try { fs.rmdirSync(path.dirname(instance.dir)); } catch { /* Best effort. */ }
+			this.emit();
+		}
 		return true;
 	}
 
-	/** Drop every instance still awaiting a keep/drop decision. Returns dropped ids.
-	 * Instances with an UNREAD result are spared: the main agent has not had a
-	 * chance to fetch it via subagent_check yet. */
-	sweepUndecided(): string[] {
+	async sweepUndecided(): Promise<string[]> {
 		const dropped: string[] = [];
 		for (const instance of this.list()) {
-			if (instance.meta.status === "awaiting_decision" && !instance.meta.unread) {
-				this.drop(instance.meta.id);
-				dropped.push(instance.meta.id);
+			if (instance.foreignOwner || instance.meta.status !== "awaiting_decision" || instance.meta.unread) {
+				continue;
 			}
+			if (this.get(instance.meta.id) !== instance) continue;
+			try {
+				if (await this.drop(instance.meta.id)) dropped.push(instance.meta.id);
+			} catch { /* Best-effort sweep; an unconfirmed stop is not a deletion. */ }
 		}
 		return dropped;
 	}
 
-	/**
-	 * Shutdown reaping (parent exit / reload). The registry is cleared FIRST so
-	 * any dying async callback (background completion racing the teardown) sees
-	 * itself unregistered and stays silent — no ghost notifications waking the
-	 * main agent while it is going away. Kills are synchronous and forced:
-	 * timer-based escalation does not run inside exit handlers.
-	 */
+	private release(instance: Instance, lease: InstanceLease): void {
+		lease.release();
+		this.leases.delete(instance);
+		this.guardedClients.delete(instance);
+	}
+
+	/** Shut down without making late callbacks writable. Release only after confirmed reaping. */
 	killAll(): void {
-		const instances = [...this.instances.values()];
+		this.closed = true;
 		this.instances.clear();
-		for (const instance of instances) {
+		for (const [instance, lease] of this.leases) {
 			try {
-				instance.client?.killSync();
-			} catch {
-				// Already gone.
-			}
-			if (instance.meta.status === "running" && instance.meta.runStartedAt !== undefined) {
-				// Unlike an unobserved crash, controlled shutdown has a known stop time.
-				finishRunTiming(instance.meta);
-				this.saveMeta(instance);
-			}
+				const client = this.processFor(instance);
+				if (client) {
+					if (!this.guardedClients.has(instance)) {
+						try { lease.prepareWriter(); } catch { /* Still try to stop the process. */ }
+					}
+					const failure: unknown = client.killSync();
+					if (failure instanceof Error) throw failure;
+					instance.client = undefined;
+					this.guardedClients.delete(instance);
+				}
+				try {
+					if (instance.meta.status === "running" && instance.meta.runStartedAt !== undefined &&
+						statEntry(instance.dir)?.isDirectory()) {
+						finishRunTiming(instance.meta, Math.max(Date.now(), instance.meta.runStartedAt));
+						this.persistMeta(instance, lease);
+					}
+				} catch { /* Reaping already succeeded; optional metadata must not block release. */ }
+				this.release(instance, lease);
+			} catch { /* Retain the lease so a repeated shutdown can retry. */ }
 		}
 	}
 
-	/**
-	 * Load instance directories left behind by an interrupted main session.
-	 * Anything found on disk becomes a `recovered` instance with no process.
-	 */
+	/** Refresh a read-only view and try takeover. Never retarget an old view to a new child session. */
+	recheckForeign(instance: Instance): Instance | undefined {
+		if (this.closed || this.get(instance.meta.id) !== instance) return undefined;
+		if (!instance.foreignOwner) return instance;
+		const meta = readMeta(instance.dir);
+		const refreshed = meta && this.sameInstance(instance.meta, meta) ? this.load(instance.dir, meta, instance) : undefined;
+		if (!refreshed) this.instances.delete(canonicalId(instance.meta.id));
+		this.emit();
+		return refreshed;
+	}
+
 	recoverFromDisk(): Instance[] {
-		const dir = mainSessionDir(this.mainSessionId);
+		if (this.closed) return [];
 		let entries: fs.Dirent[];
+		const parent = mainSessionDir(this.sessionKey);
 		try {
-			entries = fs.readdirSync(dir, { withFileTypes: true });
+			entries = fs.readdirSync(parent, { withFileTypes: true });
 		} catch {
 			return [];
 		}
 
 		const recovered: Instance[] = [];
 		for (const entry of entries) {
-			if (!entry.isDirectory()) continue;
-			if (this.instances.has(entry.name)) continue;
-			const instancePath = instanceDir(this.mainSessionId, entry.name);
-			let meta: InstanceMeta | undefined;
+			if (!entry.isDirectory() || !SAFE_ID.test(entry.name)) continue;
 			try {
-				meta = JSON.parse(fs.readFileSync(path.join(instancePath, META_FILE), "utf-8")) as InstanceMeta;
-			} catch {
-				continue; // No readable metadata: not one of ours / too corrupt.
-			}
-			// Whatever it was doing when the main session died, it is now an
-			// on-disk leftover awaiting the main agent's decision. One exception:
-			// an instance that had COMPLETED with an unread result keeps its
-			// mailbox — the result file is the whole point of the mailbox model.
-			const instance: Instance = {
-				meta,
-				dir: instancePath,
-				displayItems: [],
-				usage: emptyUsage(),
-				finalOutput: "",
-			};
-			if (meta.status === "awaiting_decision") {
-				try {
-					instance.finalOutput = fs.readFileSync(path.join(instancePath, RESULT_FILE), "utf-8");
-				} catch {
-					// Result file missing/corrupt: degrade to a resumable leftover.
+				const existing = this.instances.get(entry.name);
+				if (existing) {
+					if (existing.foreignOwner && this.recheckForeign(existing)) recovered.push(existing);
+					continue;
+				}
+				const dir = path.join(parent, entry.name);
+				const meta = readMeta(dir);
+				const instance = meta ? this.load(dir, meta) : undefined;
+				if (instance) recovered.push(instance);
+			} catch { /* Corrupt or inaccessible entry: leave it untouched. */ }
+		}
+		if (recovered.length) this.emit();
+		return recovered;
+	}
+
+	private sameInstance(a: InstanceMeta, b: InstanceMeta): boolean {
+		return a.id === b.id && a.sessionId === b.sessionId;
+	}
+
+	private load(dir: string, snapshot: InstanceMeta, existing?: Instance): Instance | undefined {
+		const claim = claimInstanceLease(instanceLeaseDir(this.sessionKey, snapshot.id));
+		const instance: Instance = existing ?? {
+			meta: snapshot,
+			dir,
+			displayItems: [],
+			usage: emptyUsage(),
+			finalOutput: "",
+		};
+		if ("foreignOwner" in claim) {
+			const result = readResult(dir, snapshot.hasStructuredOutput === true);
+			instance.meta = snapshot;
+			instance.foreignOwner = claim.foreignOwner;
+			instance.finalOutput = result ?? "";
+		} else {
+			const { lease } = claim;
+			let loaded = false;
+			try {
+				// The observed owner may have updated or deleted this incarnation before releasing.
+				const meta = readMeta(dir);
+				if (!meta || !this.sameInstance(meta, snapshot)) return undefined;
+				const result = readResult(dir, meta.hasStructuredOutput === true);
+				if (meta.status === "running") {
+					meta.status = result === undefined ? "recovered" : "awaiting_decision";
+					if (result !== undefined) {
+						meta.unread = true;
+						meta.lastError = undefined;
+					}
+				} else if (meta.status === "awaiting_decision" && result === undefined && !meta.lastError) {
 					meta.status = "recovered";
 				}
-			} else {
-				meta.status = "recovered";
+				// Kept/read state is durable. Recovery never invents a crash's end time.
+				lease.bindDirectory(dir);
+				this.persistMeta({ ...instance, meta }, lease);
+				instance.meta = meta;
+				instance.finalOutput = result ?? "";
+				instance.foreignOwner = undefined;
+				this.leases.set(instance, lease);
+				loaded = true;
+			} finally {
+				if (!loaded) lease.release();
 			}
-			this.instances.set(meta.id, instance);
-			recovered.push(instance);
 		}
-		if (recovered.length > 0) this.emit();
-		return recovered;
+		this.instances.set(canonicalId(snapshot.id), instance);
+		return instance;
+	}
+
+	private foreignMessage(id: string, owner: NonNullable<Instance["foreignOwner"]>): string {
+		return owner.unconfirmedReap
+			? `Subagent instance "${id}" is read-only: process reaping by PID ${owner.pid} was not confirmed.`
+			: `Subagent instance "${id}" is read-only: the lease is held by PID ${owner.pid}.`;
 	}
 }

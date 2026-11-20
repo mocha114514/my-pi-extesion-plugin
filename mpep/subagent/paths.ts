@@ -1,35 +1,47 @@
-/**
- * Directory layout for the subagent plugin.
- *
- * Everything lives under the shared MPEP cache (outside the installed package,
- * so updates never touch user data):
- *
- *   mpep-cache/subagent/
- *   ├── agents/                  agent definition .md files (user-editable)
- *   └── sessions/
- *       └── <main-session-id>/   one folder per owning main session
- *           └── <instance-id>/   one folder per subagent instance
- *               ├── prompt.md    rendered system-prompt appendix
- *               ├── meta.json    instance metadata (status, task, ...)
- *               └── <uuid>.jsonl the Pi session file (context on disk)
- */
-
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { mkdirSync, realpathSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { getCacheDir } from "../shared/paths.ts";
 
-/** Session ids are uuids, but stay defensive: keep folder names filesystem-safe. */
 export function sanitizeId(id: string): string {
 	return id.replace(/[^a-zA-Z0-9_-]/g, "_");
 }
 
-/** Canonical directory identity (Windows filesystems are case-insensitive). */
+/** Use the same directory identity on both case-sensitive and insensitive filesystems. */
 export function canonicalId(id: string): string {
 	return sanitizeId(id).toLowerCase();
 }
 
+function canonicalPath(input: string): string {
+	let current = resolve(input);
+	const missing: string[] = [];
+	for (;;) {
+		try {
+			const real = join(realpathSync.native(current), ...missing.reverse());
+			return process.platform === "win32" ? real.toLowerCase() : real;
+		} catch (error) {
+			// Pi already knows the filename before the first turn materializes it.
+			// Resolve the existing prefix so a symlinked session directory still aliases.
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			const parent = dirname(current);
+			if (parent === current) throw error;
+			missing.push(basename(current));
+			current = parent;
+		}
+	}
+}
+
+/** A file-backed main session has one key across CWDs, hosts and symlink aliases. */
+export function mainSessionKey(sessionFile: string | undefined, cwd: string, sessionId: string): string {
+	const identity = sessionFile
+		? ["file", canonicalPath(resolve(cwd, sessionFile))]
+		: ["memory", canonicalPath(cwd), sessionId];
+	return `v2-${createHash("sha256").update(JSON.stringify(identity)).digest("hex")}`;
+}
+
 export function subagentRoot(): string {
-	return join(getCacheDir(), "subagent");
+	// getCacheDir delegates tilde expansion and PI_CODING_AGENT_DIR to Pi.
+	return resolve(getCacheDir(), "subagent");
 }
 
 export function agentsDir(): string {
@@ -40,12 +52,27 @@ export function sessionsDir(): string {
 	return join(subagentRoot(), "sessions");
 }
 
-export function mainSessionDir(mainSessionId: string): string {
-	return join(sessionsDir(), sanitizeId(mainSessionId));
+function checkedSessionKey(key: string): string {
+	if (!/^v2-[a-f0-9]{64}$/.test(key)) throw new Error("Invalid subagent main-session key.");
+	return key;
 }
 
-export function instanceDir(mainSessionId: string, instanceId: string): string {
-	return join(mainSessionDir(mainSessionId), sanitizeId(instanceId));
+function checkedInstanceKey(id: string): string {
+	if (!id || id.includes("\0")) throw new Error("Invalid subagent instance ID.");
+	return canonicalId(id);
+}
+
+export function mainSessionDir(key: string): string {
+	return join(sessionsDir(), checkedSessionKey(key));
+}
+
+export function instanceDir(key: string, instanceId: string): string {
+	return join(mainSessionDir(key), checkedInstanceKey(instanceId));
+}
+
+/** The lease history must outlive both instance deletion and empty session-folder cleanup. */
+export function instanceLeaseDir(key: string, instanceId: string): string {
+	return join(subagentRoot(), "leases", checkedSessionKey(key), checkedInstanceKey(instanceId));
 }
 
 export function ensureSubagentDirs(): void {

@@ -33,5 +33,5 @@ export function resolveAgentExtension(source: string, cwd: string): string {
 
 	if (path.isAbsolute(source)) return source;
 	if (isProjectRelative(source)) return path.resolve(cwd, source);
-	return path.join(getAgentDir(), "extensions", source);
+	return path.resolve(getAgentDir(), "extensions", source);
 }
