@@ -264,16 +264,40 @@ export class DropStorage {
 	}
 }
 
+export type UnsealedPublication = "published" | "unknown";
+
+function readStorageRecord(file: string): string | undefined {
+	const existing = fs.lstatSync(file, { throwIfNoEntry: false });
+	if (!existing) return undefined;
+	if (!existing.isFile()) throw new Error(`Invalid subagent storage record: ${file}`);
+	return fs.readFileSync(file, "utf8");
+}
+
+function observeFailedMove(file: string, previous: string | undefined, text: string): UnsealedPublication | undefined {
+	try {
+		const current = readStorageRecord(file);
+		if (current === text) return "published";
+		if (current === previous) return undefined;
+	} catch { /* An unreadable target does not prove the rename failed. */ }
+	return "unknown";
+}
+
 /** Retry a failed post-rename barrier without rewriting an already published record. */
-export function publishDurable(file: string, text: string): void {
+export function publishDurable(
+	file: string, text: string, onUnsealed?: (state: UnsealedPublication) => void,
+): void {
 	const dir = path.dirname(file);
 	const dirs = cacheDirectories(dir);
-	const existing = fs.lstatSync(file, { throwIfNoEntry: false });
-	if (existing && !existing.isFile()) throw new Error(`Invalid subagent storage record: ${file}`);
-	if (existing && fs.readFileSync(file, "utf8") === text) {
-		syncFile(file);
-		syncCacheDirectories(dir);
-		finishRecordBarrier(file);
+	const previous = readStorageRecord(file);
+	if (previous === text) {
+		try {
+			syncFile(file);
+			syncCacheDirectories(dir);
+			finishRecordBarrier(file);
+		} catch (error) {
+			onUnsealed?.("published");
+			throw error;
+		}
 		return;
 	}
 	const temp = path.join(dir, `.storage-${randomUUID()}.tmp`);
@@ -285,11 +309,23 @@ export function publishDurable(file: string, text: string): void {
 		} finally {
 			fs.closeSync(fd);
 		}
-		if (process.platform === "win32") runWindowsStorage(dirs, { from: temp, to: file, replace: true });
-		else {
-			fs.renameSync(temp, file);
-			dirs.forEach(syncPosixDirectory);
-			finishRecordBarrier(file);
+		let renamed = false;
+		try {
+			if (process.platform === "win32") runWindowsStorage(dirs, { from: temp, to: file, replace: true });
+			else {
+				fs.renameSync(temp, file);
+				renamed = true;
+				dirs.forEach(syncPosixDirectory);
+				finishRecordBarrier(file);
+			}
+		} catch (error) {
+			if (onUnsealed) {
+				// The synchronous Windows helper can fail after MoveFileExW, including
+				// if its final receipt is lost. Inspect the target while still leased.
+				const state = renamed ? "published" : observeFailedMove(file, previous, text);
+				if (state) onUnsealed(state);
+			}
+			throw error;
 		}
 	} finally {
 		try { fs.unlinkSync(temp); } catch { /* Only our private staging path. */ }

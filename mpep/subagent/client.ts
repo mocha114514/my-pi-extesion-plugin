@@ -75,10 +75,16 @@ export interface RpcEvent {
 	[key: string]: unknown;
 }
 
+interface PromptDispatchObserver {
+	onSent(): void;
+	onPreflightRejected(): void;
+}
+
 interface PendingRequest {
 	command: string;
 	resolve: (data: unknown) => void;
 	reject: (error: Error) => void;
+	observer?: PromptDispatchObserver;
 }
 
 interface RpcState {
@@ -414,8 +420,11 @@ export class RpcSubprocess {
 				(message.command !== undefined && message.command !== entry.command)) return;
 			this.pending.delete(id);
 			if (message.success) {
+				// A reply can establish dispatch before the local stream callback fires.
+				entry.observer?.onSent();
 				entry.resolve(message.data);
 			} else {
+				entry.observer?.onPreflightRejected();
 				entry.reject(new RpcCommandError(entry.command, typeof message.error === "string" ? message.error : "RPC command failed"));
 			}
 			return;
@@ -472,23 +481,26 @@ export class RpcSubprocess {
 		return this.sendInternal(command).promise;
 	}
 
-	private sendInternal(command: Record<string, unknown>): { id: string; promise: Promise<unknown> } {
-		const proc = this.proc;
-		if (!proc?.stdin || !this.alive) {
+	private sendInternal(command: Record<string, unknown>, observer?: PromptDispatchObserver): { id: string; promise: Promise<unknown> } {
+		const stdin = this.proc?.stdin;
+		if (!stdin || !this.alive || stdin.destroyed || stdin.writableEnded) {
 			return { id: "", promise: Promise.reject(new RpcTransportError("pi RPC process is not running")) };
 		}
 		const id = `req-${++this.nextId}`;
 		const type = typeof command.type === "string" ? command.type : "unknown";
 		const promise = new Promise((resolve, reject) => {
-			this.pending.set(id, { command: type, resolve, reject });
+			const pending = { command: type, resolve, reject, observer };
+			this.pending.set(id, pending);
 			const onWriteError = (cause: unknown) => {
 				this.pending.delete(id);
 				const detail = cause instanceof Error ? cause.message : String(cause);
 				reject(new RpcTransportError(`pi RPC write failed for ${type}: ${detail}`, { cause }));
 			};
 			try {
-				proc.stdin!.write(`${JSON.stringify({ ...command, id })}\n`, (error) => {
+				stdin.write(`${JSON.stringify({ ...command, id })}\n`, (error) => {
 					if (error) onWriteError(error);
+					// Merely queuing a write is not dispatch: a closed pipe can still report EPIPE.
+					else if (this.pending.get(id) === pending) observer?.onSent();
 				});
 			} catch (error) {
 				onWriteError(error);
@@ -529,8 +541,8 @@ export class RpcSubprocess {
 	 * for the authoritative response while events or busy state show progress.
 	 * An idle state reply proves the transport works, not that the prompt ran.
 	 */
-	prompt(message: string): Promise<unknown> {
-		const { id, promise } = this.sendInternal({ type: "prompt", message, streamingBehavior: "followUp" });
+	prompt(message: string, observer?: PromptDispatchObserver): Promise<unknown> {
+		const { id, promise } = this.sendInternal({ type: "prompt", message, streamingBehavior: "followUp" }, observer);
 		if (!id) return promise;
 		const cancellation = new AbortController();
 		let lastProgressAt = performance.now();

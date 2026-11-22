@@ -179,6 +179,16 @@ export function retireDrop(dir: string, drop: Drop, leaseDir: string): void {
 	renameCacheEntry(dir, drop.retired);
 }
 
+/** Determine the result of an interrupted live-name move without trusting a pathname alone. */
+export function resolveDropMove(dir: string, drop: Drop, leaseDir: string): "live" | "retired" {
+	const proof = readAnchor(proofName(leaseDir, drop.nonce));
+	if (proof?.record.nonce === drop.nonce) {
+		if (!entry(dir) && isAnchored(drop.retired, proof)) return "retired";
+		if (!entry(drop.retired) && isAnchored(dir, proof)) return "live";
+	}
+	throw new Error(`Cannot confirm the subagent drop move for ${dir}; the lease is still held.`);
+}
+
 function legacyDropExists(parent: string, key: string, nonce: string): boolean {
 	try { return entry(path.join(parent, `.drop-${key}.${nonce}`)) !== undefined; }
 	catch (error) {

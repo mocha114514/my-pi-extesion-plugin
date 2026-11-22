@@ -284,7 +284,7 @@ function hasUncontainedWriter(pool: LegacyPool): boolean {
 }
 
 interface VerifiedTargets {
-	/** True only while identity-verified targets still warrant another attempt. */
+	/** Retry when a verified target is live or a previously known identity remains unresolved. */
 	reap(isExiting: () => boolean): Promise<boolean>;
 	force(): void;
 }
@@ -304,15 +304,16 @@ function signalKnown(reaper: LegacyUnixReaper, live: LegacyUnixProcess[]): unkno
 
 function prepareVerifiedTargets(reaper?: LegacyUnixReaper): VerifiedTargets {
 	let quarantined = false;
-	const inspect = (): LegacyUnixProcess[] => {
-		if (quarantined) return [];
-		// A failed read is not an empty snapshot: let the queue retry it rather
-		// than permanently parking a writer whose targets may still be visible.
-		const live = reaper && typeof reaper.signalUnix === "function" ? reaper.inspectUnix().live : [];
-		// This affects scheduling only. An empty scan cannot rule out detached
-		// descendants and must not clear the writer journal or the lease.
-		if (!live.length) quarantined = true;
-		return live;
+	const inspect = (): ReturnType<LegacyUnixReaper["inspectUnix"]> => {
+		const empty = { live: [], unverified: false };
+		if (quarantined) return empty;
+		// A failed read throws. A partial snapshot may instead omit a known PID
+		// and explicitly mark it unresolved. Neither is a reason to park forever.
+		const snapshot = reaper && typeof reaper.signalUnix === "function" ? reaper.inspectUnix() : empty;
+		// This affects scheduling only: even a completely empty scan cannot
+		// authorize publishing a stopped writer or releasing its lease.
+		if (!snapshot.live.length && !snapshot.unverified) quarantined = true;
+		return snapshot;
 	};
 	if (reaper) {
 		const rejectConfirmation = () => { throw new Error("Retired RPC writer has no native supervision evidence"); };
@@ -326,8 +327,8 @@ function prepareVerifiedTargets(reaper?: LegacyUnixReaper): VerifiedTargets {
 		async reap(isExiting) {
 			const deadline = performance.now() + 1_000;
 			while (!isExiting()) {
-				const live = inspect();
-				if (!live.length || !reaper) return false;
+				const { live, unverified } = inspect();
+				if (!live.length || !reaper) return unverified;
 				if (performance.now() >= deadline) return true;
 				signalKnown(reaper, live);
 				await delay(50);
@@ -335,7 +336,7 @@ function prepareVerifiedTargets(reaper?: LegacyUnixReaper): VerifiedTargets {
 			return false;
 		},
 		force() {
-			if (reaper) signalKnown(reaper, inspect());
+			if (reaper) signalKnown(reaper, inspect().live);
 		},
 	};
 }

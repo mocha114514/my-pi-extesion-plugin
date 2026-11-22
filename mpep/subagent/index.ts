@@ -20,8 +20,6 @@
  */
 
 import { randomUUID } from "node:crypto";
-import * as fs from "node:fs";
-import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { isPluginEnabled } from "../manager/preferences.ts";
@@ -30,7 +28,7 @@ import { discoverAgents, seedPresets, type AgentConfig } from "./agents.ts";
 import { RpcPromptUnconfirmedError, RpcSubprocess, RpcTransportError } from "./client.ts";
 import { DELETE_APPROVAL_SUPERVISOR_PROMPT, DeleteApprovalBroker, registerDeleteApprovalTool } from "./delete-approvals.ts";
 import { emptyUsage, InstancePool, type Instance, type InstanceMeta } from "./pool.ts";
-import { withDeliveryLease } from "./result-delivery.ts";
+import { readSubmission, withDeliveryLease } from "./result-delivery.ts";
 import {
 	adoptLegacyPendingReaps,
 	adoptV1Retirements,
@@ -107,6 +105,7 @@ export default function (pi: ExtensionAPI): void {
 	const bumpGeneration = (instance: Instance) => {
 		const next = (generations.get(instance) ?? 0) + 1;
 		generations.set(instance, next);
+		instance.delivery?.cancel.abort();
 		return next;
 	};
 
@@ -141,50 +140,6 @@ export default function (pi: ExtensionAPI): void {
 
 	registerDeleteApprovalTool(pi, deleteApprovals, ensurePool);
 
-	/** Read and parse the child's submitted output.json; undefined when absent/invalid. */
-	function readSubmittedOutput(instance: Instance): unknown {
-		try {
-			return JSON.parse(fs.readFileSync(path.join(instance.dir, "output.json"), "utf-8"));
-		} catch {
-			return undefined;
-		}
-	}
-
-	/** Read a structured submission, issuing at most one follow-up prompt if it is missing. */
-	async function finalizeStructuredOutput(
-		instance: Instance,
-		expectsOutput: boolean,
-		outcome: RunOutcome,
-		runFollowUp: (message: string) => Promise<RunOutcome>,
-	): Promise<string> {
-		let output = outcome.finalOutput;
-		if (!expectsOutput) return output;
-		let submitted = readSubmittedOutput(instance);
-		if (submitted === undefined) {
-			// The child ended without submit_result: one explicit reminder
-			// round-trip, preserving earlier valid text if the nudge fails.
-			try {
-				const nudgeOutcome = await runFollowUp(
-					"You finished without calling submit_result. Call submit_result exactly once now, with the required fields.",
-				);
-				submitted = readSubmittedOutput(instance);
-				if (submitted === undefined && !output.trim() && nudgeOutcome.finalOutput.trim()) {
-					output = nudgeOutcome.finalOutput;
-				}
-			} catch (error) {
-				submitted = readSubmittedOutput(instance);
-				if (submitted === undefined && !output.trim()) {
-					throw error;
-				}
-			}
-		}
-		if (submitted !== undefined) return JSON.stringify(submitted, null, 2);
-		if (output.trim()) {
-			output = `${output}\n\n(note: the subagent did not submit the structured result; above is its raw text output)`;
-		}
-		return output;
-	}
-
 	/**
 	 * Async completion path (mailbox model). The dispatch tool call has already
 	 * returned; the full result waits in the instance until the main agent
@@ -195,49 +150,92 @@ export default function (pi: ExtensionAPI): void {
 	function runInBackground(instance: Instance, expectsOutput: boolean, task: string, currentPool: InstancePool): void {
 		const generation = generations.get(instance);
 		const client = instance.client;
-		const current = () => !closed && pool === currentPool && generations.get(instance) === generation &&
-			instance.client === client && !instance.abortInitiated;
-		const onDelayed = () => queueNotice(`Delivery for "${instance.meta.id}" is waiting for writable storage; it will retry without rerunning the task.`);
+		const delivery: NonNullable<Instance["delivery"]> = { dispatchId: instance.meta.dispatchId, cancel: new AbortController() };
+		instance.delivery = delivery;
+		const sameDispatch = () => generations.get(instance) === generation && instance.delivery === delivery &&
+			instance.meta.dispatchId === delivery.dispatchId && instance.client === client;
+		const current = () => !closed && pool === currentPool && sameDispatch() &&
+			!instance.abortInitiated && !delivery.cancel.signal.aborted;
+		let warned = false;
+		const onDelayed = () => {
+			if (warned) return;
+			warned = true;
+			queueNotice(`Delivery for "${instance.meta.id}" is waiting for mailbox storage; it will retry without rerunning the task.`);
+		};
+		const withLease = <T,>(attempt: () => T, retryIo = false) =>
+			withDeliveryLease(currentPool, instance, current, delivery.cancel.signal, attempt, onDelayed, retryIo);
+		const read = () => withLease(() => readSubmission(instance), true);
+
 		instance.runPromise = (async () => {
 			let output = "";
 			let problem: string | undefined;
-			let promptEndedAt: number | undefined;
-			// Capture the last actual prompt settlement, including a failed prompt. Waiting
-			// for a writable mailbox must not extend the run unless we really prompt again.
-			const timedPrompt = async (message: string): Promise<RunOutcome> => {
-				try { return await runPrompt(instance, message, undefined, undefined); }
-				finally { promptEndedAt = Date.now(); }
+			const timedPrompt = async (message: string, followUp = false): Promise<boolean> => {
+				const previousEnd = delivery.promptEndedAt;
+				let sent = false;
+				try {
+					const outcome = await runPrompt(instance, message, undefined, undefined, {
+						onSent: () => {
+							if (!sameDispatch()) return;
+							sent = true;
+							delivery.promptEndedAt = undefined;
+						},
+						onSettled: (preflightRejected) => {
+							if (!sameDispatch()) return;
+							// A failed write or explicit preflight rejection did not add another run.
+							// A transport or provider failure after dispatch still has an end time.
+							delivery.promptEndedAt = !followUp || (sent && !preflightRejected) ? Date.now() : previousEnd;
+						},
+					});
+					if (!output.trim()) output = outcome.finalOutput;
+					return true;
+				} catch (error) {
+					if (!output.trim()) problem = error instanceof Error ? error.message : String(error);
+					return false;
+				}
 			};
-			try {
-				const outcome = await timedPrompt(task);
-				const selected = await withDeliveryLease(currentPool, instance, current,
-					() => finalizeStructuredOutput(instance, expectsOutput, outcome, timedPrompt), onDelayed);
-				if (!selected) return;
-				output = await selected.value;
-				if (!output.trim()) problem = "Run ended without producing any output (likely a provider failure).";
-			} catch (error) {
-				const selected = await withDeliveryLease(currentPool, instance, current,
-					() => expectsOutput ? readSubmittedOutput(instance) : undefined, onDelayed);
-				if (!selected) return;
-				if (selected.value !== undefined) output = JSON.stringify(selected.value, null, 2);
-				else problem = error instanceof Error ? error.message : String(error);
+			const succeeded = await timedPrompt(task);
+			if (expectsOutput) {
+				let submission = await read();
+				if (!submission) return;
+				if (submission.value.state === "missing" && succeeded) {
+					// Confirm the lease again before sending. Never replay the nudge or
+					// rerun the task to cope with a read failure, even after a prompt error.
+					const nudge = await withLease(() => timedPrompt(
+						"You finished without calling submit_result. Call submit_result exactly once now, with the required fields.", true,
+					));
+					if (!nudge) return;
+					await nudge.value;
+					submission = await read();
+					if (!submission) return;
+				}
+				if (submission.value.state === "submitted") {
+					output = submission.value.output;
+					problem = undefined;
+				} else if (submission.value.state === "invalid") {
+					const invalid = "The structured result is invalid JSON.";
+					if (output.trim()) output += `\n\n(note: ${invalid} Above is the subagent's raw text output.)`;
+					else problem = problem ? `${problem} ${invalid}` : invalid;
+				} else if (output.trim()) {
+					output += "\n\n(note: the subagent did not submit the structured result; above is its raw text output)";
+				}
 			}
+			if (!output.trim()) problem ??= "Run ended without producing any output (likely a provider failure).";
 
 			const meta: InstanceMeta = {
-				...instance.meta,
+				...currentPool.metaWithRunTiming(instance),
 				status: output.trim() ? "awaiting_decision" : "recovered",
 				unread: true,
 				lastError: problem,
 			};
-			finishRunTiming(meta, promptEndedAt);
+			finishRunTiming(meta);
 			let resultWritten = false;
-			const committed = await withDeliveryLease(currentPool, instance, current, () => {
+			const committed = await withLease(() => {
 				if (meta.status === "awaiting_decision" && !resultWritten) {
 					currentPool.writeResult(instance, output);
 					resultWritten = true;
 				}
 				currentPool.finishDelivery(instance, meta, output);
-			}, onDelayed, true);
+			}, true);
 			if (!committed || !current()) return;
 			const summary = problem === undefined ? "has completed" : `was interrupted: ${truncate(problem, 200)}`;
 			queueNotice(`Subagent "${instance.meta.id}" (agent: ${instance.meta.agent}) ${summary}. ` +
@@ -253,13 +251,16 @@ export default function (pi: ExtensionAPI): void {
 		task: string,
 		signal: AbortSignal | undefined,
 		onUpdate: ((partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void) | undefined,
+		timing: { onSent(): void; onSettled(preflightRejected: boolean): void },
 	): Promise<RunOutcome> {
 		const client = instance.client;
-		if (!client) return Promise.reject(new Error("instance has no live process"));
 		// An already-aborted signal (e.g. Esc during startup) must not send the task.
-		if (signal?.aborted) return Promise.reject(new Error("aborted by user"));
+		if (!client || signal?.aborted) {
+			timing.onSettled(false);
+			return Promise.reject(new Error(!client ? "instance has no live process" : "aborted by user"));
+		}
 		// Usage is per-task and reset by the dispatch site; nudge rounds of the
-		// same delivery (finalizeStructuredOutput) must accumulate onto it.
+		// same delivery must accumulate onto it.
 
 		return new Promise<RunOutcome>((resolve, reject) => {
 			let currentTextItem = "";
@@ -267,6 +268,8 @@ export default function (pi: ExtensionAPI): void {
 			let done = false;
 			let settleTimer: ReturnType<typeof setTimeout> | undefined;
 			let pollActive = false;
+			let promptAccepted = false;
+			let preflightRejected = false;
 			let sawRunStart = false;
 			let sawAgentEnd = false;
 			let settledAborted = false;
@@ -382,7 +385,7 @@ export default function (pi: ExtensionAPI): void {
 				// probe budget N times faster. The guard is held across the in-flight
 				// probe too — a settle arriving mid-request must not arm a parallel
 				// timer. It is released only when deliberately re-arming or retiring.
-				if (done || pollActive) return;
+				if (done || pollActive || !promptAccepted) return;
 				pollActive = true;
 				settleTimer = setTimeout(() => {
 					void (async () => {
@@ -471,6 +474,8 @@ export default function (pi: ExtensionAPI): void {
 				reject(new Error("aborted by user"));
 			};
 			const cleanup = () => {
+				// Record now, before reaping or any mailbox I/O (including sync shutdown).
+				timing.onSettled(preflightRejected);
 				approvalRun.close("Child prompt retired.");
 				offEvent();
 				offExit();
@@ -481,9 +486,13 @@ export default function (pi: ExtensionAPI): void {
 			signal?.addEventListener("abort", onAbort, { once: true });
 
 			pendingPrompts.add(client);
-			client.prompt(task).then(
+			client.prompt(task, {
+				onSent: () => { if (!done && !preflightRejected) timing.onSent(); },
+				onPreflightRejected: () => { preflightRejected = true; },
+			}).then(
 				() => {
 					pendingPrompts.delete(client);
+					promptAccepted = true;
 					confirmIdle();
 				},
 				(error: unknown) => {
@@ -507,6 +516,7 @@ export default function (pi: ExtensionAPI): void {
 	}
 
 	const INSTANCE_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
+	const NEW_INSTANCE_CLEANUP_WAIT_MS = 10_000;
 
 	/**
 	 * Compose the instance id as "<agent>-<name>". The name is chosen by the
@@ -611,11 +621,15 @@ export default function (pi: ExtensionAPI): void {
 				if (!agent) throw new Error(`Unknown agent "${params.agent ?? ""}". Available: ${agents.map(a => a.name).join(", ") || "(none)"}.`);
 				const cwd = resolveWorkingDirectory(params.cwd ?? context.cwd);
 				const id = composeInstanceId(agent.name, params.name);
-				// Wait only for a local temporary lease. Check again after each wait,
-				// then elect the new writer synchronously without borrowing that lease.
-				for (let pending; (pending = currentPool.pendingDropCleanup(id, signal)); ) {
+				// Share one deadline across successive local cleanups for this key,
+				// then elect synchronously without borrowing any cleanup lease.
+				const deadline = performance.now() + NEW_INSTANCE_CLEANUP_WAIT_MS;
+				for (let pending; (pending = currentPool.pendingLeaseCleanup(id, deadline, signal)); ) {
 					await pending;
 					if (signal?.aborted) throw new Error("Subagent dispatch was cancelled.");
+					if (closed || disposed || pool !== currentPool) {
+						throw new Error("Main session was replaced during subagent lease cleanup. Retry the dispatch.");
+					}
 				}
 				const now = Date.now();
 				instance = {
@@ -670,7 +684,7 @@ export default function (pi: ExtensionAPI): void {
 				commitDispatch(currentPool, instance, next);
 				runInBackground(instance, next.hasStructuredOutput === true, task, currentPool);
 			} catch (error) {
-				if (spawned && client && sameStartup()) {
+				if (spawned && client && sameStartup() && currentPool.managesClient(instance)) {
 					needsReap.add(client);
 					const reapError = client.killSync();
 					if (reapError) throw new AggregateError([error, reapError], `Startup failed and could not reap the child: ${reapError.message}`);
@@ -729,18 +743,25 @@ export default function (pi: ExtensionAPI): void {
 			}
 
 			if (params.decision === "drop") {
-				// Revoke any startup or background result before the async process stop.
-				const generation = bumpGeneration(instance);
-				if (instance.client) needsReap.add(instance.client);
+				let generation: number | undefined;
 				try {
-					if (!await currentPool.drop(instance.meta.id)) throw new Error("Drop interrupted by session replacement.");
+					const dropped = await currentPool.drop(instance.meta.id, () => {
+						// Inside the pool's synchronous admission: after lease verification
+						// but before the first asynchronous stop or storage operation.
+						generation = bumpGeneration(instance);
+						if (instance.client) needsReap.add(instance.client);
+					});
+					if (!dropped) throw new Error("Drop interrupted by session replacement.");
 				} catch (error) {
-					if (generations.get(instance) === generation && currentPool.owns(instance)) {
+					if (generation !== undefined && generations.get(instance) === generation && currentPool.managesClient(instance)) {
 						instance.starting = false;
 						if (instance.meta.status === "running" && !instance.abortInitiated) {
+							instance.meta = {
+								...currentPool.metaWithRunTiming(instance),
+								status: "recovered",
+								lastError: `Could not drop instance: ${String(error)}`,
+							};
 							finishRunTiming(instance.meta);
-							instance.meta.status = "recovered";
-							instance.meta.lastError = `Could not drop instance: ${String(error)}`;
 							try { currentPool.saveMeta(instance); }
 							catch (saveError) {
 								throw new AggregateError([error, saveError], `Drop failed and its state could not be saved: ${String(error)}`);
@@ -755,21 +776,13 @@ export default function (pi: ExtensionAPI): void {
 				};
 			}
 
-			// Keeping a RUNNING instance would release the dispatch reservation
-			// while its run is still active; the next continuation would then stack
-			// a second run handler on the same event stream. (Drop stays legal —
-			// it is the force-stop for a runaway.)
-			currentPool.assertOwned(instance);
-			currentPool.assertAbortSettled(instance);
-			if (instance.starting || instance.meta.status === "running") {
-				throw new Error(`Subagent instance "${instance.meta.id}" is still running; wait for its completion notification or abort it first.`);
-			}
-
-			currentPool.saveMeta(instance, { ...instance.meta, status: "kept" });
+			const hasHistory = currentPool.keep(instance, context.cwd);
 			return {
 				content: [{
 					type: "text" as const,
-					text: `Subagent instance "${instance.meta.id}" kept resident. Continue it with subagent({ instance: "${instance.meta.id}", task }). ` +
+					text: `Subagent instance "${instance.meta.id}" kept. ` +
+						(hasHistory ? `Continue it with subagent({ instance: "${instance.meta.id}", task }). `
+							: "No saved session history exists yet; continuation requires the original process to still be alive. ") +
 						"After the next delivery you must decide again; it is dropped automatically if you do not.",
 				}],
 				details: { instanceId: instance.meta.id, decision: "keep" },
@@ -929,7 +942,7 @@ export default function (pi: ExtensionAPI): void {
 			const currentPool = ensurePool(context);
 			const instance = resolveInstance(currentPool, params.instance);
 			if (!instance) throw new Error(`No subagent instance "${params.instance}" in this session. Use subagent_list to inspect.`);
-			const timing = formatRunTiming(instance.meta);
+			const timing = formatRunTiming(currentPool.metaWithRunTiming(instance));
 
 			if (instance.foreignOwner) {
 				const output = instance.finalOutput
@@ -1043,7 +1056,7 @@ export default function (pi: ExtensionAPI): void {
 								: "no process";
 						const unread = !i.foreignOwner && i.meta.unread ? " UNREAD (call subagent_check)" : "";
 						return `  ${i.meta.id} [${i.meta.status}, ${live}${unread}] agent=${i.meta.agent} ` +
-							`task="${truncate(i.meta.task, 80)}"\n    ${formatRunTiming(i.meta, now)}`;
+							`task="${truncate(i.meta.task, 80)}"\n    ${formatRunTiming(currentPool.metaWithRunTiming(i), now)}`;
 					})];
 			return { content: [{ type: "text" as const, text: lines.join("\n") }], details: {} };
 		},
