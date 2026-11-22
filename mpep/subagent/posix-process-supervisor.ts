@@ -1,13 +1,21 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
+// Keep the first four byte offsets in sync with posix-supervisor.c. The last
+// byte versions the persistent receipt; the command byte is not a receipt.
 const READY_OFFSET = 0;
 const COMMAND_OFFSET = 1;
 const DONE_OFFSET = 2;
+const ARMED_OFFSET = 3;
+const STATE_HEADER = Buffer.from([0, 0, 0, 0, 1]);
+const READY = 82; // R
+const DRAINED = 68; // D
+const ARMED = 65; // A
 const POLL_MS = 30;
 const READY_MS = 5_000;
 const GRACE_MS = 2_000;
@@ -26,12 +34,86 @@ function resolveCommand(command: string, cwd: string, env: NodeJS.ProcessEnv): s
 	throw new Error(`Cannot find the POSIX RPC command: ${command}`);
 }
 
+function installedSupervisor(): string {
+	const arch = process.arch;
+	if (arch !== "x64" && arch !== "arm64") throw new Error(`The POSIX RPC supervisor is not bundled for ${process.platform}/${arch}`);
+	return fileURLToPath(new URL(`./posix-bin/${process.platform}-${arch}`, import.meta.url));
+}
+
+/** Fall back to an owner-only executable when the package lost its mode bits. */
+function executableFor(installed: string, privateFile: string): string {
+	try {
+		fs.accessSync(installed, fs.constants.X_OK);
+		return installed;
+	} catch {
+		fs.writeFileSync(privateFile, fs.readFileSync(installed), { flag: "wx", mode: 0o700 });
+		return privateFile;
+	}
+}
+
+/** libuv may fall back to weaker sync operations. This explicit barrier must not. */
+export function fullSyncDarwinFile(fd: number): void {
+	const installed = installedSupervisor();
+	const dir = fs.mkdtempSync(join(tmpdir(), "mpep-sync-"));
+	const privateFile = join(dir, "supervisor");
+	try {
+		execFileSync(executableFor(installed, privateFile), ["--full-sync-fd"], {
+			env: {},
+			stdio: ["ignore", "ignore", "pipe", fd],
+		});
+	} finally {
+		try { fs.unlinkSync(privateFile); } catch { /* No fallback was needed. */ }
+		try { fs.rmdirSync(dir); } catch { /* Do not obscure a storage failure. */ }
+	}
+}
+
+export interface PosixProcessTree {
+	kind: "posix-supervisor";
+	token: string;
+}
+
+export function syncPosixDirectory(dir: string): void {
+	const fd = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+	try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+
+/** Only called after proving the owner died, so no future owner write can arm this gate. */
+export function recoverPosixProcessTree(receipt: string, starting: boolean): boolean {
+	let fd: number;
+	try {
+		fd = fs.openSync(receipt, fs.constants.O_RDWR | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+	} catch (error) {
+		// No receipt can precede a fork of the RPC child. A spawned journal,
+		// however, is not allowed to lose its already-created state file.
+		return starting && (error as NodeJS.ErrnoException).code === "ENOENT";
+	}
+	try {
+		if (!fs.fstatSync(fd).isFile()) return false;
+		const bytes = Buffer.alloc(STATE_HEADER.length + 1);
+		if (fs.readSync(fd, bytes, 0, bytes.length, 0) !== STATE_HEADER.length || bytes[4] !== STATE_HEADER[4]) return false;
+		const [ready, command, done, armed] = bytes;
+		if ((ready !== 0 && ready !== READY) || (done !== 0 && done !== DRAINED)) return false;
+		if (armed === 0) return command === 0 || command === 84 || command === 75; // Blank, T, K; never G.
+		if (armed !== ARMED || ready !== READY || done !== DRAINED) return false;
+		// If the supervisor died just after pwrite rather than after fsync,
+		// complete the sync here. It can only write D after containment drains.
+		fs.fsyncSync(fd);
+		return true;
+	} catch {
+		return false;
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
 /** The native guardian, not the RPC leader or Node, owns the exit evidence. */
 export class PosixProcessSupervisor {
+	readonly identity: PosixProcessTree = { kind: "posix-supervisor", token: randomUUID() };
 	private child: ChildProcess | undefined;
 	private fd: number | undefined;
 	private control: ChildProcess["stdio"][3];
 	private authorized = false;
+	private stopRequested = false;
 	private forceRequested = false;
 	private finished = false;
 	private confirmed = false;
@@ -40,10 +122,8 @@ export class PosixProcessSupervisor {
 		return process.platform === "linux" || process.platform === "darwin" ? new PosixProcessSupervisor() : undefined;
 	}
 
-	launch(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): ChildProcess {
-		const arch = process.arch;
-		if (arch !== "x64" && arch !== "arm64") throw new Error(`The POSIX RPC supervisor is not bundled for ${process.platform}/${arch}`);
-		const executable = fileURLToPath(new URL(`./posix-bin/${process.platform}-${arch}`, import.meta.url));
+	launch(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, receipt?: string): ChildProcess {
+		const executable = installedSupervisor();
 		const resolved = resolveCommand(command, cwd, env);
 		// The native supervisor restores these names only in the contained child.
 		// In particular DYLD_* cannot run child-controlled code before registration.
@@ -53,21 +133,20 @@ export class PosixProcessSupervisor {
 		}
 
 		const dir = fs.mkdtempSync(join(tmpdir(), "mpep-rpc-"));
-		const state = join(dir, "state");
+		const state = receipt ?? join(dir, "state");
 		const privateExecutable = join(dir, "supervisor");
 		let keepExecutable = false;
 		try {
 			const fd = this.fd = fs.openSync(state, "wx+", 0o600);
-			fs.unlinkSync(state); // Only the two open descriptors retain it, even on owner crash.
-			let program = executable;
-			try {
-				fs.accessSync(executable, fs.constants.X_OK);
-			} catch {
-				// Package installers and ZIP archives may discard executable bits.
-				// Never modify the installed plugin (it may also be read-only).
-				fs.writeFileSync(privateExecutable, fs.readFileSync(executable), { flag: "wx", mode: 0o700 });
-				program = privateExecutable;
+			fs.writeFileSync(fd, STATE_HEADER);
+			if (receipt) {
+				fs.fsyncSync(fd);
+				syncPosixDirectory(dirname(state));
+			} else {
+				// No lease can recover this launch; only the open descriptors need it.
+				fs.unlinkSync(state);
 			}
+			const program = executableFor(executable, privateExecutable);
 			const macOS = process.platform === "darwin";
 			const invocation = macOS
 				? [program === privateExecutable ? dir : "", "bash", "-p", "-c", 'exec -- "$@"', "mpep-rpc", resolved, ...args]
@@ -82,8 +161,12 @@ export class PosixProcessSupervisor {
 			keepExecutable = macOS && program === privateExecutable && child.pid !== undefined;
 			this.control = child.stdio[3];
 			this.control?.on("error", () => {}); // An EOF-only socket has no RPC data or responses.
-			child.once("exit", () => this.finish());
-			child.once("error", () => { if (child.pid === undefined) this.finish(); });
+			const finish = () => {
+				this.finish();
+				if (keepExecutable) this.cleanTemporaryExecutable(privateExecutable, dir);
+			};
+			child.once("exit", finish);
+			child.once("error", () => { if (child.pid === undefined) finish(); });
 			return child;
 		} catch (error) {
 			this.closeState();
@@ -92,24 +175,31 @@ export class PosixProcessSupervisor {
 			if (!keepExecutable) {
 				// spawn's exec handshake has finished. Only the macOS Bash adapter
 				// may need to load this path again; its native supervisor cleans it.
-				for (const file of [state, privateExecutable]) {
-					try { fs.unlinkSync(file); } catch { /* Already unlinked or never created. */ }
+				if (!receipt) {
+					try { fs.unlinkSync(state); } catch { /* Already unlinked or never created. */ }
 				}
-				try { fs.rmdirSync(dir); } catch { /* Do not turn temp cleanup into a launch failure. */ }
+				this.cleanTemporaryExecutable(privateExecutable, dir);
 			}
 		}
 	}
 
-	async authorize(signal: AbortSignal): Promise<void> {
+	async authorize(signal: AbortSignal, prepare?: (pid: number) => void): Promise<void> {
 		const deadline = performance.now() + READY_MS;
 		for (;;) {
 			signal.throwIfAborted();
-			if (this.finished || this.child?.pid === undefined || this.forceRequested) {
+			if (this.finished || this.child?.pid === undefined || this.stopRequested || this.authorized) {
 				throw new Error("POSIX RPC supervisor exited before launch authorization");
 			}
-			if (this.readState(READY_OFFSET) === 82) { // 'R': subreaper/session registered.
-				this.writeCommand("A");
-				this.authorized = true;
+			if (this.readState(READY_OFFSET) === READY) {
+				// Persist the identity and arm the receipt before the independent
+				// go write. The supervisor cannot fork in the prepare window.
+				prepare?.(this.child.pid);
+				signal.throwIfAborted();
+				if (this.stopRequested) throw new Error("POSIX RPC supervisor was stopped before launch authorization");
+				this.writeState(ARMED_OFFSET, "A");
+				fs.fsyncSync(this.fd!);
+				this.authorized = true; // A failed/ambiguous go write is not proof of no child.
+				this.writeCommand("G");
 				(this.control as { unref?: () => void } | undefined)?.unref?.();
 				return;
 			}
@@ -119,7 +209,8 @@ export class PosixProcessSupervisor {
 	}
 
 	hasConfirmedExit(): boolean {
-		if (!this.confirmed && this.readState(DONE_OFFSET) === 68) { // 'D': containment emptied.
+		if (!this.confirmed && this.fd !== undefined && this.readState(DONE_OFFSET) === DRAINED) {
+			fs.fsyncSync(this.fd);
 			this.confirmed = true;
 			this.closeState();
 		}
@@ -128,7 +219,8 @@ export class PosixProcessSupervisor {
 
 	async stop(): Promise<void> {
 		if (this.hasConfirmedExit()) return;
-		if (!this.forceRequested && !this.finished) this.writeCommand("T");
+		if (!this.stopRequested && !this.finished) this.writeCommand("T");
+		this.stopRequested = true;
 		const deadline = performance.now() + GRACE_MS;
 		while (!this.finished && !this.forceRequested && performance.now() < deadline) {
 			if (this.hasConfirmedExit()) return;
@@ -160,6 +252,7 @@ export class PosixProcessSupervisor {
 	private requestForce(): void {
 		if (this.finished || this.forceRequested) return;
 		this.writeCommand("K");
+		this.stopRequested = true;
 		this.forceRequested = true;
 	}
 
@@ -173,8 +266,12 @@ export class PosixProcessSupervisor {
 		return fs.readSync(this.fd, byte, 0, 1, offset) === 1 ? byte[0] : undefined;
 	}
 
-	private writeCommand(command: "A" | "T" | "K"): void {
-		if (this.fd === undefined || fs.writeSync(this.fd, Buffer.from(command), 0, 1, COMMAND_OFFSET) !== 1) {
+	private writeCommand(command: "G" | "T" | "K"): void {
+		this.writeState(COMMAND_OFFSET, command);
+	}
+
+	private writeState(offset: number, value: string): void {
+		if (this.fd === undefined || fs.writeSync(this.fd, Buffer.from(value), 0, 1, offset) !== 1) {
 			throw new Error("Cannot write to the POSIX RPC supervisor");
 		}
 	}
@@ -192,7 +289,12 @@ export class PosixProcessSupervisor {
 		const fd = this.fd;
 		this.fd = undefined;
 		if (fd !== undefined) {
-			try { fs.closeSync(fd); } catch { /* The file has no persistent name. */ }
+			try { fs.closeSync(fd); } catch { /* Never replace the original shutdown error. */ }
 		}
+	}
+
+	private cleanTemporaryExecutable(file: string, dir: string): void {
+		try { fs.unlinkSync(file); } catch { /* Already unlinked or never created. */ }
+		try { fs.rmdirSync(dir); } catch { /* Do not turn temp cleanup into a launch failure. */ }
 	}
 }

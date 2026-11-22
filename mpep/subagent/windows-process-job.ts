@@ -298,9 +298,11 @@ function nativeOptions(receipt?: string) {
 }
 
 let bootId: string | undefined;
+let retryBootProbeAt = 0;
+const bootProbeBackoffMs = 30_000;
 
 export function getWindowsBootId(): string | undefined {
-	if (process.platform !== "win32" || bootId) return bootId;
+	if (process.platform !== "win32" || bootId || performance.now() < retryBootProbeAt) return bootId;
 	try {
 		// PID 4 is the kernel's System process; its creation record survives sleep,
 		// hibernation and wall-clock corrections. Never compare time minus uptime.
@@ -323,6 +325,10 @@ export function getWindowsBootId(): string | undefined {
 		if (bootIdPattern.test(candidate)) bootId = candidate;
 	} catch {
 		// Unsupported or unavailable evidence must not authorize cross-boot recovery.
+	} finally {
+		// A failing WMI service (or malformed response) is shared by all lease
+		// elections. Measure from completion so a timeout cannot consume its own backoff.
+		if (!bootId) retryBootProbeAt = performance.now() + bootProbeBackoffMs;
 	}
 	return bootId;
 }

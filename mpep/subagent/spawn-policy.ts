@@ -74,14 +74,15 @@ export function sameDirectory(a: string, b: string): boolean {
 	}
 }
 
-// Pi's discovery reader bounds header discovery at 1 MiB. Read in chunks and
-// stop at the first parsed entry; never search later messages for a matching id.
-function readFirstSessionEntry(fd: number, chunk: Buffer): Record<string, unknown> | undefined {
-	const limit = 1024 * 1024;
+const DISCOVERY_HEADER_LIMIT = 1024 * 1024;
+
+// Like Pi 0.85.1, skip malformed lines and parsed falsy values, but never
+// search past the first parsed truthy entry, even if it isn't a session header.
+function readFirstSessionEntry(fd: number, chunk: Buffer, limit: number): unknown {
 	const decoder = new StringDecoder("utf8");
 	let scanned = 0;
 	let partial = "";
-	const parse = (line: string) => {
+	const parse = (line: string): unknown => {
 		if (!line.trim()) return undefined;
 		try { return JSON.parse(line); } catch { return undefined; }
 	};
@@ -100,13 +101,20 @@ function readFirstSessionEntry(fd: number, chunk: Buffer): Record<string, unknow
 	return fs.readSync(fd, chunk, 0, 1, null) === 0 ? parse(partial + decoder.end()) : undefined;
 }
 
-function matchingHistoryCwd(file: string, id: string, working: WorkingDirectory, header: Buffer): string | undefined {
+function matchingHistoryCwd(
+	file: string,
+	id: string,
+	working: WorkingDirectory,
+	header: Buffer,
+	limit = DISCOVERY_HEADER_LIMIT,
+): string | undefined {
 	let fd: number | undefined;
 	try {
 		if (!fs.lstatSync(file).isFile()) return undefined;
 		fd = fs.openSync(file, "r");
-		const entry = readFirstSessionEntry(fd, header);
-		if (entry?.type === "session" && entry.id === id && typeof entry.cwd === "string" &&
+		const entry = readFirstSessionEntry(fd, header, limit);
+		if (entry && typeof entry === "object" && "type" in entry && entry.type === "session" &&
+			"id" in entry && entry.id === id && "cwd" in entry && typeof entry.cwd === "string" &&
 			sameIdentity(identifyDirectory(entry.cwd), working)) return entry.cwd;
 		return undefined;
 	} catch {
@@ -116,7 +124,7 @@ function matchingHistoryCwd(file: string, id: string, working: WorkingDirectory,
 	}
 }
 
-export function findHistory(cwd: string, id: string, dir: string): string | undefined {
+export function findHistory(cwd: string, id: string, dir: string, options?: { coldResume: boolean }): string | undefined {
 	const working = identifyDirectory(cwd);
 	const sessionDir = path.resolve(dir);
 	const header = Buffer.allocUnsafe(4096);
@@ -132,14 +140,18 @@ export function findHistory(cwd: string, id: string, dir: string): string | unde
 
 	// Even current Pi can miss histories written through a different spelling of
 	// the same directory. Validate the first parsed entry under Pi's discovery bound.
+	const coldCandidates: string[] = [];
 	try {
 		for (const entry of fs.readdirSync(sessionDir, { withFileTypes: true })) {
 			if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
 			const file = path.join(sessionDir, entry.name);
 			if (matchingHistoryCwd(file, id, working, header)) return file;
+			if (options?.coldResume && entry.name.endsWith(`_${id}.jsonl`)) coldCandidates.push(file);
 		}
 	} catch { /* No accessible session directory. */ }
-	return undefined;
+	// A named continuation already has its stored Pi session ID. Only extend the
+	// scan for its timestamp_ID.jsonl candidates, never for unrelated transcripts.
+	return coldCandidates.find((file) => matchingHistoryCwd(file, id, working, header, Infinity) !== undefined);
 }
 
 /** Pi's CLI treats only '*' as a wildcard; every other character is literal. */
@@ -170,14 +182,16 @@ export async function buildSpawn(
 	const working = identifyDirectory(cwd);
 	const sessionId = instance.meta.sessionId;
 	const header = history ? Buffer.allocUnsafe(4096) : undefined;
-	const historyCwd = history && header ? matchingHistoryCwd(history, sessionId, working, header) : undefined;
+	// Pi opens this selected file explicitly with --session, not via discovery.
+	const readHistoryCwd = () => history && header ? matchingHistoryCwd(history, sessionId, working, header, Infinity) : undefined;
+	const historyCwd = readHistoryCwd();
 	if (history && !historyCwd) throw new Error(`Session history does not match the bound subagent cwd: "${history}".`);
 	const assertCwd = () => {
 		const current = identifyDirectory(working.cwd);
 		if (current.cwd !== working.cwd || !sameIdentity(current, working)) {
 			throw new Error(`Subagent cwd changed before startup: "${working.cwd}".`);
 		}
-		if (history && header && matchingHistoryCwd(history, sessionId, working, header) !== historyCwd) {
+		if (history && readHistoryCwd() !== historyCwd) {
 			throw new Error(`Subagent history cwd changed before startup: "${history}".`);
 		}
 	};

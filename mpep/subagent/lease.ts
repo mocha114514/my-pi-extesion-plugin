@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { hostname } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { recoverPosixProcessTree, syncPosixDirectory, type PosixProcessTree } from "./posix-process-supervisor.ts";
 import { getSelfStartId, readProcessStartId } from "./process-reaper.ts";
 import { getWindowsBootId, isPriorWindowsBoot, recoverWindowsProcessTree, type WindowsProcessTree } from "./windows-process-job.ts";
 
@@ -16,8 +17,10 @@ interface Owner extends ProcessIdentity {
 	windowsBootId?: string;
 }
 
+type WriterTree = WindowsProcessTree | PosixProcessTree;
+
 type Writer = { state: "stopped" } | (
-	({ state: "starting" } | ({ state: "spawned"; pidKind?: "windows-supervisor" } & ProcessIdentity)) & { tree?: WindowsProcessTree }
+	({ state: "starting" } | ({ state: "spawned"; pidKind?: "windows-supervisor" | "posix-supervisor" } & ProcessIdentity)) & { tree?: WriterTree }
 );
 
 const localHost = hostname();
@@ -70,8 +73,9 @@ function processProvenDead({ pid, startId }: ProcessIdentity): boolean {
 	return runningStart !== startId;
 }
 
-function writerReceipt(slot: string, tree: WindowsProcessTree): string {
-	return `${slot}.writer-${tree.token}`;
+function writerReceipt(slot: string, tree: WriterTree): string {
+	const stem = `${slot}.writer-${tree.token}`;
+	return tree.kind === "posix-supervisor" ? `${stem}.posix` : stem;
 }
 
 function pendingWriter(slot: string): Pick<ForeignOwner, "writerPid" | "writerKind"> | undefined {
@@ -84,28 +88,36 @@ function pendingWriter(slot: string): Pick<ForeignOwner, "writerPid" | "writerKi
 	const pending = spawned ? { writerPid: spawned.pid } : {};
 	if (writer.tree !== undefined) {
 		const { tree } = writer;
+		if (!tree || typeof tree.token !== "string" || !/^[a-f0-9-]{36}$/.test(tree.token)) return {};
+		if (tree.kind === "posix-supervisor") {
+			const supervisor = spawned?.pidKind === tree.kind ? pending : {};
+			return (process.platform === "linux" || process.platform === "darwin") &&
+				recoverPosixProcessTree(writerReceipt(slot, tree), writer.state === "starting")
+				? undefined : { ...supervisor, writerKind: tree.kind };
+		}
 		// Older job journals recorded the bootstrap wrapper. Do not report its
 		// PID as a supervisor PID, but still use the job token for recovery.
 		const supervisor = spawned?.pidKind === "windows-supervisor" ? pending : {};
-		if (tree?.kind !== "windows-job" || typeof tree.token !== "string" || !/^[a-f0-9-]{36}$/.test(tree.token)) return supervisor;
+		if (tree.kind !== "windows-job") return supervisor;
 		return recoverWindowsProcessTree(tree.token, writerReceipt(slot, tree)) ? undefined : { ...supervisor, writerKind: tree.kind };
 	}
-	// Legacy Windows records name only the root, not its descendants. POSIX has
-	// the detached process group, whose absence must also be established.
-	if (spawned && process.platform !== "win32" && processProvenDead(spawned) && pidProvenGone(-spawned.pid)) return undefined;
+	// A legacy journal has no containment proof. The absence of a leader
+	// or its group does not rule out detached groups or adopted descendants.
 	return pending;
 }
 
-function publishRecord(target: string, record: Owner | Writer | number): void {
+function publishRecord(target: string, record: Owner | Writer | number, durable = false): void {
 	const privateFile = `${target}.${randomUUID()}.tmp`;
 	const fd = fs.openSync(privateFile, "wx", 0o600);
 	try {
 		try {
 			fs.writeFileSync(fd, JSON.stringify(record), "utf8");
+			if (durable) fs.fsyncSync(fd);
 		} finally {
 			fs.closeSync(fd);
 		}
 		fs.renameSync(privateFile, target);
+		if (durable) syncPosixDirectory(dirname(target));
 	} finally {
 		try { fs.unlinkSync(privateFile); } catch { /* Only this writer's temporary name. */ }
 	}
@@ -136,7 +148,7 @@ function mark(file: string): void {
 export class InstanceLease {
 	private readonly slot: string;
 	private readonly owner: Owner;
-	private writerTree?: WindowsProcessTree;
+	private writerTree?: WriterTree;
 
 	constructor(slot: string, owner: Owner) {
 		this.slot = slot;
@@ -167,20 +179,26 @@ export class InstanceLease {
 		mark(`${this.slot}.released`);
 	}
 
-	prepareWriter(tree?: WindowsProcessTree): string | undefined {
+	prepareWriter(tree?: WriterTree): string | undefined {
 		this.assertHeld();
-		publishRecord(`${this.slot}.writer`, { state: "starting", tree });
+		publishRecord(`${this.slot}.writer`, { state: "starting", tree }, tree?.kind === "posix-supervisor");
 		this.cleanWriterReceipts();
 		this.writerTree = tree;
 		return tree ? writerReceipt(this.slot, tree) : undefined;
 	}
 
-	/** Publish the PID before querying its start identity, which can block on some platforms. */
+	/** Commit the gated supervisor identity before allowing it to launch the RPC writer. */
 	recordWriter(pid: number | undefined): void {
 		this.assertHeld();
 		// Missing PID evidence is not confirmation that spawn never created a writer.
 		if (pid === undefined) return;
 		const target = `${this.slot}.writer`;
+		if (this.writerTree?.kind === "posix-supervisor") {
+			const startId = readProcessStartId(pid);
+			if (!startId) throw new Error(`Cannot identify the gated POSIX RPC supervisor (PID ${pid})`);
+			publishRecord(target, { state: "spawned", pid, startId, pidKind: this.writerTree.kind, tree: this.writerTree }, true);
+			return;
+		}
 		if (this.writerTree) {
 			// Readiness reports the real supervisor PID. Only the job token and
 			// receipts, not this diagnostic PID, authorize Windows recovery.
@@ -194,7 +212,7 @@ export class InstanceLease {
 
 	recordWriterStopped(): void {
 		this.assertHeld();
-		publishRecord(`${this.slot}.writer`, { state: "stopped" });
+		publishRecord(`${this.slot}.writer`, { state: "stopped" }, this.writerTree?.kind === "posix-supervisor");
 		this.cleanWriterReceipts();
 		this.writerTree = undefined;
 	}
@@ -202,7 +220,7 @@ export class InstanceLease {
 	private cleanWriterReceipts(): void {
 		if (!this.writerTree) return;
 		const receipt = writerReceipt(this.slot, this.writerTree);
-		for (const suffix of [".armed", ".drained"]) {
+		for (const suffix of this.writerTree.kind === "posix-supervisor" ? [""] : [".armed", ".drained"]) {
 			try { fs.unlinkSync(`${receipt}${suffix}`); } catch { /* Inert after publishing the next writer state. */ }
 		}
 	}
@@ -213,9 +231,9 @@ export interface ForeignOwner {
 	pid: number;
 	host: string;
 	unconfirmedReap?: true;
-	/** On Windows this names the supervisor; the job identity authorizes recovery. */
+	/** A supervised writer's PID is diagnostic only; containment receipts authorize recovery. */
 	writerPid?: number;
-	writerKind?: "windows-job";
+	writerKind?: "windows-job" | "posix-supervisor";
 }
 
 export type LeaseClaim = { lease: InstanceLease } | { foreignOwner: ForeignOwner };

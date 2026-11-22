@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { RpcSubprocess } from "./client.ts";
-import { enqueueRetiredPool } from "./retired-pools.ts";
+import { enqueueRetiredPool, reportRetiredLeaseRelease } from "./retired-pools.ts";
 import { recoverDispatch } from "./dispatch.ts";
+import { publishDurable, syncFile } from "./durable-storage.ts";
+import { finishDrop, prepareDrop, retiredDrop, retireDrop } from "./drop-storage.ts";
 import { claimInstanceLease, type ForeignOwner, type InstanceLease } from "./lease.ts";
 import { canonicalId, instanceDir, instanceLeaseDir, mainSessionDir } from "./paths.ts";
 import { getSelfStartId } from "./process-reaper.ts";
@@ -60,15 +62,12 @@ const RESULT_FILE = "result.md";
 const OUTPUT_FILE = "output.json";
 const ABORT_FILE = ".abort.json";
 const SAFE_ID = /^[A-Za-z0-9_-]+$/;
-const DROP_PREFIX = ".drop-";
-const RETIRED_DROP = /^\.drop-([a-z0-9_-]+)$/;
-const DROP_PROOF_FILE = ".drop-proof.json";
 
-interface DropIdentity {
-	dev: string;
-	ino: string;
-	birthtimeNs: string;
-}
+type PendingAbort =
+	| { phase: "intent"; text: string; dispatchSynced: boolean }
+	| { phase: "running" }
+	| { phase: "startup"; client: RpcSubprocess; stopped: boolean }
+	| { phase: "final"; stoppedClient?: RpcSubprocess; meta: InstanceMeta };
 
 function errorCode(error: unknown): string | undefined {
 	return (error as NodeJS.ErrnoException).code;
@@ -110,46 +109,6 @@ function statEntry(entry: string): fs.Stats | undefined {
 		if (errorCode(error) === "ENOENT") return undefined;
 		throw error;
 	}
-}
-
-function readDropIdentity(dir: string): DropIdentity | undefined {
-	const stat = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
-	if (!stat) return undefined;
-	if (!stat.isDirectory() || stat.dev <= 0n || stat.ino <= 0n || stat.birthtimeNs <= 0n) {
-		throw new Error(`Cannot establish subagent drop directory identity: ${dir}`);
-	}
-	// A stable birth time distinguishes recycled inodes. Do not compare mtime
-	// or ctime, which can change during rename or partial recursive removal.
-	return { dev: String(stat.dev), ino: String(stat.ino), birthtimeNs: String(stat.birthtimeNs) };
-}
-
-function sameDropIdentity(a: DropIdentity | undefined, b: DropIdentity): boolean {
-	return a?.dev === b.dev && a.ino === b.ino && a.birthtimeNs === b.birthtimeNs;
-}
-
-function readDropProof(file: string): DropIdentity | undefined {
-	const stat = statEntry(file);
-	if (!stat) return undefined;
-	if (!stat.isFile()) throw new Error(`Invalid subagent drop proof: ${file}`);
-	const proof: Partial<DropIdentity> & { version?: unknown } = JSON.parse(fs.readFileSync(file, "utf8"));
-	const identityPart = (value: unknown): value is string => typeof value === "string" && /^[1-9]\d*$/.test(value);
-	if (proof?.version !== 1 || !identityPart(proof.dev) || !identityPart(proof.ino) || !identityPart(proof.birthtimeNs)) {
-		throw new Error(`Invalid subagent drop proof: ${file}`);
-	}
-	return { dev: proof.dev, ino: proof.ino, birthtimeNs: proof.birthtimeNs };
-}
-
-function syncDropDirectory(dir: string, allowMissing = false): void {
-	// Node does not provide a portable directory flush on Windows.
-	if (process.platform === "win32") return;
-	let fd: number;
-	try {
-		fd = fs.openSync(dir, "r");
-	} catch (error) {
-		if (allowMissing && errorCode(error) === "ENOENT") return;
-		throw error;
-	}
-	try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 
 function readMeta(dir: string): InstanceMeta | undefined {
@@ -202,18 +161,16 @@ function readResult(dir: string, meta: InstanceMeta): string | undefined {
 }
 
 /** Never mkdir here: a late callback must not bring a deleted instance back. */
-function writeAtomic(dir: string, file: string, text: string, durable = false): void {
+function writeAtomic(dir: string, file: string, text: string): void {
 	const temporary = path.join(dir, `.${file}.${randomUUID()}.tmp`);
 	const fd = fs.openSync(temporary, "wx", 0o600);
 	try {
 		try {
 			fs.writeFileSync(fd, text, "utf8");
-			if (durable) fs.fsyncSync(fd);
 		} finally {
 			fs.closeSync(fd);
 		}
 		fs.renameSync(temporary, path.join(dir, file));
-		if (durable) syncDropDirectory(dir);
 	} finally {
 		try { fs.unlinkSync(temporary); } catch { /* Never touch another writer's name. */ }
 	}
@@ -228,9 +185,10 @@ export class InstancePool {
 	private readonly leases = new Map<Instance, InstanceLease>();
 	private readonly guardedClients = new Map<Instance, RpcSubprocess>();
 	private readonly dropping = new Map<Instance, Promise<boolean>>();
+	private readonly dropStoppedClients = new WeakSet<RpcSubprocess>();
 	/** A committed rename revokes writes even if removing the tombstone needs a retry. */
-	private readonly deleting = new Set<Instance>();
-	private readonly pendingAborts = new WeakMap<Instance, { stoppedClient?: RpcSubprocess; saveMeta: boolean }>();
+	private readonly deleting = new Map<Instance, ReturnType<typeof prepareDrop>>();
+	private readonly pendingAborts = new WeakMap<Instance, PendingAbort>();
 	private readonly listeners = new Set<() => void>();
 	private closed = false;
 	private finalizingExit = false;
@@ -278,8 +236,6 @@ export class InstancePool {
 		let created = false;
 		try {
 			const parent = path.dirname(instance.dir);
-			// Finish a proven old deletion before reusing the same canonical ID.
-			this.removeRetiredDrop(lease, this.retiredDropPath(instance.dir), leaseDir);
 			for (let attempt = 0; ; attempt++) {
 				fs.mkdirSync(parent, { recursive: true });
 				try {
@@ -373,8 +329,7 @@ export class InstancePool {
 		return lease;
 	}
 
-	private persistMeta(instance: Instance, lease: InstanceLease, proposed = instance.meta): InstanceMeta {
-		lease.assertDirectory(instance.dir);
+	private stampMeta(proposed: InstanceMeta): InstanceMeta {
 		const meta: InstanceMeta = {
 			...proposed,
 			updatedAt: Math.max(Date.now(), proposed.createdAt, proposed.updatedAt),
@@ -382,30 +337,62 @@ export class InstancePool {
 			ownerStartId: getSelfStartId(),
 		};
 		if (!isValidMeta(meta)) throw new Error(`Invalid metadata for subagent "${proposed.id}".`);
-		writeAtomic(instance.dir, META_FILE, `${JSON.stringify(meta, null, 2)}\n`);
+		return meta;
+	}
+
+	private persistMeta(instance: Instance, lease: InstanceLease, proposed = instance.meta): InstanceMeta {
+		lease.assertDirectory(instance.dir);
+		const meta = this.stampMeta(proposed);
+		const text = `${JSON.stringify(meta, null, 2)}\n`;
+		if (meta.resultSuppressed || instance.abortInitiated) {
+			// Recovery of an intent-only abort must seal a terminal state before
+			// another dispatch can replace that intent or its metadata.
+			publishDurable(path.join(instance.dir, META_FILE), text);
+		} else {
+			writeAtomic(instance.dir, META_FILE, text);
+		}
 		return meta;
 	}
 
 	saveMeta(instance: Instance): void {
+		this.assertAbortSettled(instance);
 		instance.meta = this.persistMeta(instance, this.requireLease(instance));
 		this.emit();
 	}
 
 	markRead(instance: Instance): void {
 		const lease = this.requireLease(instance);
-		if (instance.starting || instance.meta.status === "running" || instance.meta.unread !== true) return;
+		if (this.pendingAborts.has(instance) || instance.starting || instance.meta.status === "running" || instance.meta.unread !== true) return;
 		// Do not give the settle sweep an in-memory read mark if persistence failed.
 		instance.meta = this.persistMeta(instance, lease, { ...instance.meta, unread: false });
 		this.emit();
 	}
 
-	/** Persist the run identity before aborting; a crash must not resurrect its mailbox. */
+	assertAbortSettled(instance: Instance): void {
+		if (this.pendingAborts.has(instance)) {
+			throw new Error(`Abort for "${instance.meta.id}" is unresolved. Retry subagent_abort before continuing or keeping it.`);
+		}
+	}
+
+	/** Reserve the dispatch even if publishing its intent temporarily fails. */
 	beginAbort(instance: Instance): void {
 		this.requireLease(instance);
-		if (instance.abortInitiated) throw new Error(`An abort for "${instance.meta.id}" is already in progress.`);
-		const { sessionId, dispatchId, runStartedAt } = instance.meta;
-		writeAtomic(instance.dir, ABORT_FILE, JSON.stringify({ sessionId, dispatchId, runStartedAt }));
-		instance.abortInitiated = true;
+		let pending = this.pendingAborts.get(instance);
+		if (!pending) {
+			const { sessionId, dispatchId, runStartedAt } = instance.meta;
+			pending = { phase: "intent", text: JSON.stringify({ version: 2, sessionId, dispatchId, runStartedAt }), dispatchSynced: false };
+			this.pendingAborts.set(instance, pending);
+			instance.abortInitiated = true;
+		}
+		if (pending.phase !== "intent") throw new Error(`An abort for "${instance.meta.id}" is already in progress.`);
+		// Pin the already committed dispatch metadata before making its abort
+		// durable. The intent's directory barrier also seals the metadata name.
+		if (!pending.dispatchSynced) {
+			syncFile(path.join(instance.dir, META_FILE));
+			pending.dispatchSynced = true;
+		}
+		publishDurable(path.join(instance.dir, ABORT_FILE), pending.text);
+		this.pendingAborts.set(instance, { phase: "running" });
 	}
 
 	saveAbortedRun(
@@ -414,41 +401,56 @@ export class InstancePool {
 		lastError: string,
 		stoppedClient?: RpcSubprocess,
 	): void {
-		this.requireLease(instance);
-		// The run is no longer deliverable even if a write fails. Expose its state
-		// now; keep the intent and any unfinished writes for an explicit retry.
-		instance.meta = { ...instance.meta, status, lastError, unread: false, resultSuppressed: true };
-		finishRunTiming(instance.meta);
+		if (this.pendingAborts.get(instance)?.phase !== "running") throw new Error("No active subagent abort to finalize.");
+		// Freeze both the retry payload and timing before I/O. No result is
+		// deliverable in memory now, even if the writer journal or barrier fails.
+		const meta = this.stampMeta({ ...instance.meta, status, lastError, unread: false, resultSuppressed: true });
+		finishRunTiming(meta);
+		instance.meta = meta;
 		instance.finalOutput = "";
-		this.pendingAborts.set(instance, { stoppedClient, saveMeta: true });
-		try { this.retryAbortedRun(instance); } finally { this.emit(); }
+		this.pendingAborts.set(instance, { phase: "final", stoppedClient, meta });
+		try { this.retryAbortedRun(instance); }
+		catch (error) {
+			this.emit();
+			throw error;
+		}
 	}
 
 	finishAbortedStartup(instance: Instance, client: RpcSubprocess): void {
 		// Startup never committed a new run, so do not alter the previous mailbox.
-		this.pendingAborts.set(instance, { stoppedClient: client, saveMeta: false });
+		this.pendingAborts.set(instance, { phase: "startup", client, stopped: false });
 		this.retryAbortedRun(instance);
 	}
 
 	retryAbortedRun(instance: Instance): boolean {
 		const pending = this.pendingAborts.get(instance);
-		if (!pending) return false;
-		const lease = this.requireLease(instance);
-		if (pending.stoppedClient) {
-			this.detachStoppedClient(instance, pending.stoppedClient);
-			pending.stoppedClient = undefined;
+		if (!pending) return instance.meta.resultSuppressed === true && !instance.starting;
+		if (pending.phase === "intent" || pending.phase === "running") return false;
+		this.requireLease(instance);
+		if (pending.phase === "startup") {
+			if (!pending.stopped) {
+				const error = pending.client.killSync();
+				if (error) throw error;
+				pending.stopped = true;
+			}
+			this.detachStoppedClient(instance, pending.client);
+		} else {
+			if (pending.stoppedClient) {
+				this.detachStoppedClient(instance, pending.stoppedClient);
+				pending.stoppedClient = undefined;
+			}
+			publishDurable(path.join(instance.dir, META_FILE), `${JSON.stringify(pending.meta, null, 2)}\n`);
+			// Keep the dispatch-scoped intent as a recovery fence. A new dispatch
+			// has a different ID and will not inherit this run's suppression.
 		}
-		if (pending.saveMeta) instance.meta = this.persistMeta(instance, lease);
 		this.pendingAborts.delete(instance);
-		// A stale intent is harmless: it is scoped to one dispatch and final metadata wins.
-		if (pending.saveMeta) {
-			try { fs.unlinkSync(path.join(instance.dir, ABORT_FILE)); } catch { /* Best effort. */ }
-		}
+		this.emit();
 		return true;
 	}
 
 	/** Publish a staged dispatch at its metadata commit point. */
 	commitDispatchMeta(instance: Instance, next: InstanceMeta): void {
+		this.assertAbortSettled(instance);
 		instance.meta = this.persistMeta(instance, this.requireLease(instance), next);
 		instance.displayItems = [];
 		instance.usage = emptyUsage();
@@ -457,6 +459,7 @@ export class InstancePool {
 	}
 
 	writeResult(instance: Instance, output: string): void {
+		this.assertAbortSettled(instance);
 		this.requireLease(instance);
 		writeAtomic(instance.dir, RESULT_FILE, output);
 	}
@@ -480,44 +483,61 @@ export class InstancePool {
 		}
 	}
 
+	/** Check the local transition separately from filesystem IO, which may be retryable. */
+	abortInFlight(instance: Instance): boolean {
+		return !this.closed && this.get(instance.meta.id) === instance && !this.deleting.has(instance) &&
+			this.pendingAborts.get(instance)?.phase === "running";
+	}
+
+	/** An in-flight drop temporarily revokes writes, not the abort's identity. */
+	async waitForDrop(instance: Instance): Promise<void> {
+		for (;;) {
+			const pending = this.dropping.get(instance);
+			if (!pending) return;
+			try { await pending; } catch { /* The drop caller reports its own failure. */ }
+		}
+	}
+
 	private async dropOwned(instance: Instance, lease: InstanceLease): Promise<boolean> {
 		const { id } = instance.meta;
 		if (this.closed) return false;
-		const retired = this.retiredDropPath(instance.dir);
 		const leaseDir = instanceLeaseDir(this.sessionKey, id);
-		if (!this.deleting.has(instance)) {
+		let drop = this.deleting.get(instance);
+		if (!drop) {
 			const client = this.processFor(instance);
-			// A failed stop leaves the actual client and its writer identity intact.
-			await client?.stopAndConfirm();
+			// Stop even an unlaunched client. A writer-journal failure must not
+			// repeat a stop this drop already confirmed.
+			if (client && !this.dropStoppedClients.has(client)) {
+				await client.stopAndConfirm();
+				this.dropStoppedClients.add(client);
+			}
 			if (this.closed || this.get(id) !== instance) return false;
 			if (this.processFor(instance) !== client) throw new Error(`Subagent "${id}" changed processes while being dropped.`);
 			lease.assertDirectory(instance.dir);
-			const original = readDropIdentity(instance.dir);
-			if (!original) throw new Error(`Missing subagent instance directory: ${instance.dir}`);
 			if (client) {
 				lease.recordWriterStopped();
 				const abort = this.pendingAborts.get(instance);
-				if (abort?.stoppedClient === client) abort.stoppedClient = undefined;
+				if (abort?.phase === "final" && abort.stoppedClient === client) abort.stoppedClient = undefined;
+				if (abort?.phase === "startup" && abort.client === client) this.pendingAborts.delete(instance);
 			}
 			instance.client = undefined;
 			this.guardedClients.delete(instance);
 
-			// Publish outside the tombstone and the rolling lease generations. The
-			// proof must survive a crash and a partial rm that consumed owner.lock and meta.json.
-			this.removeRetiredDrop(lease, retired, leaseDir);
-			writeAtomic(leaseDir, DROP_PROOF_FILE, JSON.stringify({ version: 1, ...original }), true);
+			drop = prepareDrop(instance.dir, leaseDir);
 			lease.assertDirectory(instance.dir);
-			if (!sameDropIdentity(readDropIdentity(instance.dir), original) || statEntry(retired)) {
-				throw new Error(`Subagent drop paths changed before retirement: ${instance.dir}`);
+			try { retireDrop(instance.dir, drop, leaseDir); }
+			catch (error) {
+				// A native call may fail to report completion after moving the name.
+				// Revoke writes; a retry still has to prove the retired directory.
+				if (!statEntry(instance.dir) && statEntry(drop.retired)) this.deleting.set(instance, drop);
+				throw error;
 			}
-			// The rename commits the drop. On failure, leave the proof for the next
-			// lease holder to reconcile against the actual tombstone path.
-			fs.renameSync(instance.dir, retired);
-			this.deleting.add(instance);
+			this.deleting.set(instance, drop);
 			this.pendingAborts.delete(instance);
 		}
 		try {
-			this.removeRetiredDrop(lease, retired, leaseDir);
+			lease.assertHeld();
+			finishDrop(drop, leaseDir);
 			this.release(instance, lease);
 		} catch (error) {
 			instance.meta.status = "recovered";
@@ -531,44 +551,17 @@ export class InstancePool {
 		return true;
 	}
 
-	private retiredDropPath(dir: string): string {
-		return path.join(path.dirname(dir), `${DROP_PREFIX}${path.basename(dir)}`);
-	}
-
-	private removeRetiredDrop(lease: InstanceLease, retired: string, leaseDir: string): void {
-		lease.assertHeld();
-		const proofFile = path.join(leaseDir, DROP_PROOF_FILE);
-		const proof = readDropProof(proofFile);
-		const remaining = readDropIdentity(retired);
-		if (remaining) {
-			if (!proof || !sameDropIdentity(remaining, proof)) {
-				throw new Error(`No matching drop proof for retired subagent directory: ${retired}`);
-			}
-			try {
-				fs.rmSync(retired, { recursive: true, force: true });
-			} catch (error) {
-				if (statEntry(retired)) throw error;
-			}
-		}
-		if (proof) {
-			// A failed rm must keep its proof. An absent tombstone can also mean
-			// the rename never happened; clearing that intent does not touch the live path.
-			syncDropDirectory(path.dirname(retired), true);
-			if (statEntry(retired)) throw new Error(`Retired subagent directory still exists: ${retired}`);
-			fs.unlinkSync(proofFile);
-		}
-	}
-
-	private recoverRetiredDrop(parent: string, name: string, key: string): void {
-		const leaseDir = instanceLeaseDir(this.sessionKey, key);
+	private recoverRetiredDrop(drop: NonNullable<ReturnType<typeof retiredDrop>>): void {
+		const leaseDir = instanceLeaseDir(this.sessionKey, drop.key);
 		const claim = claimInstanceLease(leaseDir);
 		if ("foreignOwner" in claim) return;
 		try {
-			this.removeRetiredDrop(claim.lease, path.join(parent, name), leaseDir);
+			claim.lease.assertHeld();
+			finishDrop(drop, leaseDir);
 		} finally {
 			claim.lease.release();
 		}
-		this.removeEmptySessionDir(parent);
+		this.removeEmptySessionDir(path.dirname(drop.retired));
 	}
 
 	private removeEmptySessionDir(parent: string): void {
@@ -599,11 +592,15 @@ export class InstancePool {
 		this.deleting.delete(instance);
 	}
 
-	/** Revoke all foreground authority before scheduling any asynchronous work. */
+	/** Revoke foreground writes and native launch permission before returning. */
 	retire(): void {
 		if (this.closed) return;
 		this.closed = true;
 		this.instances.clear();
+		for (const instance of this.leases.keys()) {
+			const client = this.guardedClients.get(instance) ?? instance.client;
+			client?.revokeStartup();
+		}
 		if (this.leases.size) enqueueRetiredPool(this);
 	}
 
@@ -633,6 +630,7 @@ export class InstancePool {
 				await client?.stopAndConfirm();
 				if (this.finalizingExit) return false;
 				this.finishRetiredLease(instance, lease, client);
+				reportRetiredLeaseRelease(this.sessionKey, instance.meta);
 			} catch { /* Do not publish a stopped writer on an unconfirmed exit. */ }
 		}
 		return !this.leases.size;
@@ -660,6 +658,23 @@ export class InstancePool {
 		return refreshed;
 	}
 
+	/** A retired writer releases one exact incarnation, not the whole directory tree. */
+	recoverReleasedInstance(id: string, childSessionId: string): Instance | undefined {
+		if (this.closed) return undefined;
+		const existing = this.instances.get(canonicalId(id));
+		if (existing && (existing.meta.id !== id || existing.meta.sessionId !== childSessionId)) return undefined;
+		// An explicit check/list may have acquired the lease before this notification.
+		if (existing && !existing.foreignOwner) return existing;
+		try {
+			const dir = this.directoryFor(id);
+			const meta = readMeta(dir);
+			if (!meta || meta.id !== id || meta.sessionId !== childSessionId) return undefined;
+			const instance = this.load(dir, meta, existing);
+			if (instance) this.emit();
+			return instance;
+		} catch { return undefined; /* Leave an inaccessible entry untouched. */ }
+	}
+
 	/** Explicit lists discover external creations/replacements. Passive UI lists remain in-memory. */
 	rescanFromDisk(): Instance[] {
 		this.recoverFromDisk();
@@ -682,9 +697,9 @@ export class InstancePool {
 		let changed = false;
 		for (const entry of entries) {
 			if (!entry.isDirectory()) continue;
-			const retired = RETIRED_DROP.exec(entry.name);
-			if (retired) {
-				try { this.recoverRetiredDrop(parent, entry.name, retired[1]); } catch { /* Leave unproven or incomplete drops untouched. */ }
+			const drop = retiredDrop(parent, entry.name);
+			if (drop) {
+				try { this.recoverRetiredDrop(drop); } catch { /* Leave unproven or incomplete drops untouched. */ }
 				continue;
 			}
 			if (!SAFE_ID.test(entry.name)) continue;

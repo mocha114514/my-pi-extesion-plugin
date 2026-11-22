@@ -63,20 +63,40 @@ function revision(stat: fs.BigIntStats | undefined): string | undefined {
 
 /** A conflicting source must still be a CLI package, not a set of late --skill/--theme/etc. paths. */
 function planPackageProjection(resources: ResourcePaths, instanceDir: string) {
-	const content = JSON.stringify({ pi: resources });
+	const content = Buffer.from(JSON.stringify({ pi: resources }));
 	const hash = createHash("sha256").update(content).digest("hex").slice(0, 24);
 	// Keep the manifest for child reloads. Identical plans share it within the same instance.
 	const dir = path.join(instanceDir, `.cli-package-${hash}`);
 	const manifest = path.join(dir, "package.json");
+	const needsWrite = () => {
+		const stat = fs.lstatSync(manifest, { throwIfNoEntry: false });
+		if (!stat) return true;
+		if (stat.isFile()) {
+			const existing = fs.readFileSync(manifest);
+			if (existing.equals(content)) return false;
+			// The old direct write could stop at any byte, including inside a UTF-8 character.
+			if (existing.equals(content.subarray(0, existing.length))) return true;
+		}
+		throw new Error(`Conflicting subagent extension projection manifest: "${manifest}".`);
+	};
 	return {
 		dir,
 		manifest,
 		write() {
 			fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+			if (!needsWrite()) return;
+			const temporary = path.join(dir, `.package-${randomUUID()}.tmp`);
+			const fd = fs.openSync(temporary, "wx", 0o600);
 			try {
-				fs.writeFileSync(manifest, content, { flag: "wx", mode: 0o600 });
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code !== "EEXIST" || fs.readFileSync(manifest, "utf8") !== content) throw error;
+				try {
+					fs.writeFileSync(fd, content);
+				} finally {
+					fs.closeSync(fd);
+				}
+				// Publish only complete bytes; reuse a matching manifest if one appeared meanwhile.
+				if (needsWrite()) fs.renameSync(temporary, manifest);
+			} finally {
+				fs.rmSync(temporary, { force: true });
 			}
 		},
 	};

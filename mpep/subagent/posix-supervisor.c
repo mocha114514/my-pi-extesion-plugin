@@ -1,5 +1,5 @@
 /* Native POSIX RPC supervisor. The Node owner provides an EOF-only socket at
- * fd 3 and an anonymous state file at fd 4. Neither reaches Bash or Pi.
+ * fd 3 and a private, lease-bound receipt at fd 4. Neither reaches Bash or Pi.
  *
  * Build Linux assets with Clang targeting x86_64-linux-gnu or aarch64-linux-gnu:
  *   -fuse-ld=lld -nostdlib -static -ffreestanding -fno-stack-protector -Os -Wl,--strip-all
@@ -8,19 +8,8 @@
  */
 #if defined(__linux__)
 #include "posix-supervisor-linux.h"
-#elif defined(__APPLE__) && defined(MPEP_CROSS_DARWIN)
-#include "posix-supervisor-darwin.h"
 #elif defined(__APPLE__)
-#include <errno.h>
-#include <libproc.h>
-#include <limits.h>
-#include <poll.h>
-#include <signal.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/wait.h>
-#include <time.h>
-#include <unistd.h>
+#include "posix-supervisor-darwin.h"
 #else
 #error Unsupported POSIX supervisor platform
 #endif
@@ -30,6 +19,8 @@
 #define READY_OFFSET 0
 #define COMMAND_OFFSET 1
 #define DONE_OFFSET 2
+#define ARMED_OFFSET 3
+#define VERSION_OFFSET 4
 #define POLL_MS 30
 #define GRACE_MS 1500
 #if defined(__linux__)
@@ -41,14 +32,21 @@
 static int set_state(int offset, char value) {
 	long n;
 	do n = pwrite(STATE_FD, &value, 1, offset); while (n < 0 && errno == EINTR);
-	return n == 1;
+	if (n != 1) return 0;
+	do n = fsync(STATE_FD); while (n < 0 && errno == EINTR);
+	return n == 0;
+}
+
+static int state_at(int offset) {
+	char value;
+	long n;
+	do n = pread(STATE_FD, &value, 1, offset); while (n < 0 && errno == EINTR);
+	return n == 1 ? (unsigned char)value : -1;
 }
 
 static char command(void) {
-	char value = 0;
-	long n;
-	do n = pread(STATE_FD, &value, 1, COMMAND_OFFSET); while (n < 0 && errno == EINTR);
-	return n < 0 ? 'K' : value;
+	int c = state_at(COMMAND_OFFSET);
+	return c < 0 ? 'K' : (char)c;
 }
 
 static int owner_closed(int ms) {
@@ -107,40 +105,58 @@ static void kill_adopted_children(void) {
 static int *processes;
 static int capacity;
 
-/* The supervisor itself holds the registered SID until cleanup completes.
- * Discover members by SID, including new groups whose leader has exited;
- * never broadcast to an unverified numeric PGID from a previous snapshot.
+/* Validate both acceptance of the actual version and rejection of a stale
+ * version, before opening the launch gate. Negative tests only target self.
+ */
+static int supports_bound_signals(int sid) {
+	struct mpep_proc_identity self;
+	if (!read_identity(sid, &self)) return 0;
+	if (signal_identity(sid, self.version ^ 1u, SIGCONT) != -1 || errno != ESRCH) return 0;
+	return signal_identity(sid, self.version, SIGCONT) == 0;
+}
+
+/* The supervisor pins the SID through teardown. A candidate is eligible at
+ * the membership check, not merely because its PID appeared in the snapshot.
+ * Fetch the version BEFORE getsid(): delivery succeeds only for that same
+ * generation. A prior setsid() stays outside; group changes without setsid()
+ * (including Bash job control and the group launcher) remain in scope.
  */
 static int scan_session(int sid, int terminate) {
-	int count;
-	for (;;) {
-		int estimate = proc_listallpids(0, 0);
-		if (estimate <= 0 || estimate > INT_MAX / (int)sizeof(int) - 32) return -1;
-		if (capacity < estimate + 32) {
-			int next = estimate + 32;
-			int *larger = realloc(processes, (unsigned)next * sizeof(int));
-			if (!larger) return -1;
-			processes = larger;
-			capacity = next;
-		}
-		count = proc_listallpids(processes, capacity * (int)sizeof(int));
-		if (count <= 0 || count >= capacity) return -1; /* Retry a saturated or failed snapshot. */
-		break;
+	int estimate = proc_listallpids(0, 0);
+	if (estimate <= 0 || estimate > INT_MAX / (int)sizeof(int) - 32) return -1;
+	if (capacity < estimate + 32) {
+		int next = estimate + 32;
+		int *larger = realloc(processes, (unsigned)next * sizeof(int));
+		if (!larger) return -1;
+		processes = larger;
+		capacity = next;
 	}
+	int count = proc_listallpids(processes, capacity * (int)sizeof(int));
+	if (count <= 0 || count >= capacity) return -1;
+
 	int found_self = 0;
-	int live = 0;
+	int observed_member = 0;
 	for (int i = 0; i < count; ++i) {
 		int pid = processes[i];
-		if (pid == sid) found_self = 1;
-		else if (terminate && pid > 0 && getsid(pid) == sid) {
-			/* Check membership immediately before signalling, including after
-			 * reparenting. Darwin exposes no PID-bound signal handle.
-			 */
-			(void)kill(pid, SIGKILL);
-			++live;
+		if (pid == sid) {
+			found_self = 1;
+			continue;
+		}
+		if (!terminate || pid <= 0) continue;
+		int member = getsid(pid);
+		if (member != sid) {
+			// If a row vanished, it may have forked since the snapshot.
+			// Defer a clean pass unless it is known to be a zombie.
+			if (member < 0 && !is_zombie(pid)) observed_member = 1;
+			continue;
+		}
+		observed_member = 1;
+		struct mpep_proc_identity candidate;
+		if (read_identity(pid, &candidate) && getsid(pid) == sid) {
+			(void)signal_identity(pid, candidate.version, SIGKILL);
 		}
 	}
-	return found_self ? live : -1;
+	return found_self ? observed_member : -1;
 }
 #endif
 
@@ -148,22 +164,27 @@ static int supervise(int argc, char **argv, char **env) {
 	if (argc < 3) return FAIL("MPEP POSIX supervisor: missing command");
 	int sid = (int)getpid();
 	if (getsid(0) != sid) return FAIL("MPEP POSIX supervisor: expected a new session");
+	if (state_at(VERSION_OFFSET) != 1) return FAIL("MPEP POSIX supervisor: invalid receipt format");
+	if (!retain_exited_children()) return FAIL("MPEP POSIX supervisor: cannot retain child identities");
 #if defined(__linux__)
 	if (set_subreaper() != 0) return FAIL("MPEP POSIX supervisor: cannot register Linux subreaper");
 	int children = (int)open_children();
 	if (children < 0) return FAIL("MPEP POSIX supervisor: cannot inspect Linux children via procfs");
 	(void)close(children);
 #else
+	if (!supports_bound_signals(sid)) return FAIL("MPEP POSIX supervisor: macOS kernel lacks PID-version-bound signals");
 	if (scan_session(sid, 0) != 0) return FAIL("MPEP POSIX supervisor: cannot register managed Bash session");
 #endif
 	if (!set_state(READY_OFFSET, 'R')) return FAIL("MPEP POSIX supervisor: cannot publish readiness");
 	for (;;) {
 		char request = command();
 		if (request == 'T' || request == 'K' || owner_closed(0)) {
-			(void)set_state(DONE_OFFSET, 'D');
-			return 0;
+			return set_state(DONE_OFFSET, 'D') ? 0 : 125;
 		}
-		if (request == 'A') break;
+		if (request == 'G') {
+			if (state_at(ARMED_OFFSET) != 'A') return FAIL("MPEP POSIX supervisor: go without prepare");
+			break;
+		}
 		(void)owner_closed(POLL_MS);
 	}
 
@@ -239,6 +260,7 @@ static int supervise(int argc, char **argv, char **env) {
 			if (no_children) break;
 			kill_adopted_children();
 #else
+			// Only the direct RPC child has a PID retained by our own waitpid.
 			if (root_alive && !no_children) (void)kill(root, SIGKILL);
 			/* A departing parent can fork immediately after a PID snapshot.
 			 * Rescan the pinned session before declaring it empty.
@@ -271,6 +293,14 @@ __asm__(".global _start\n_start:\n mov x0, sp\n bl start_from_stack\n");
 #endif
 #else
 int main(int argc, char **argv, char **env) {
+	/* The caller passes the published record as fd 3 after syncing its
+	 * directory entries. Refuse to acknowledge if the drive cannot flush.
+	 */
+	if (argc == 2 && strcmp(argv[1], "--full-sync-fd") == 0) {
+		int result;
+		do result = fcntl(3, F_FULLFSYNC); while (result == -1 && errno == EINTR);
+		return result == 0 ? 0 : FAIL("MPEP storage: F_FULLFSYNC failed");
+	}
 	if (argc >= 2 && strcmp(argv[1], "--bash-process-group") == 0) {
 		if (argc < 3 || argv[2][0] != '/') return FAIL("MPEP Bash group launcher: an absolute shell path is required");
 		if (setpgid(0, 0) != 0) return FAIL("MPEP Bash group launcher: cannot create process group");

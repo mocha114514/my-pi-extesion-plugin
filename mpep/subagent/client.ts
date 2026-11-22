@@ -30,7 +30,7 @@ import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { resolve as resolveModule } from "import-meta-resolve";
 import { setTimeout as delay } from "node:timers/promises";
-import { PosixProcessSupervisor } from "./posix-process-supervisor.ts";
+import { PosixProcessSupervisor, type PosixProcessTree } from "./posix-process-supervisor.ts";
 import { getSelfStartId, OwnedProcessReaper } from "./process-reaper.ts";
 import { WindowsProcessJob, type WindowsProcessTree } from "./windows-process-job.ts";
 
@@ -135,8 +135,8 @@ function resolveChildAgentDir(override: string | undefined): string {
 }
 
 interface SpawnObserver {
-	/** Persist the tree before launch; return its lease-owned receipt stem on Windows. */
-	beforeSpawn(tree?: WindowsProcessTree): string | void;
+	/** Persist the containment token before launch; return its lease-owned receipt path. */
+	beforeSpawn(tree?: WindowsProcessTree | PosixProcessTree): string | void;
 	afterSpawn(pid: number): void;
 	/** No OS child was created, unlike a spawned process whose status is unknown. */
 	spawnFailed(): void;
@@ -146,6 +146,7 @@ export class RpcSubprocess {
 	private proc: ChildProcess | null = null;
 	private spawnObserver: SpawnObserver | undefined;
 	private startup: AbortController | undefined;
+	private startupRevoked = false;
 	private posixSupervisor: PosixProcessSupervisor | undefined;
 	private windowsJob: WindowsProcessJob | undefined;
 	private buffer = "";
@@ -209,7 +210,14 @@ export class RpcSubprocess {
 		this.spawnObserver = observer;
 	}
 
+	/** Retirement revokes the launch gate now; process cleanup may start later. */
+	revokeStartup(): void {
+		this.startupRevoked = true;
+		this.startup?.abort(new RpcTransportError("pi RPC startup was retired"));
+	}
+
 	async start(signal?: AbortSignal): Promise<void> {
+		if (this.startupRevoked) throw new RpcTransportError("pi RPC startup was retired");
 		if (this.proc || this.startup || this.stopping) throw new Error("pi RPC client has already been started or is stopping");
 		signal?.throwIfAborted();
 		const startup = this.startup = new AbortController();
@@ -241,14 +249,15 @@ export class RpcSubprocess {
 		};
 		const windows = this.windowsJob = process.platform === "win32" ? new WindowsProcessJob() : undefined;
 		const spec = windows ? windows.invocation(invocation.command, invocation.args, getSelfStartId() ?? "", env) : { ...invocation, env };
-		const receipt = this.spawnObserver?.beforeSpawn(windows?.identity);
 		const posix = this.posixSupervisor = PosixProcessSupervisor.create();
+		const receipt = this.spawnObserver?.beforeSpawn(windows?.identity ?? posix?.identity);
 		let proc: ChildProcess;
 		try {
 			windows?.setReceipt(receipt, spec.env);
 			signal.throwIfAborted();
 			this.assertCwd?.();
-			proc = posix ? posix.launch(invocation.command, invocation.args, this.cwd, env) : spawn(spec.command, spec.args, {
+			if (posix && this.spawnObserver && !receipt) throw new Error("Missing lease-owned POSIX supervisor receipt path");
+			proc = posix ? posix.launch(invocation.command, invocation.args, this.cwd, env, receipt || undefined) : spawn(spec.command, spec.args, {
 				cwd: this.cwd,
 				shell: false,
 				stdio: ["pipe", "pipe", "pipe"],
@@ -289,7 +298,7 @@ export class RpcSubprocess {
 		// Install the error listeners first: a failed spawn can report ENOENT on
 		// the next tick even after returning a child with no PID.
 		if (proc.pid === undefined) this.spawnObserver?.spawnFailed();
-		else if (!windows) this.spawnObserver?.afterSpawn(proc.pid);
+		else if (!windows && !posix) this.spawnObserver?.afterSpawn(proc.pid);
 		return proc;
 	}
 
@@ -307,9 +316,10 @@ export class RpcSubprocess {
 			signal.throwIfAborted();
 			this.windowsJob.authorize(proc);
 		}
-		// The POSIX supervisor PID was journaled by spawnProcess; its launch gate
-		// still waits for native containment registration before any RPC code runs.
-		if (this.posixSupervisor) await this.posixSupervisor.authorize(signal);
+		// Journal the registered supervisor while its native gate is still closed.
+		if (this.posixSupervisor) {
+			await this.posixSupervisor.authorize(signal, (pid) => this.spawnObserver?.afterSpawn(pid));
+		}
 		// Keep handles referenced until a real RPC reply. A headless host must
 		// not exit mid-handshake, but a resident child must not hold it open later.
 		const deadline = Date.now() + 60_000;

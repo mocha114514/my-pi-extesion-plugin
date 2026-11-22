@@ -30,7 +30,13 @@ import { discoverAgents, seedPresets, type AgentConfig } from "./agents.ts";
 import { RpcPromptUnconfirmedError, RpcSubprocess, RpcTransportError } from "./client.ts";
 import { DELETE_APPROVAL_SUPERVISOR_PROMPT, DeleteApprovalBroker, registerDeleteApprovalTool } from "./delete-approvals.ts";
 import { emptyUsage, InstancePool, type Instance } from "./pool.ts";
-import { flushRetiredPoolsBeforeExit } from "./retired-pools.ts";
+import {
+	adoptLegacyPendingReaps,
+	adoptV1Retirements,
+	flushRetiredPoolsBeforeExit,
+	markRecoveryReminderProjected,
+	onRetiredLeaseRelease,
+} from "./retired-pools.ts";
 import { canonicalId, ensureSubagentDirs, mainSessionKey } from "./paths.ts";
 import { buildSpawn, findHistory, resolveWorkingDirectory } from "./spawn-policy.ts";
 import { commitDispatch } from "./dispatch.ts";
@@ -67,7 +73,14 @@ function isSignalExitListener(fn: (...args: never[]) => void): boolean {
 
 export default function (pi: ExtensionAPI): void {
 	if (!isPluginEnabled("subagent")) return;
-	installations[SLOT]?.();
+	// Pi shuts down the old runner first. Drain its legacy Set into async
+	// ownership before the old disposer can retry that Set synchronously.
+	adoptLegacyPendingReaps();
+	try {
+		installations[SLOT]?.();
+	} finally {
+		adoptV1Retirements();
+	}
 
 	ensureSubagentDirs();
 	seedPresets();
@@ -75,7 +88,9 @@ export default function (pi: ExtensionAPI): void {
 	let ctx: ExtensionContext | undefined;
 	let pool: InstancePool | undefined;
 	let closed = false;
-	let pendingReminder: string | undefined;
+	let disposed = false;
+	let stopObservingReleases: (() => void) | undefined;
+	const pendingReminders = new Map<string, { instance: Instance; mailbox: string; unreadOnly: boolean }>();
 	let widget: SubagentWidgetController | undefined;
 	const deleteApprovals = new DeleteApprovalBroker(
 		content => queueNotice(content),
@@ -91,15 +106,27 @@ export default function (pi: ExtensionAPI): void {
 		return next;
 	};
 
-	function ensurePool(context: ExtensionContext): InstancePool {
+	function sessionKey(context: ExtensionContext): string {
 		const manager = context.sessionManager;
-		const key = mainSessionKey(manager.getSessionFile(), context.cwd, manager.getSessionId());
-		if (closed) throw new Error("Main session has shut down.");
+		return mainSessionKey(manager.getSessionFile(), context.cwd, manager.getSessionId());
+	}
+
+	function ensurePool(context: ExtensionContext): InstancePool {
+		if (closed || disposed) throw new Error("Main session has shut down.");
+		const key = sessionKey(context);
 		if (!pool || pool.sessionKey !== key) {
+			stopObservingReleases?.();
+			pool?.retire();
 			clearSessionNotices();
 			deleteApprovals.closeAll("Main session was replaced.");
-			pool?.retire();
-			pool = new InstancePool(key);
+			const next = pool = new InstancePool(key);
+			stopObservingReleases = onRetiredLeaseRelease(key, ({ instanceId, childSessionId }) => {
+				if (closed || pool !== next || !ctx || sessionKey(ctx) !== key) return;
+				const recovered = next.recoverReleasedInstance(instanceId, childSessionId);
+				if (!closed && pool === next && recovered?.meta.unread && !recovered.foreignOwner) {
+					stageRecoveryReminder(recovered);
+				}
+			});
 		}
 		ctx = context;
 		return pool;
@@ -573,7 +600,7 @@ export default function (pi: ExtensionAPI): void {
 				if (!existing) throw new Error(`No subagent instance "${params.instance}" in this session.`);
 				instance = existing;
 				currentPool.assertOwned(instance);
-				currentPool.retryAbortedRun(instance);
+				currentPool.assertAbortSettled(instance);
 				if (instance.starting || instance.meta.status === "running") {
 					throw new Error(`Subagent instance "${instance.meta.id}" is still running its previous task.`);
 				}
@@ -622,7 +649,7 @@ export default function (pi: ExtensionAPI): void {
 						client = undefined;
 					}
 					const cwd = resolveWorkingDirectory(next.cwd ?? context.cwd);
-					const history = params.instance ? findHistory(cwd, next.sessionId, instance.dir) : undefined;
+					const history = params.instance ? findHistory(cwd, next.sessionId, instance.dir, { coldResume: true }) : undefined;
 					if (params.instance && !history) throw new Error(`No matching session history for "${next.id}"; drop it and start a new instance.`);
 					const plan = await buildSpawn(agent, instance, cwd, context, history, verify);
 					verify();
@@ -704,7 +731,7 @@ export default function (pi: ExtensionAPI): void {
 				} catch (error) {
 					if (generations.get(instance) === generation && currentPool.owns(instance)) {
 						instance.starting = false;
-						if (instance.meta.status === "running") {
+						if (instance.meta.status === "running" && !instance.abortInitiated) {
 							finishRunTiming(instance.meta);
 							instance.meta.status = "recovered";
 							instance.meta.lastError = `Could not drop instance: ${String(error)}`;
@@ -727,7 +754,7 @@ export default function (pi: ExtensionAPI): void {
 			// a second run handler on the same event stream. (Drop stays legal —
 			// it is the force-stop for a runaway.)
 			currentPool.assertOwned(instance);
-			currentPool.retryAbortedRun(instance);
+			currentPool.assertAbortSettled(instance);
 			if (instance.starting || instance.meta.status === "running") {
 				throw new Error(`Subagent instance "${instance.meta.id}" is still running; wait for its completion notification or abort it first.`);
 			}
@@ -783,8 +810,6 @@ export default function (pi: ExtensionAPI): void {
 				instance.starting = false;
 				if (client) {
 					needsReap.add(client);
-					const failure = client.killSync();
-					if (failure) throw failure;
 					currentPool.finishAbortedStartup(instance, client);
 				}
 				return {
@@ -792,14 +817,12 @@ export default function (pi: ExtensionAPI): void {
 					details: { instanceId: instance.meta.id, aborted: true },
 				};
 			}
-			if (instance.meta.status !== "running" || !client?.alive) {
+			if (instance.meta.status !== "running") {
 				throw new Error(`Subagent instance "${instance.meta.id}" is not running (status: ${instance.meta.status}).`);
 			}
-			const generation = generations.get(instance);
 			const retiring = instance.runPromise;
-			const current = () => generations.get(instance) === generation && instance.client === client && currentPool.owns(instance);
 			currentPool.beginAbort(instance);
-			deleteApprovals.closeClient(client, "Child run was aborted by the main agent.");
+			if (client) deleteApprovals.closeClient(client, "Child run was aborted by the main agent.");
 
 			// ONE deadline covers BOTH phases: the RPC abort itself can pend forever
 			// (a child stuck in an abort-insensitive tool, or not answering RPC at
@@ -813,7 +836,7 @@ export default function (pi: ExtensionAPI): void {
 			try {
 				// RPC abort targets an active run, not a still-pending input preflight. In
 				// that window only a confirmed stop can rule out a later start of the old task.
-				retired = !pendingPrompts.has(client) && await Promise.race([
+				retired = !!client?.alive && !pendingPrompts.has(client) && await Promise.race([
 					(async () => {
 						await client.abort();
 						await retiring?.catch(() => undefined);
@@ -831,22 +854,21 @@ export default function (pi: ExtensionAPI): void {
 				// alive for the full 15s after the race already settled.
 				if (retireTimer) clearTimeout(retireTimer);
 			}
+			// A drop attempt may only have suspended writes and then failed. Wait
+			// for its outcome; storage errors are not proof of a committed drop.
+			await currentPool.waitForDrop(instance);
 			let reapError: Error | undefined;
-			if (current() && (!retired || needsReap.has(client) || !client.alive)) {
+			if (currentPool.abortInFlight(instance) && client && instance.client === client &&
+				(!retired || needsReap.has(client) || !client.alive)) {
 				retired = false;
 				needsReap.add(client);
-				try { await client.stopAndConfirm(); }
-				catch (error) { reapError = error instanceof Error ? error : new Error(String(error)); }
-				// Closing RPC retires the local handler; no unconfirmed prompt can be reused.
-				if (!reapError) await retiring;
+				// Force directly: stopAndConfirm can send a second soft abort on POSIX.
+				reapError = client.killSync();
+				if (!reapError) await retiring?.catch(() => undefined);
+				await currentPool.waitForDrop(instance);
 			}
-			// A parallel drop may have revoked the lease while we awaited.
-			// Only the original, still-owned instance can finalize this abort.
-			if (!current()) {
-				return {
-					content: [{ type: "text" as const, text: `Subagent "${instance.meta.id}" was dropped while the abort was in flight; nothing left to update.` }],
-					details: { instanceId: instance.meta.id, aborted: true },
-				};
+			if (!currentPool.abortInFlight(instance)) {
+				throw new Error(`Cannot finalize abort for "${instance.meta.id}": the original instance is no longer writable.`);
 			}
 			if (reapError) {
 				try { currentPool.saveAbortedRun(instance, "recovered", reapError.message); }
@@ -855,9 +877,10 @@ export default function (pi: ExtensionAPI): void {
 				}
 				throw reapError;
 			}
-			if (!retired || !client.alive) {
-				// Keep the final state retryable if either the writer journal or metadata fails.
-				currentPool.saveAbortedRun(instance, "recovered", "Run interrupted; its process was stopped. Any saved history remains available.", client);
+			if (!retired || !client?.alive || instance.client !== client) {
+				// A failed drop may already have detached a confirmed-stop client.
+				const stoppedClient = instance.client === client ? client : undefined;
+				currentPool.saveAbortedRun(instance, "recovered", "Run interrupted; its process was stopped. Any saved history remains available.", stoppedClient);
 				return {
 					content: [{
 						type: "text" as const,
@@ -1085,7 +1108,7 @@ export default function (pi: ExtensionAPI): void {
 		compactionFlushTimer = undefined;
 		compactionInFlight = false;
 		compactionHeldNotices.length = 0;
-		pendingReminder = undefined;
+		pendingReminders.clear();
 	}
 
 	function probeSettlement(resumed = false): void {
@@ -1118,23 +1141,30 @@ export default function (pi: ExtensionAPI): void {
 		probeSettlement(true);
 	});
 
+	function recoveryMailbox(instance: Instance): string {
+		const meta = instance.meta;
+		return meta.dispatchId ?? `legacy:${meta.runStartedAt ?? meta.createdAt}`;
+	}
+
+	function stageRecoveryReminder(instance: Instance): void {
+		pendingReminders.set(instance.meta.sessionId, {
+			instance,
+			mailbox: recoveryMailbox(instance),
+			unreadOnly: instance.meta.unread === true,
+		});
+	}
+
 	pi.on("session_start", (_event, context) => {
+		if (disposed) return;
 		closed = false;
-		clearSessionNotices();
 		deleteApprovals.closeAll("Main session started or switched.");
 		const currentPool = ensurePool(context);
 		// Rebind the presence widget to the fresh pool.
 		widget?.dispose();
 		widget = installSubagentWidget(context, currentPool);
-		const recovered = currentPool.recoverFromDisk();
-		const actionable = recovered.filter((i) => !i.foreignOwner);
-		pendingReminder = actionable.length === 0
-			? undefined
-			: [
-					`[MPEP subagent] This session has ${actionable.length} leftover subagent instance(s) from an interrupted run:`,
-					...actionable.map((i) => `  - ${i.meta.id} (agent: ${i.meta.agent}, status: ${i.meta.status})`),
-					"Inspect them with subagent_list (or subagent_check), then either resume/continue or drop them with subagent_decide.",
-				].join("\n");
+		for (const instance of currentPool.recoverFromDisk()) {
+			if (!instance.foreignOwner) stageRecoveryReminder(instance);
+		}
 	});
 
 	pi.on("before_agent_start", event => ({
@@ -1142,10 +1172,25 @@ export default function (pi: ExtensionAPI): void {
 	}));
 
 	// Only the model sees this projection; before_agent_start.message would persist it.
-	pi.on("context", (event) => {
-		if (!pendingReminder) return;
-		const content = pendingReminder;
-		pendingReminder = undefined;
+	pi.on("context", (event, context) => {
+		const current = pool;
+		if (closed || !current || !pendingReminders.size || sessionKey(context) !== current.sessionKey) return;
+		const actionable: Instance[] = [];
+		for (const [childSessionId, { instance, mailbox, unreadOnly }] of pendingReminders) {
+			// Check again after the asynchronous release: a tool can read, drop or
+			// replace this mailbox before the next model context is assembled.
+			if (!current.owns(instance) || recoveryMailbox(instance) !== mailbox) continue;
+			if (unreadOnly && !instance.meta.unread) continue;
+			if (instance.meta.unread && !markRecoveryReminderProjected(current.sessionKey, childSessionId, mailbox)) continue;
+			actionable.push(instance);
+		}
+		pendingReminders.clear();
+		if (!actionable.length) return;
+		const content = [
+			`[MPEP subagent] This session has ${actionable.length} leftover subagent instance(s) from an interrupted run:`,
+			...actionable.map((i) => `  - ${i.meta.id} (agent: ${i.meta.agent}, status: ${i.meta.status})`),
+			"Inspect them with subagent_list (or subagent_check), then either resume/continue or drop them with subagent_decide.",
+		].join("\n");
 		return { messages: [...event.messages, {
 			role: "custom" as const, customType: "mpep-subagent-recovery", display: false,
 			timestamp: Date.now(), content,
@@ -1170,11 +1215,13 @@ export default function (pi: ExtensionAPI): void {
 	// be ruled out by the lease before another host can resume its session.
 	const retireSession = () => {
 		closed = true;
-		clearSessionNotices();
-		deleteApprovals.closeAll("Main session shut down or reloaded.");
+		stopObservingReleases?.();
+		stopObservingReleases = undefined;
 		pool?.retire();
 		pool = undefined;
 		ctx = undefined;
+		clearSessionNotices();
+		deleteApprovals.closeAll("Main session shut down or reloaded.");
 	};
 	const finishProcess = () => {
 		retireSession();
@@ -1212,6 +1259,7 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	installations[SLOT] = () => {
+		disposed = true;
 		process.off("exit", finishProcess);
 		unregisterSigint();
 		process.off("SIGTERM", onSigterm);

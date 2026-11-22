@@ -10,6 +10,7 @@ export { recoverWindowsProcessTree, type WindowsProcessTree } from "./windows-pr
 const WINDOWS_ROOT = process.env.SystemRoot || "C:\\Windows";
 const PS_BIN = ["/bin/ps", "/usr/bin/ps"].find((file) => fs.existsSync(file));
 const LINUX_PROC = process.platform === "linux" && fs.existsSync("/proc/self/stat");
+const NATIVE_POSIX = process.platform === "linux" || process.platform === "darwin";
 const POSIX_ID_PREFIX = "ps-utc:";
 const LINUX_ID_PREFIX = "proc:";
 const PROCESS_POLL_MS = 50;
@@ -163,7 +164,7 @@ export class OwnedProcessReaper {
 		this.posixSupervisor = posixSupervisor;
 		this.windowsJob = windowsJob;
 		const pid = child.pid;
-		if (pid === undefined || process.platform === "win32" || this.posixSupervisor) return;
+		if (pid === undefined || process.platform === "win32" || NATIVE_POSIX || this.posixSupervisor) return;
 		try {
 			this.rememberRoot(readUnixProcess(pid));
 		} catch {
@@ -240,7 +241,7 @@ export class OwnedProcessReaper {
 
 	/** Preserve the tree while the leader still exists, before abort or callbacks. */
 	capture(): void {
-		if (this.confirmed || this.child.pid === undefined || process.platform === "win32" || this.posixSupervisor) return;
+		if (this.confirmed || this.child.pid === undefined || process.platform === "win32" || NATIVE_POSIX || this.posixSupervisor) return;
 		try {
 			this.inspectUnix();
 		} catch {
@@ -263,6 +264,7 @@ export class OwnedProcessReaper {
 		try {
 			if (this.posixSupervisor) return this.posixSupervisor.hasConfirmedExit();
 			if (process.platform === "win32") return this.windowsJob?.hasConfirmedExit(this.child) ?? false;
+			if (NATIVE_POSIX) return false; // A PID/PGID snapshot cannot replace a native drain receipt.
 			const { live, unverified } = this.inspectUnix();
 			return live.length === 0 && !unverified;
 		} catch {
@@ -282,6 +284,7 @@ export class OwnedProcessReaper {
 			this.confirmed = true;
 			return;
 		}
+		if (NATIVE_POSIX) throw new Error("Cannot verify an uncontained POSIX RPC process");
 		if (process.platform !== "win32") {
 			try {
 				const leader = this.inspectUnix().live.find((row) => row.pid === this.child.pid);
@@ -314,6 +317,7 @@ export class OwnedProcessReaper {
 			if (!this.windowsJob) throw new Error("Cannot verify an uncontained Windows RPC process");
 			this.windowsJob.force(this.child);
 		} else {
+			if (NATIVE_POSIX) throw new Error("Cannot verify an uncontained POSIX RPC process");
 			const deadline = performance.now() + FORCE_EXIT_MS;
 			let signalError: unknown;
 			for (;;) {
