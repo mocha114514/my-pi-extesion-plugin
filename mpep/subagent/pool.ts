@@ -2,11 +2,17 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { RpcSubprocess } from "./client.ts";
-import { enqueueRetiredPool, reportRetiredLeaseRelease } from "./retired-pools.ts";
+import {
+	enqueueRetiredPool,
+	forgetRecoveryReminderProjection,
+	recoveryMailbox,
+	reportRetiredLeaseRelease,
+	type ReleasedRetiredLease,
+} from "./retired-pools.ts";
 import { recoverDispatch } from "./dispatch.ts";
-import { publishDurable, syncFile } from "./durable-storage.ts";
-import { finishDrop, prepareDrop, retiredDrop, retireDrop } from "./drop-storage.ts";
-import { claimInstanceLease, type ForeignOwner, type InstanceLease } from "./lease.ts";
+import { DropStorage, publishDurable, syncFile } from "./durable-storage.ts";
+import { discoverDrops, finishDrop, prepareDrop, reapOrphanDrop, retireDrop, type Drop, type DropRecovery } from "./drop-storage.ts";
+import { claimInstanceLease, LeaseLostError, type ForeignOwner, type InstanceLease } from "./lease.ts";
 import { canonicalId, instanceDir, instanceLeaseDir, mainSessionDir } from "./paths.ts";
 import { getSelfStartId } from "./process-reaper.ts";
 import type { DisplayItem, UsageStats } from "./render.ts";
@@ -32,6 +38,8 @@ export interface InstanceMeta extends RunTiming {
 	ownerStartId?: string;
 	/** An unread result survives restart and is spared by the settle sweep. */
 	unread?: boolean;
+	/** A checked recovery mailbox must not be projected again after reload. */
+	readMailbox?: string;
 	lastError?: string;
 	/** Warm continuations honor the spawn-time contract, not edited agent definitions. */
 	hasStructuredOutput?: boolean;
@@ -39,6 +47,8 @@ export interface InstanceMeta extends RunTiming {
 	dispatchId?: string;
 	/** An aborted run has no deliverable, even if a late child wrote output.json. */
 	resultSuppressed?: true;
+	/** Set only after the dispatch retired or its writer was confirmed stopped. */
+	abortConfirmed?: true;
 }
 
 export interface Instance {
@@ -63,9 +73,14 @@ const OUTPUT_FILE = "output.json";
 const ABORT_FILE = ".abort.json";
 const SAFE_ID = /^[A-Za-z0-9_-]+$/;
 
+type ReleasedInstanceRecovery =
+	| { state: "owned"; instance: Instance }
+	| { state: "done" | "retry" };
+
 type PendingAbort =
 	| { phase: "intent"; text: string; dispatchSynced: boolean }
 	| { phase: "running" }
+	| { phase: "stop"; client: RpcSubprocess }
 	| { phase: "startup"; client: RpcSubprocess; stopped: boolean }
 	| { phase: "final"; stoppedClient?: RpcSubprocess; meta: InstanceMeta };
 
@@ -95,10 +110,12 @@ function isValidMeta(value: unknown): value is InstanceMeta {
 		(r.model === undefined || typeof r.model === "string") &&
 		(r.thinking === undefined || typeof r.thinking === "string") &&
 		(r.unread === undefined || typeof r.unread === "boolean") &&
+		(r.readMailbox === undefined || typeof r.readMailbox === "string") &&
 		(r.lastError === undefined || typeof r.lastError === "string") &&
 		(r.hasStructuredOutput === undefined || typeof r.hasStructuredOutput === "boolean") &&
 		(r.dispatchId === undefined || (typeof r.dispatchId === "string" && /^[a-f0-9-]{36}$/.test(r.dispatchId))) &&
-		(r.resultSuppressed === undefined || r.resultSuppressed === true)
+		(r.resultSuppressed === undefined || r.resultSuppressed === true) &&
+		(r.abortConfirmed === undefined || (r.abortConfirmed === true && r.resultSuppressed === true && r.status !== "running"))
 	);
 }
 
@@ -185,9 +202,10 @@ export class InstancePool {
 	private readonly leases = new Map<Instance, InstanceLease>();
 	private readonly guardedClients = new Map<Instance, RpcSubprocess>();
 	private readonly dropping = new Map<Instance, Promise<boolean>>();
+	private readonly recoveringDrops = new Map<string, Promise<void>>();
 	private readonly dropStoppedClients = new WeakSet<RpcSubprocess>();
 	/** A committed rename revokes writes even if removing the tombstone needs a retry. */
-	private readonly deleting = new Map<Instance, ReturnType<typeof prepareDrop>>();
+	private readonly deleting = new Map<Instance, Drop>();
 	private readonly pendingAborts = new WeakMap<Instance, PendingAbort>();
 	private readonly listeners = new Set<() => void>();
 	private closed = false;
@@ -262,14 +280,22 @@ export class InstancePool {
 		this.emit();
 	}
 
-	/** Guard delayed callbacks and recheck after awaits; a pending drop revokes write access. */
-	owns(instance: Instance): boolean {
+	/** Only proven replacement/release is terminal. A temporarily unreadable lease grants no writes. */
+	ownershipState(instance: Instance): "owned" | "lost" | "retry" {
+		if (this.closed || instance.foreignOwner || this.get(instance.meta.id) !== instance ||
+			!this.leases.has(instance) || this.deleting.has(instance)) return "lost";
+		if (this.dropping.has(instance)) return "retry";
 		try {
 			this.requireLease(instance);
-			return true;
-		} catch {
-			return false;
+			return "owned";
+		} catch (error) {
+			return error instanceof LeaseLostError ? "lost" : "retry";
 		}
+	}
+
+	/** An immediate yes/no permission check; use ownershipState for retryable delivery. */
+	owns(instance: Instance): boolean {
+		return this.ownershipState(instance) === "owned";
 	}
 
 	/** Guard an index-side synchronous write block (e.g. prompt creation or result reset). */
@@ -362,9 +388,13 @@ export class InstancePool {
 
 	markRead(instance: Instance): void {
 		const lease = this.requireLease(instance);
-		if (this.pendingAborts.has(instance) || instance.starting || instance.meta.status === "running" || instance.meta.unread !== true) return;
-		// Do not give the settle sweep an in-memory read mark if persistence failed.
-		instance.meta = this.persistMeta(instance, lease, { ...instance.meta, unread: false });
+		const { meta } = instance;
+		if (this.pendingAborts.has(instance) || instance.starting || meta.status === "running") return;
+		const mailbox = recoveryMailbox(meta);
+		if (!meta.unread && (meta.status !== "recovered" || meta.readMailbox === mailbox)) return;
+		// A failed write must not consume the unread mark or forget its projection.
+		instance.meta = this.persistMeta(instance, lease, { ...meta, unread: false, readMailbox: mailbox });
+		forgetRecoveryReminderProjection(this.sessionKey, meta.sessionId);
 		this.emit();
 	}
 
@@ -395,16 +425,27 @@ export class InstancePool {
 		this.pendingAborts.set(instance, { phase: "running" });
 	}
 
+	/** Preserve the exact writer across failed force attempts; the durable intent already suppresses late output. */
+	deferAbortStop(instance: Instance, client: RpcSubprocess, lastError: string): void {
+		if (!this.abortInFlight(instance)) throw new Error("No active subagent abort awaiting a stop.");
+		this.pendingAborts.set(instance, { phase: "stop", client });
+		instance.finalOutput = "";
+		const meta = { ...instance.meta, status: "recovered" as const, lastError, unread: false, resultSuppressed: true as const };
+		instance.meta = this.persistMeta(instance, this.requireLease(instance), meta);
+		this.emit();
+	}
+
 	saveAbortedRun(
 		instance: Instance,
 		status: "awaiting_decision" | "recovered",
 		lastError: string,
 		stoppedClient?: RpcSubprocess,
 	): void {
-		if (this.pendingAborts.get(instance)?.phase !== "running") throw new Error("No active subagent abort to finalize.");
+		const phase = this.pendingAborts.get(instance)?.phase;
+		if (phase !== "running" && phase !== "stop") throw new Error("No active subagent abort to finalize.");
 		// Freeze both the retry payload and timing before I/O. No result is
 		// deliverable in memory now, even if the writer journal or barrier fails.
-		const meta = this.stampMeta({ ...instance.meta, status, lastError, unread: false, resultSuppressed: true });
+		const meta = this.stampMeta({ ...instance.meta, status, lastError, unread: false, resultSuppressed: true, abortConfirmed: true });
 		finishRunTiming(meta);
 		instance.meta = meta;
 		instance.finalOutput = "";
@@ -424,9 +465,22 @@ export class InstancePool {
 
 	retryAbortedRun(instance: Instance): boolean {
 		const pending = this.pendingAborts.get(instance);
-		if (!pending) return instance.meta.resultSuppressed === true && !instance.starting;
+		if (!pending) return instance.meta.abortConfirmed === true && !instance.starting;
 		if (pending.phase === "intent" || pending.phase === "running") return false;
 		this.requireLease(instance);
+		if (pending.phase === "stop") {
+			const client = pending.client;
+			const attached = this.processFor(instance);
+			if (attached && attached !== client) throw new Error("Cannot retry abort on a different writer.");
+			if (!client.hasConfirmedExit()) {
+				const error = client.killSync();
+				if (error) throw error;
+				if (!client.hasConfirmedExit()) throw new Error("Subagent writer stop is still unconfirmed.");
+			}
+			// From this point only writer-journal and terminal metadata writes may need a retry.
+			this.saveAbortedRun(instance, "recovered", "Run interrupted; its process was confirmed stopped.", attached);
+			return true;
+		}
 		if (pending.phase === "startup") {
 			if (!pending.stopped) {
 				const error = pending.client.killSync();
@@ -455,6 +509,14 @@ export class InstancePool {
 		instance.displayItems = [];
 		instance.usage = emptyUsage();
 		instance.finalOutput = "";
+		this.emit();
+	}
+
+	/** Make a result visible to check/keep only after its terminal metadata has been written. */
+	finishDelivery(instance: Instance, meta: InstanceMeta, output: string): void {
+		this.assertAbortSettled(instance);
+		instance.meta = this.persistMeta(instance, this.requireLease(instance), meta);
+		instance.finalOutput = output;
 		this.emit();
 	}
 
@@ -498,9 +560,23 @@ export class InstancePool {
 		}
 	}
 
+	/** A retired pool must not release a lease while a drop barrier is pending. */
+	private dropStorageInFlight(instance: Instance): boolean {
+		return this.dropping.has(instance) || this.recoveringDrops.has(canonicalId(instance.meta.id));
+	}
+
 	private async dropOwned(instance: Instance, lease: InstanceLease): Promise<boolean> {
 		const { id } = instance.meta;
+		const recovery = this.recoveringDrops.get(canonicalId(id));
+		if (recovery) await recovery;
 		if (this.closed) return false;
+		const storage = new DropStorage();
+		try { return await this.dropWithStorage(instance, lease, storage); }
+		finally { await storage.close(); }
+	}
+
+	private async dropWithStorage(instance: Instance, lease: InstanceLease, storage: DropStorage): Promise<boolean> {
+		const { id } = instance.meta;
 		const leaseDir = instanceLeaseDir(this.sessionKey, id);
 		let drop = this.deleting.get(instance);
 		if (!drop) {
@@ -523,7 +599,8 @@ export class InstancePool {
 			instance.client = undefined;
 			this.guardedClients.delete(instance);
 
-			drop = prepareDrop(instance.dir, leaseDir);
+			drop = await prepareDrop(instance.dir, leaseDir, storage);
+			if (this.closed || this.get(id) !== instance) return false;
 			lease.assertDirectory(instance.dir);
 			try { retireDrop(instance.dir, drop, leaseDir); }
 			catch (error) {
@@ -537,8 +614,9 @@ export class InstancePool {
 		}
 		try {
 			lease.assertHeld();
-			finishDrop(drop, leaseDir);
-			this.release(instance, lease);
+			await finishDrop(instance.dir, drop, leaseDir, storage);
+			await storage.close();
+			this.release(instance, lease, true);
 		} catch (error) {
 			instance.meta.status = "recovered";
 			instance.meta.lastError = `Failed to finish dropping instance: ${String(error)}`;
@@ -551,17 +629,39 @@ export class InstancePool {
 		return true;
 	}
 
-	private recoverRetiredDrop(drop: NonNullable<ReturnType<typeof retiredDrop>>): void {
-		const leaseDir = instanceLeaseDir(this.sessionKey, drop.key);
-		const claim = claimInstanceLease(leaseDir);
-		if ("foreignOwner" in claim) return;
-		try {
-			claim.lease.assertHeld();
-			finishDrop(drop, leaseDir);
-		} finally {
-			claim.lease.release();
-		}
-		this.removeEmptySessionDir(path.dirname(drop.retired));
+	private recoverRetiredDrop(group: DropRecovery): void {
+		const { key } = group;
+		const existing = this.instances.get(key);
+		if (this.recoveringDrops.has(key) || (existing && this.dropping.has(existing))) return;
+		const pending = Promise.resolve().then(async () => {
+			if (this.closed) return;
+			const leaseDir = instanceLeaseDir(this.sessionKey, key);
+			const instance = this.instances.get(key);
+			const borrowed = instance && this.leases.get(instance);
+			const claim = borrowed ? { lease: borrowed } : claimInstanceLease(leaseDir);
+			if ("foreignOwner" in claim) return;
+			const storage = new DropStorage();
+			try {
+				const dir = this.directoryFor(key);
+				for (const drop of group.retired) {
+					try {
+						claim.lease.assertHeld();
+						await finishDrop(dir, drop, leaseDir, storage);
+					} catch { /* Leave unproven or incomplete drops untouched. */ }
+				}
+				for (const nonce of group.drained) {
+					try {
+						claim.lease.assertHeld();
+						await reapOrphanDrop(dir, nonce, leaseDir, storage);
+					} catch { /* Retry only under a lease on the next scan. */ }
+				}
+				this.removeEmptySessionDir(path.dirname(dir));
+			} finally {
+				try { await storage.close(); }
+				finally { if (!borrowed) claim.lease.release(); }
+			}
+		}).catch(() => { /* Recovery is best effort. */ }).finally(() => { this.recoveringDrops.delete(key); });
+		this.recoveringDrops.set(key, pending);
 	}
 
 	private removeEmptySessionDir(parent: string): void {
@@ -585,11 +685,16 @@ export class InstancePool {
 		return dropped;
 	}
 
-	private release(instance: Instance, lease: InstanceLease): void {
+	private release(instance: Instance, lease: InstanceLease, dropCompleted = false): void {
+		// A reaper must not publish release across an await while the storage
+		// transaction still depends on this lease, even if the writer stopped.
+		if (!dropCompleted && this.dropStorageInFlight(instance)) throw new Error("Subagent drop still holds its lease.");
 		lease.release();
 		this.leases.delete(instance);
 		this.guardedClients.delete(instance);
-		this.deleting.delete(instance);
+		// Only a dropped incarnation loses its projection on lease release.
+		// Ordinary retirement can hand the same unread mailbox to a new pool.
+		if (this.deleting.delete(instance)) forgetRecoveryReminderProjection(this.sessionKey, instance.meta.sessionId);
 	}
 
 	/** Revoke foreground writes and native launch permission before returning. */
@@ -625,10 +730,12 @@ export class InstancePool {
 	async reapInBackground(): Promise<boolean> {
 		for (const [instance, lease] of this.leases) {
 			if (this.finalizingExit) return false;
+			if (this.dropStorageInFlight(instance)) continue;
 			try {
 				const client = this.guardedClients.get(instance) ?? instance.client;
 				await client?.stopAndConfirm();
 				if (this.finalizingExit) return false;
+				if (this.dropStorageInFlight(instance) || this.leases.get(instance) !== lease) continue;
 				this.finishRetiredLease(instance, lease, client);
 				reportRetiredLeaseRelease(this.sessionKey, instance.meta);
 			} catch { /* Do not publish a stopped writer on an unconfirmed exit. */ }
@@ -640,6 +747,7 @@ export class InstancePool {
 	reapBeforeExit(): void {
 		this.finalizingExit = true;
 		for (const [instance, lease] of this.leases) {
+			if (this.dropStorageInFlight(instance)) continue;
 			try {
 				const client = this.guardedClients.get(instance) ?? instance.client;
 				if (!client?.killSync()) this.finishRetiredLease(instance, lease, client);
@@ -659,20 +767,35 @@ export class InstancePool {
 	}
 
 	/** A retired writer releases one exact incarnation, not the whole directory tree. */
-	recoverReleasedInstance(id: string, childSessionId: string): Instance | undefined {
-		if (this.closed) return undefined;
+	recoverReleasedInstance(release: ReleasedRetiredLease): ReleasedInstanceRecovery {
+		if (this.closed || release.sessionKey !== this.sessionKey) return { state: "done" };
+		const { instanceId: id, childSessionId, mailbox } = release;
+		const matches = (meta: InstanceMeta) => meta.id === id && meta.sessionId === childSessionId;
+		const result = (instance: Instance): ReleasedInstanceRecovery => {
+			const { meta } = instance;
+			const currentMailbox = recoveryMailbox(meta);
+			if ((mailbox !== undefined && currentMailbox !== mailbox) || !meta.unread || meta.readMailbox === currentMailbox) {
+				return { state: "done" };
+			}
+			const ownership = this.ownershipState(instance);
+			if (ownership === "retry") return { state: "retry" };
+			return ownership === "owned" ? { state: "owned", instance } : { state: "done" };
+		};
 		const existing = this.instances.get(canonicalId(id));
-		if (existing && (existing.meta.id !== id || existing.meta.sessionId !== childSessionId)) return undefined;
-		// An explicit check/list may have acquired the lease before this notification.
-		if (existing && !existing.foreignOwner) return existing;
+		if (existing && !matches(existing.meta)) return { state: "done" };
+		// A check/list may have acquired the lease before this notification.
+		if (existing && !existing.foreignOwner) return result(existing);
 		try {
 			const dir = this.directoryFor(id);
 			const meta = readMeta(dir);
-			if (!meta || meta.id !== id || meta.sessionId !== childSessionId) return undefined;
+			if (!meta || !matches(meta) || (mailbox !== undefined && recoveryMailbox(meta) !== mailbox)) {
+				return { state: "done" };
+			}
 			const instance = this.load(dir, meta, existing);
-			if (instance) this.emit();
-			return instance;
-		} catch { return undefined; /* Leave an inaccessible entry untouched. */ }
+			if (!instance) return { state: "done" };
+			this.emit();
+			return result(instance);
+		} catch { return { state: "retry" }; }
 	}
 
 	/** Explicit lists discover external creations/replacements. Passive UI lists remain in-memory. */
@@ -697,11 +820,6 @@ export class InstancePool {
 		let changed = false;
 		for (const entry of entries) {
 			if (!entry.isDirectory()) continue;
-			const drop = retiredDrop(parent, entry.name);
-			if (drop) {
-				try { this.recoverRetiredDrop(drop); } catch { /* Leave unproven or incomplete drops untouched. */ }
-				continue;
-			}
 			if (!SAFE_ID.test(entry.name)) continue;
 			seen.add(entry.name);
 			const existing = this.instances.get(entry.name);
@@ -728,6 +846,10 @@ export class InstancePool {
 				this.instances.delete(key);
 				changed = true;
 			}
+		}
+		const leaseParent = path.dirname(instanceLeaseDir(this.sessionKey, "_"));
+		for (const group of discoverDrops(parent, leaseParent, entries.filter(entry => entry.isDirectory()).map(entry => entry.name))) {
+			this.recoverRetiredDrop(group);
 		}
 		if (changed || recovered.length) this.emit();
 		return recovered;
@@ -793,9 +915,11 @@ export class InstancePool {
 			return `Subagent instance "${id}" is read-only: the lease belongs to PID ${owner.pid} on ${owner.host}.`;
 		}
 		let writer = owner.writerPid === undefined ? "the RPC writer (PID unknown)" : `RPC writer PID ${owner.writerPid}`;
-		if (owner.writerKind === "windows-job") {
+		if (owner.writerKind === "windows-job" || owner.writerKind === "posix-supervisor") {
 			const supervisor = owner.writerPid === undefined ? "supervisor PID unknown" : `supervisor PID ${owner.writerPid}`;
-			writer = `the Windows RPC writer job (${supervisor})`;
+			writer = owner.writerKind === "windows-job"
+				? `the Windows RPC writer job (${supervisor})`
+				: `the POSIX RPC writer tree (${supervisor})`;
 		}
 		return `Subagent instance "${id}" is read-only: ${writer} from previous owner PID ${owner.pid} was not confirmed stopped.`;
 	}

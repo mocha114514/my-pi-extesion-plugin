@@ -1,13 +1,14 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { publishDurable, renameCacheEntry, syncCacheDirectories } from "./durable-storage.ts";
+import { DropStorage, finishRecordBarrier, renameCacheEntry } from "./durable-storage.ts";
 
-// V1 tombstones have only a birthtime-based proof, which may actually be ctime.
-// Never authorize removal of one with the stronger V2 recovery rules.
-const DROP_NAME = /^\.drop-([a-z0-9_-]+)\.([a-f0-9-]{36})$/;
+const LEGACY_DROP = /^\.drop-([a-z0-9_-]+)\.([a-f0-9-]{36})$/;
+const SHORT_DROP = /^\.drop\.([a-f0-9]{64})\.([a-f0-9-]{36})$/;
+const KEY = /^[a-z0-9_-]+$/;
 const ANCHOR = ".drop-anchor";
 const NONCE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const DRAINED = /^\.drop-proof-([a-f0-9-]{36})\.drained$/;
 
 interface Anchor {
 	version: 2;
@@ -16,14 +17,59 @@ interface Anchor {
 	ino: string;
 }
 
-interface Drop {
+interface Witness {
+	stat: fs.BigIntStats;
+	record: Anchor;
+}
+
+export interface Drop {
 	retired: string;
 	nonce: string;
 }
 
-export function retiredDrop(parent: string, name: string): (Drop & { key: string }) | undefined {
-	const match = DROP_NAME.exec(name);
-	if (match && NONCE.test(match[2])) return { retired: path.join(parent, name), key: match[1], nonce: match[2] };
+export interface DropRecovery {
+	key: string;
+	retired: Drop[];
+	drained: string[];
+}
+
+function keyDigest(key: string): string {
+	return createHash("sha256").update(key).digest("hex");
+}
+
+function shortDrop(key: string, nonce: string): string {
+	return `.drop.${keyDigest(key)}.${nonce}`;
+}
+
+/** Index the lease keys once. Neither the digest nor a directory name is deletion authority. */
+export function discoverDrops(parent: string, leaseParent: string, names: string[]): DropRecovery[] {
+	const groups = new Map<string, DropRecovery>();
+	const keys = new Map<string, string | null>();
+	let leases: fs.Dirent[];
+	try { leases = fs.readdirSync(leaseParent, { withFileTypes: true }); }
+	catch { return []; }
+	for (const lease of leases) {
+		if (!lease.isDirectory() || !KEY.test(lease.name)) continue;
+		const key = lease.name;
+		const digest = keyDigest(key);
+		keys.set(digest, keys.has(digest) ? null : key);
+		const group: DropRecovery = { key, retired: [], drained: [] };
+		groups.set(key, group);
+		try {
+			for (const name of fs.readdirSync(path.join(leaseParent, key))) {
+				const match = DRAINED.exec(name);
+				if (match && NONCE.test(match[1])) group.drained.push(match[1]);
+			}
+		} catch { /* Inaccessible lease directories are not proof of an orphan. */ }
+	}
+	for (const name of names) {
+		const short = SHORT_DROP.exec(name);
+		const match = short ?? LEGACY_DROP.exec(name);
+		if (!match || !NONCE.test(match[2])) continue;
+		const key = short ? keys.get(match[1]) : match[1];
+		if (key) groups.get(key)?.retired.push({ retired: path.join(parent, name), nonce: match[2] });
+	}
+	return [...groups.values()].filter(group => group.retired.length || group.drained.length);
 }
 
 function entry(file: string): fs.BigIntStats | undefined {
@@ -34,17 +80,23 @@ function isAnchorName(name: string): boolean {
 	return (process.platform === "win32" ? name.toLowerCase() : name) === ANCHOR;
 }
 
-function readAnchor(file: string): { stat: fs.BigIntStats; record: Anchor } | undefined {
+function readAnchor(file: string): Witness | undefined {
 	const stat = entry(file);
 	if (!stat) return undefined;
 	if (!stat.isFile() || stat.ino <= 0n) throw new Error(`Invalid subagent drop anchor: ${file}`);
 	const record: Anchor | null = JSON.parse(fs.readFileSync(file, "utf8"));
-	if (record?.version !== 2 || !NONCE.test(record.nonce) ||
+	// V1 proofs cannot authorize deletion; their birthtime may actually be ctime.
+	if (record?.version !== 2 || typeof record.nonce !== "string" || !NONCE.test(record.nonce) ||
 		typeof record.dev !== "string" || !/^\d+$/.test(record.dev) ||
 		typeof record.ino !== "string" || !/^[1-9]\d*$/.test(record.ino)) {
 		throw new Error(`Invalid subagent drop anchor: ${file}`);
 	}
 	return { stat, record };
+}
+
+function sameWitness(a: Witness | undefined, b: Witness): boolean {
+	return a?.stat.dev === b.stat.dev && a.stat.ino === b.stat.ino && a.record.nonce === b.record.nonce &&
+		a.record.dev === b.record.dev && a.record.ino === b.record.ino;
 }
 
 function identityMatches(root: fs.BigIntStats | undefined, record: Anchor): boolean {
@@ -59,21 +111,20 @@ function proofName(leaseDir: string, nonce: string): string {
 	return path.join(leaseDir, `.drop-proof-${nonce}`);
 }
 
-function isAnchored(dir: string, proof: NonNullable<ReturnType<typeof readAnchor>>): boolean {
-	if (!rootMatches(dir, proof.record)) return false;
-	const anchor = readAnchor(path.join(dir, ANCHOR));
-	return anchor?.record.nonce === proof.record.nonce && anchor.stat.dev === proof.stat.dev && anchor.stat.ino === proof.stat.ino;
+function isAnchored(dir: string, proof: Witness): boolean {
+	return rootMatches(dir, proof.record) && sameWitness(readAnchor(path.join(dir, ANCHOR)), proof);
 }
 
 /** Establish a durable hard-link witness outside the directory before retiring it. */
-export function prepareDrop(dir: string, leaseDir: string): Drop {
+export async function prepareDrop(dir: string, leaseDir: string, storage: DropStorage): Promise<Drop> {
 	const root = entry(dir);
 	if (!root?.isDirectory() || root.ino <= 0n) throw new Error(`Cannot establish subagent drop identity: ${dir}`);
 	const marker = path.join(dir, ANCHOR);
 	let anchor = readAnchor(marker);
+	const retry = anchor !== undefined;
 	if (!anchor) {
 		const record: Anchor = { version: 2, nonce: randomUUID(), dev: String(root.dev), ino: String(root.ino) };
-		publishDurable(marker, JSON.stringify(record));
+		await storage.publishAnchor(marker, JSON.stringify(record));
 		anchor = readAnchor(marker);
 	}
 	if (!anchor || !rootMatches(dir, anchor.record)) throw new Error(`Subagent drop directory changed: ${dir}`);
@@ -82,10 +133,14 @@ export function prepareDrop(dir: string, leaseDir: string): Drop {
 	if (!entry(proofPath)) fs.linkSync(marker, proofPath);
 	const proof = readAnchor(proofPath);
 	if (proof?.record.nonce !== nonce || !isAnchored(dir, proof)) throw new Error(`No matching subagent drop anchor: ${dir}`);
-	// A previous attempt may have published the marker but failed its barrier.
-	syncCacheDirectories(dir);
-	syncCacheDirectories(leaseDir);
-	return { retired: path.join(path.dirname(dir), `.drop-${path.basename(dir)}.${nonce}`), nonce };
+	await storage.sync(dir, leaseDir);
+	if (retry) {
+		// A previous attempt can have published the marker without completing
+		// F_FULLFSYNC. A directory-only barrier cannot repair that on Darwin.
+		if (!isAnchored(dir, proof)) throw new Error(`Subagent drop anchor changed: ${dir}`);
+		finishRecordBarrier(marker);
+	}
+	return { retired: path.join(path.dirname(dir), shortDrop(path.basename(dir), nonce)), nonce };
 }
 
 export function retireDrop(dir: string, drop: Drop, leaseDir: string): void {
@@ -93,67 +148,93 @@ export function retireDrop(dir: string, drop: Drop, leaseDir: string): void {
 	if (proof?.record.nonce !== drop.nonce || !isAnchored(dir, proof) || entry(drop.retired)) {
 		throw new Error(`Subagent drop paths changed before retirement: ${dir}`);
 	}
+	// Keep the native write-through move of the live name synchronous. Unlike
+	// the private/nonce-specific moves, it must not outlive its lease owner.
 	renameCacheEntry(dir, drop.retired);
 }
 
+function legacyDropExists(parent: string, key: string, nonce: string): boolean {
+	try { return entry(path.join(parent, `.drop-${key}.${nonce}`)) !== undefined; }
+	catch (error) {
+		// A legal live key can be longer than the old tombstone format allowed.
+		if ((error as NodeJS.ErrnoException).code === "ENAMETOOLONG") return false;
+		throw error;
+	}
+}
+
+/** A drained proof without either tombstone is useful only until the parent is durable. */
+export async function reapOrphanDrop(dir: string, nonce: string, leaseDir: string, storage: DropStorage): Promise<void> {
+	const parent = path.dirname(dir);
+	const key = path.basename(dir);
+	const done = `${proofName(leaseDir, nonce)}.drained`;
+	const proof = readAnchor(done);
+	if (proof?.record.nonce !== nonce || proof.stat.nlink !== 1n) return;
+	const tombstonesAbsent = () => !entry(path.join(parent, shortDrop(key, nonce))) && !legacyDropExists(parent, key, nonce);
+	if (!tombstonesAbsent() || rootMatches(dir, proof.record)) return;
+	await storage.syncSurviving(parent);
+	const current = readAnchor(done);
+	if (current?.stat.nlink === 1n && sameWitness(current, proof) && tombstonesAbsent() && !rootMatches(dir, proof.record)) {
+		fs.unlinkSync(done);
+	}
+}
+
 /** Only remove payload while both links still identify this exact incarnation. */
-export function finishDrop(drop: Drop, leaseDir: string): void {
+export async function finishDrop(dir: string, drop: Drop, leaseDir: string, storage: DropStorage): Promise<void> {
 	const { retired, nonce } = drop;
 	const pending = proofName(leaseDir, nonce);
 	const done = `${pending}.drained`;
 	const drained = readAnchor(done);
 	const proof = drained ?? readAnchor(pending);
 	const parent = path.dirname(retired);
-	if (entry(retired)) {
-		if (proof?.record.nonce !== nonce) throw new Error(`No matching proof for retired subagent directory: ${retired}`);
-		if (!drained) {
-			// Make the retirement durable before deleting anything. Otherwise a crash
-			// could put a partially removed payload back at the live name.
-			syncCacheDirectories(parent);
-			if (!isAnchored(retired, proof)) throw new Error(`Retired subagent directory lost its anchor: ${retired}`);
-			for (const name of fs.readdirSync(retired)) {
-				if (isAnchorName(name)) continue;
-				if (!isAnchored(retired, proof)) throw new Error(`Retired subagent directory changed during cleanup: ${retired}`);
-				fs.rmSync(path.join(retired, name), { recursive: true, force: true });
-			}
-			syncCacheDirectories(retired);
-			renameCacheEntry(pending, done);
+	if (!entry(retired)) return reapOrphanDrop(dir, nonce, leaseDir, storage);
+	if (proof?.record.nonce !== nonce) throw new Error(`No matching proof for retired subagent directory: ${retired}`);
+	if (!drained) {
+		// Make the retirement durable before deleting anything. Otherwise a crash
+		// could put a partially removed payload back at the live name.
+		await storage.sync(parent);
+		if (!sameWitness(readAnchor(pending), proof) || !isAnchored(retired, proof)) {
+			throw new Error(`Retired subagent directory lost its anchor: ${retired}`);
 		}
+		for (const name of fs.readdirSync(retired)) {
+			if (isAnchorName(name)) continue;
+			if (!isAnchored(retired, proof)) throw new Error(`Retired subagent directory changed during cleanup: ${retired}`);
+			fs.rmSync(path.join(retired, name), { recursive: true, force: true });
+		}
+		await storage.drain(retired, pending, done);
+	} else {
 		// Sync the terminal state before consuming the last witness in the payload.
-		syncCacheDirectories(leaseDir);
-		if (isAnchored(retired, proof)) {
-			const fd = fs.openSync(retired, "r");
-			try {
-				// Pin the directory ID until after the final empty-only rmdir. A
-				// replacement cannot recycle it after we consume the marker.
-				if (!identityMatches(fs.fstatSync(fd, { bigint: true }), proof.record) || !isAnchored(retired, proof)) {
-					throw new Error(`Drained subagent directory changed: ${retired}`);
-				}
-				const entries = fs.readdirSync(retired);
-				if (entries.length !== 1 || !isAnchorName(entries[0])) {
-					throw new Error(`Drained subagent directory acquired new contents: ${retired}`);
-				}
-				const marker = path.join(retired, ANCHOR);
-				fs.unlinkSync(marker);
-				if (rootMatches(retired, proof.record)) {
-					try { fs.rmdirSync(retired); }
-					catch (error) {
-						// Most rmdir failures are retryable. Restore the link only
-						// while the original, pinned directory still owns the name.
-						if (rootMatches(retired, proof.record)) {
-							try { fs.linkSync(done, marker); } catch { /* Preserve an unproven shell instead. */ }
-						}
-						throw error;
+		await storage.sync(leaseDir);
+	}
+	if (!sameWitness(readAnchor(done), proof)) throw new Error(`Drained subagent drop proof changed: ${done}`);
+	if (isAnchored(retired, proof)) {
+		const fd = fs.openSync(retired, "r");
+		try {
+			// Pin the directory ID until after the final empty-only rmdir. A
+			// replacement cannot recycle it after we consume the marker.
+			if (!identityMatches(fs.fstatSync(fd, { bigint: true }), proof.record) || !isAnchored(retired, proof)) {
+				throw new Error(`Drained subagent directory changed: ${retired}`);
+			}
+			const entries = fs.readdirSync(retired);
+			if (entries.length !== 1 || !isAnchorName(entries[0])) {
+				throw new Error(`Drained subagent directory acquired new contents: ${retired}`);
+			}
+			const marker = path.join(retired, ANCHOR);
+			fs.unlinkSync(marker);
+			if (rootMatches(retired, proof.record)) {
+				try { fs.rmdirSync(retired); }
+				catch (error) {
+					// Restore the link only while the pinned directory still owns the name.
+					if (rootMatches(retired, proof.record)) {
+						try { fs.linkSync(done, marker); } catch { /* Preserve an unproven shell instead. */ }
 					}
+					throw error;
 				}
-			} finally { fs.closeSync(fd); }
-		}
-		// If interrupted between unlink and rmdir, the payload is already durably
-		// gone. Leave any now-unprovable shell/replacement untouched. Its nonce
-		// path cannot obstruct a new instance or a subsequent drop of the same ID.
+			}
+		} finally { fs.closeSync(fd); }
 	}
-	if (proof) {
-		syncCacheDirectories(parent, true);
-		fs.unlinkSync(drained || entry(done) ? done : pending);
-	}
+	// If interrupted between unlink and rmdir, any unprovable shell/replacement
+	// stays untouched. A second link means the witness is still in use elsewhere.
+	await storage.syncSurviving(parent);
+	const current = readAnchor(done);
+	if (current?.stat.nlink === 1n && sameWitness(current, proof) && !rootMatches(dir, proof.record)) fs.unlinkSync(done);
 }

@@ -48,7 +48,7 @@ export function commitDispatch(pool: InstancePool, instance: Instance, next: Ins
 	}
 	recoverDispatch(instance.dir, previous);
 	const dispatchId = randomUUID();
-	const committed = { ...next, dispatchId, resultSuppressed: undefined };
+	const committed = { ...next, dispatchId, resultSuppressed: undefined, abortConfirmed: undefined };
 	const journal = path.join(instance.dir, JOURNAL);
 	const staging = path.join(instance.dir, `.dispatch-stage-${dispatchId}`);
 	fs.mkdirSync(staging);

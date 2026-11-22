@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { hostname } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, toNamespacedPath } from "node:path";
+import { comparePosixLeaseIdentity, getPosixLeaseIdentity, type PosixLeaseIdentity } from "./posix-lease-identity.ts";
 import { recoverPosixProcessTree, syncPosixDirectory, type PosixProcessTree } from "./posix-process-supervisor.ts";
 import { getSelfStartId, readProcessStartId } from "./process-reaper.ts";
 import { getWindowsBootId, isPriorWindowsBoot, recoverWindowsProcessTree, type WindowsProcessTree } from "./windows-process-job.ts";
@@ -15,6 +16,7 @@ interface Owner extends ProcessIdentity {
 	host: string;
 	token: string;
 	windowsBootId?: string;
+	posixIdentity?: PosixLeaseIdentity;
 }
 
 type WriterTree = WindowsProcessTree | PosixProcessTree;
@@ -145,6 +147,9 @@ function mark(file: string): void {
 	try { fs.closeSync(fd); } catch { /* Do not report a published release as retryable. */ }
 }
 
+/** A verified ownership mismatch, as distinct from inability to read the evidence. */
+export class LeaseLostError extends Error {}
+
 export class InstanceLease {
 	private readonly slot: string;
 	private readonly owner: Owner;
@@ -163,15 +168,19 @@ export class InstanceLease {
 
 	assertDirectory(dir: string): void {
 		this.assertHeld();
-		if (readOwner(join(dir, "owner.lock"))?.token !== this.owner.token) {
-			throw new Error(`Subagent instance directory no longer belongs to this lease: ${dir}`);
+		const bound = readOwner(join(dir, "owner.lock"));
+		if (!bound) throw new Error(`Cannot verify the instance directory binding: ${dir}`);
+		if (bound.token !== this.owner.token) {
+			throw new LeaseLostError(`Subagent instance directory no longer belongs to this lease: ${dir}`);
 		}
 	}
 
 	assertHeld(): void {
-		if (readOwner(this.slot)?.token !== this.owner.token || hasMarker(`${this.slot}.released`)) {
-			throw new Error("Subagent instance lease is no longer held by this pool.");
+		const owner = readOwner(this.slot);
+		if ((owner && owner.token !== this.owner.token) || hasMarker(`${this.slot}.released`)) {
+			throw new LeaseLostError("Subagent instance lease is no longer held by this pool.");
 		}
+		if (!owner) throw new Error(`Cannot verify the subagent lease record: ${this.slot}`);
 	}
 
 	release(): void {
@@ -281,6 +290,7 @@ export function claimInstanceLease(dir: string): LeaseClaim {
 /** Publish complete, non-replaceable election slots; the floor fences delayed contenders. */
 function elect(dir: string, sealLegacy: boolean): LeaseClaim {
 	const floorFile = join(dir, ".floor");
+	let posixIdentity: PosixLeaseIdentity | undefined;
 	for (;;) {
 		const floor = readFloor(floorFile);
 		let generation = floor;
@@ -299,11 +309,16 @@ function elect(dir: string, sealLegacy: boolean): LeaseClaim {
 		if (!previous && floor > 0) throw new Error(`Missing subagent lease floor slot: ${dir}`);
 		if (previous && !hasMarker(`${previous.slot}.released`)) {
 			const { pid, host } = previous.owner;
-			// A different kernel lifetime rules out both the owner and every
-			// writer, even if the old PID has been reused or a receipt was lost.
-			// Legacy records and failed probes still require the usual OS evidence.
-			if (!(host === localHost && isPriorWindowsBoot(previous.owner.windowsBootId))) {
-				if (host !== localHost || !processProvenDead(previous.owner)) {
+			const posixBoot = previous.owner.posixIdentity === undefined ? undefined :
+				comparePosixLeaseIdentity(previous.owner.posixIdentity, posixIdentity ??= getPosixLeaseIdentity());
+			const priorBoot = posixBoot === "prior-boot" ||
+				(posixBoot === undefined && host === localHost && isPriorWindowsBoot(previous.owner.windowsBootId));
+			// A verified prior boot rules out both the owner and every writer.
+			// Otherwise only a matching POSIX PID view, or the legacy rule for
+			// records without POSIX evidence, permits local process/receipt checks.
+			if (!priorBoot) {
+				const local = posixBoot === undefined ? host === localHost : posixBoot === "same-boot";
+				if (!local || !processProvenDead(previous.owner)) {
 					if (readFloor(floorFile) !== floor) continue;
 					return { foreignOwner: { pid, host } };
 				}
@@ -325,8 +340,10 @@ function elect(dir: string, sealLegacy: boolean): LeaseClaim {
 			startId: getSelfStartId(),
 			token: randomUUID(),
 			windowsBootId: sealLegacy ? undefined : getWindowsBootId(),
+			posixIdentity: sealLegacy ? undefined : (posixIdentity ??= getPosixLeaseIdentity()),
 		};
-		const staging = fs.mkdtempSync(join(dir, `.claim-${generation}-`));
+		// On Windows mkdtemp's suffix can exceed MAX_PATH even for a legal instance key.
+		const staging = fs.mkdtempSync(toNamespacedPath(join(dir, `.claim-${generation}-`)));
 		try {
 			fs.writeFileSync(join(staging, "owner.json"), JSON.stringify(candidate), { flag: "wx", mode: 0o600 });
 			// Neither Windows nor POSIX can replace a populated directory by rename.

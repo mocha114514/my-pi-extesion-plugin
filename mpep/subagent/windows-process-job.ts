@@ -297,12 +297,22 @@ function nativeOptions(receipt?: string) {
 	return { ...options, env: { ...process.env, MPEP_WINDOWS_JOB_SOURCE: native, MPEP_WINDOWS_JOB_RECEIPT: receipt } };
 }
 
-let bootId: string | undefined;
-let retryBootProbeAt = 0;
+interface BootProbeState {
+	bootId?: string;
+	retryAt: number;
+	probing?: boolean;
+}
+
+// Extension reloads can instantiate this module again in the same Node host.
+const bootProbeKey = Symbol.for("mpep.subagent.windows-boot-probe.v1");
+const bootProbeHost = globalThis as typeof globalThis & { [bootProbeKey]?: BootProbeState };
 const bootProbeBackoffMs = 30_000;
 
 export function getWindowsBootId(): string | undefined {
-	if (process.platform !== "win32" || bootId || performance.now() < retryBootProbeAt) return bootId;
+	if (process.platform !== "win32") return undefined;
+	const state = bootProbeHost[bootProbeKey] ??= { retryAt: 0 };
+	if (state.bootId || state.probing || performance.now() < state.retryAt) return state.bootId;
+	state.probing = true;
 	try {
 		// PID 4 is the kernel's System process; its creation record survives sleep,
 		// hibernation and wall-clock corrections. Never compare time minus uptime.
@@ -322,15 +332,15 @@ export function getWindowsBootId(): string | undefined {
 		if (result.length !== 2 || !machine || !tokenPattern.test(machine) || machine === "00000000-0000-0000-0000-000000000000") return;
 		const machineHash = createHash("sha256").update(machine).digest("hex");
 		const candidate = `win-system-v1:${machineHash}:${creationTime}`;
-		if (bootIdPattern.test(candidate)) bootId = candidate;
+		if (bootIdPattern.test(candidate)) state.bootId = candidate;
 	} catch {
 		// Unsupported or unavailable evidence must not authorize cross-boot recovery.
 	} finally {
-		// A failing WMI service (or malformed response) is shared by all lease
-		// elections. Measure from completion so a timeout cannot consume its own backoff.
-		if (!bootId) retryBootProbeAt = performance.now() + bootProbeBackoffMs;
+		// Measure from completion so a timeout cannot consume its own backoff.
+		if (!state.bootId) state.retryAt = performance.now() + bootProbeBackoffMs;
+		state.probing = false;
 	}
-	return bootId;
+	return state.bootId;
 }
 
 /** Only a different kernel lifetime from the same Windows installation is proof. */

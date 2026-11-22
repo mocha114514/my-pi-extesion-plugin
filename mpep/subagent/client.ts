@@ -577,8 +577,9 @@ export class RpcSubprocess {
 		});
 	}
 
+	/** A supervising caller must not mistake a rejected RPC command for a successful abort. */
 	abort(): Promise<unknown> {
-		return this.send({ type: "abort" }).catch(() => undefined);
+		return this.send({ type: "abort" });
 	}
 
 	/** Live session state (isStreaming/isCompacting/pendingMessageCount).
@@ -599,7 +600,7 @@ export class RpcSubprocess {
 		if (!this.stopping) {
 			const reaper = this.reaper;
 			reaper?.capture();
-			if (process.platform !== "win32" && this.alive) void this.abort();
+			if (process.platform !== "win32" && this.alive) void this.abort().catch(() => undefined);
 			// Publish the operation before notifying exit listeners, which may
 			// themselves request teardown. A later stream close cannot cancel it.
 			this.stopping = Promise.resolve().then(() => reaper?.stop()).then(

@@ -29,13 +29,16 @@ import { registerSigintCleanup } from "../shared/sigint.ts";
 import { discoverAgents, seedPresets, type AgentConfig } from "./agents.ts";
 import { RpcPromptUnconfirmedError, RpcSubprocess, RpcTransportError } from "./client.ts";
 import { DELETE_APPROVAL_SUPERVISOR_PROMPT, DeleteApprovalBroker, registerDeleteApprovalTool } from "./delete-approvals.ts";
-import { emptyUsage, InstancePool, type Instance } from "./pool.ts";
+import { emptyUsage, InstancePool, type Instance, type InstanceMeta } from "./pool.ts";
+import { withDeliveryLease } from "./result-delivery.ts";
 import {
 	adoptLegacyPendingReaps,
 	adoptV1Retirements,
 	flushRetiredPoolsBeforeExit,
 	markRecoveryReminderProjected,
 	onRetiredLeaseRelease,
+	recoveryMailbox,
+	retryRetiredLeaseReleases,
 } from "./retired-pools.ts";
 import { canonicalId, ensureSubagentDirs, mainSessionKey } from "./paths.ts";
 import { buildSpawn, findHistory, resolveWorkingDirectory } from "./spawn-policy.ts";
@@ -72,7 +75,6 @@ function isSignalExitListener(fn: (...args: never[]) => void): boolean {
 }
 
 export default function (pi: ExtensionAPI): void {
-	if (!isPluginEnabled("subagent")) return;
 	// Pi shuts down the old runner first. Drain its legacy Set into async
 	// ownership before the old disposer can retry that Set synchronously.
 	adoptLegacyPendingReaps();
@@ -81,6 +83,8 @@ export default function (pi: ExtensionAPI): void {
 	} finally {
 		adoptV1Retirements();
 	}
+	// Disabling removes the UI and tools, not responsibility for old writers.
+	if (!isPluginEnabled("subagent")) return;
 
 	ensureSubagentDirs();
 	seedPresets();
@@ -120,12 +124,15 @@ export default function (pi: ExtensionAPI): void {
 			clearSessionNotices();
 			deleteApprovals.closeAll("Main session was replaced.");
 			const next = pool = new InstancePool(key);
-			stopObservingReleases = onRetiredLeaseRelease(key, ({ instanceId, childSessionId }) => {
-				if (closed || pool !== next || !ctx || sessionKey(ctx) !== key) return;
-				const recovered = next.recoverReleasedInstance(instanceId, childSessionId);
-				if (!closed && pool === next && recovered?.meta.unread && !recovered.foreignOwner) {
-					stageRecoveryReminder(recovered);
+			stopObservingReleases = onRetiredLeaseRelease(key, release => {
+				if (closed || pool !== next || !ctx || sessionKey(ctx) !== key) return "retry";
+				const recovered = next.recoverReleasedInstance(release);
+				if (recovered.state === "retry") return "retry";
+				if (recovered.state === "owned") {
+					if (closed || pool !== next) return "retry";
+					stageRecoveryReminder(recovered.instance);
 				}
+				return "done";
 			});
 		}
 		ctx = context;
@@ -195,48 +202,48 @@ export default function (pi: ExtensionAPI): void {
 	function runInBackground(instance: Instance, expectsOutput: boolean, task: string, currentPool: InstancePool): void {
 		const generation = generations.get(instance);
 		const client = instance.client;
-		const current = () => generations.get(instance) === generation && instance.client === client && currentPool.owns(instance);
+		const current = () => !closed && pool === currentPool && generations.get(instance) === generation &&
+			instance.client === client && !instance.abortInitiated;
+		const onDelayed = () => queueNotice(`Delivery for "${instance.meta.id}" is waiting for writable storage; it will retry without rerunning the task.`);
 		instance.runPromise = (async () => {
-			let output: string | undefined;
+			let output = "";
 			let problem: string | undefined;
 			try {
 				const outcome = await runPrompt(instance, task, undefined, undefined);
-				if (!current() || instance.abortInitiated) return;
-				output = await finalizeStructuredOutput(instance, expectsOutput, outcome);
+				const selected = await withDeliveryLease(currentPool, instance, current,
+					() => finalizeStructuredOutput(instance, expectsOutput, outcome), onDelayed);
+				if (!selected) return;
+				output = await selected.value;
 				if (!output.trim()) problem = "Run ended without producing any output (likely a provider failure).";
 			} catch (error) {
-				if (!current() || instance.abortInitiated) return;
-				// A provider error after submit_result must not discard the already validated delivery.
-				const submitted = expectsOutput ? readSubmittedOutput(instance) : undefined;
-				if (submitted !== undefined) output = JSON.stringify(submitted, null, 2);
+				const selected = await withDeliveryLease(currentPool, instance, current,
+					() => expectsOutput ? readSubmittedOutput(instance) : undefined, onDelayed);
+				if (!selected) return;
+				if (selected.value !== undefined) output = JSON.stringify(selected.value, null, 2);
 				else problem = error instanceof Error ? error.message : String(error);
 			}
-			if (!current() || instance.abortInitiated) return;
 
-			// Commit outside the run-error handler: a failed disk write is not a provider error
-			// and must not turn an available in-memory result into an empty recovery mailbox.
-			finishRunTiming(instance.meta);
-			instance.meta.unread = true;
-			instance.meta.lastError = problem;
-			if (output?.trim()) {
-				instance.finalOutput = output;
-				instance.meta.status = "awaiting_decision";
-				currentPool.writeResult(instance, output);
-			} else {
-				instance.meta.status = "recovered";
-			}
-			currentPool.saveMeta(instance);
+			const meta: InstanceMeta = {
+				...instance.meta,
+				status: output.trim() ? "awaiting_decision" : "recovered",
+				unread: true,
+				lastError: problem,
+			};
+			finishRunTiming(meta);
+			let resultWritten = false;
+			const committed = await withDeliveryLease(currentPool, instance, current, () => {
+				if (meta.status === "awaiting_decision" && !resultWritten) {
+					currentPool.writeResult(instance, output);
+					resultWritten = true;
+				}
+				currentPool.finishDelivery(instance, meta, output);
+			}, onDelayed, true);
+			if (!committed || !current()) return;
 			const summary = problem === undefined ? "has completed" : `was interrupted: ${truncate(problem, 200)}`;
 			queueNotice(`Subagent "${instance.meta.id}" (agent: ${instance.meta.agent}) ${summary}. ` +
 				`Call subagent_check({ instance: "${instance.meta.id}" }) for details before continuing or dropping it.`);
 		})().catch((error: unknown) => {
-			// This detached promise has no awaiting tool caller. Never retry the same failing
-			// persistence path here; leave the mailbox unread and report via a non-writing path.
-			if (!current() || instance.abortInitiated) return;
-			instance.meta.unread = true;
-			const message = error instanceof Error ? error.message : String(error);
-			queueNotice(`Subagent "${instance.meta.id}" could not finish saving its mailbox: ${truncate(message, 200)}. ` +
-				"Inspect it with subagent_check before reloading or dropping it.");
+			if (current()) queueNotice(`Subagent "${instance.meta.id}" could not deliver its mailbox: ${String(error)}`);
 		});
 	}
 
@@ -459,7 +466,7 @@ export default function (pi: ExtensionAPI): void {
 			const onAbort = () => {
 				done = true;
 				cleanup();
-				void client.abort();
+				void client.abort().catch(() => undefined);
 				client.kill();
 				reject(new Error("aborted by user"));
 			};
@@ -870,8 +877,8 @@ export default function (pi: ExtensionAPI): void {
 			if (!currentPool.abortInFlight(instance)) {
 				throw new Error(`Cannot finalize abort for "${instance.meta.id}": the original instance is no longer writable.`);
 			}
-			if (reapError) {
-				try { currentPool.saveAbortedRun(instance, "recovered", reapError.message); }
+			if (reapError && client) {
+				try { currentPool.deferAbortStop(instance, client, reapError.message); }
 				catch (saveError) {
 					throw new AggregateError([reapError, saveError], `Abort state could not be saved after process cleanup failed: ${reapError.message}`);
 				}
@@ -942,6 +949,7 @@ export default function (pi: ExtensionAPI): void {
 						usage: instance.usage,
 						foreignOwnerPid: instance.foreignOwner.pid,
 						writerPid: instance.foreignOwner.writerPid,
+						writerKind: instance.foreignOwner.writerKind,
 						unconfirmedReap: instance.foreignOwner.unconfirmedReap,
 					},
 				};
@@ -1141,17 +1149,13 @@ export default function (pi: ExtensionAPI): void {
 		probeSettlement(true);
 	});
 
-	function recoveryMailbox(instance: Instance): string {
-		const meta = instance.meta;
-		return meta.dispatchId ?? `legacy:${meta.runStartedAt ?? meta.createdAt}`;
-	}
-
 	function stageRecoveryReminder(instance: Instance): void {
-		pendingReminders.set(instance.meta.sessionId, {
-			instance,
-			mailbox: recoveryMailbox(instance),
-			unreadOnly: instance.meta.unread === true,
-		});
+		const { meta } = instance;
+		const mailbox = recoveryMailbox(meta);
+		// A previously checked mailbox is not a new interruption on reload.
+		// Also exclude read/kept results written before the read-mailbox stamp.
+		if (meta.readMailbox === mailbox || (!meta.unread && meta.status !== "recovered")) return;
+		pendingReminders.set(meta.sessionId, { instance, mailbox, unreadOnly: meta.unread === true });
 	}
 
 	pi.on("session_start", (_event, context) => {
@@ -1174,17 +1178,23 @@ export default function (pi: ExtensionAPI): void {
 	// Only the model sees this projection; before_agent_start.message would persist it.
 	pi.on("context", (event, context) => {
 		const current = pool;
-		if (closed || !current || !pendingReminders.size || sessionKey(context) !== current.sessionKey) return;
+		if (closed || !current || sessionKey(context) !== current.sessionKey) return;
+		retryRetiredLeaseReleases(current.sessionKey);
 		const actionable: Instance[] = [];
 		for (const [childSessionId, { instance, mailbox, unreadOnly }] of pendingReminders) {
-			// Check again after the asynchronous release: a tool can read, drop or
-			// replace this mailbox before the next model context is assembled.
-			if (!current.owns(instance) || recoveryMailbox(instance) !== mailbox) continue;
-			if (unreadOnly && !instance.meta.unread) continue;
-			if (instance.meta.unread && !markRecoveryReminderProjected(current.sessionKey, childSessionId, mailbox)) continue;
+			// A tool can read, drop or replace this mailbox before the next context.
+			// Only a transient ownership probe failure should leave it staged.
+			const { meta } = instance;
+			if (recoveryMailbox(meta) !== mailbox || meta.readMailbox === mailbox || (unreadOnly && !meta.unread)) {
+				pendingReminders.delete(childSessionId);
+				continue;
+			}
+			const ownership = current.ownershipState(instance);
+			if (ownership === "retry") continue;
+			pendingReminders.delete(childSessionId);
+			if (ownership !== "owned" || !markRecoveryReminderProjected(current.sessionKey, childSessionId, mailbox)) continue;
 			actionable.push(instance);
 		}
-		pendingReminders.clear();
 		if (!actionable.length) return;
 		const content = [
 			`[MPEP subagent] This session has ${actionable.length} leftover subagent instance(s) from an interrupted run:`,

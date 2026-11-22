@@ -77,6 +77,44 @@ export function syncPosixDirectory(dir: string): void {
 	try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 
+function closeStateFd(fd: number): void {
+	try { fs.closeSync(fd); } catch { /* Never obscure the original storage or shutdown error. */ }
+}
+
+function initializeState(state: string, persistent: boolean): number {
+	const dir = dirname(state);
+	const privateFile = persistent ? join(dir, `.receipt-${randomUUID()}.tmp`) : state;
+	const fd = fs.openSync(privateFile, "wx+", 0o600);
+	let linked = false;
+	let initialized = false;
+	try {
+		fs.writeFileSync(fd, STATE_HEADER);
+		if (persistent) {
+			// Publish a complete inode without replacing another launch's receipt.
+			// The supervisor receives this same open file only after the directory sync.
+			fs.fsyncSync(fd);
+			fs.linkSync(privateFile, state);
+			linked = true;
+		}
+		fs.unlinkSync(privateFile);
+		if (persistent) syncPosixDirectory(dir);
+		initialized = true;
+		return fd;
+	} finally {
+		if (!initialized) {
+			closeStateFd(fd);
+			try { fs.unlinkSync(privateFile); } catch { /* Private name only. */ }
+			// A failed directory sync has not allowed a spawn. Roll back only our
+			// own link, so retry is possible without removing a concurrent winner.
+			if (linked) {
+				try { fs.unlinkSync(state); } catch { /* A complete, unarmed receipt is inert. */ }
+			}
+		}
+	}
+}
+
+const abandonedState = new FinalizationRegistry(closeStateFd);
+
 /** Only called after proving the owner died, so no future owner write can arm this gate. */
 export function recoverPosixProcessTree(receipt: string, starting: boolean): boolean {
 	let fd: number;
@@ -102,7 +140,7 @@ export function recoverPosixProcessTree(receipt: string, starting: boolean): boo
 	} catch {
 		return false;
 	} finally {
-		fs.closeSync(fd);
+		closeStateFd(fd);
 	}
 }
 
@@ -116,6 +154,7 @@ export class PosixProcessSupervisor {
 	private stopRequested = false;
 	private forceRequested = false;
 	private finished = false;
+	private drained = false;
 	private confirmed = false;
 
 	static create(): PosixProcessSupervisor | undefined {
@@ -137,15 +176,7 @@ export class PosixProcessSupervisor {
 		const privateExecutable = join(dir, "supervisor");
 		let keepExecutable = false;
 		try {
-			const fd = this.fd = fs.openSync(state, "wx+", 0o600);
-			fs.writeFileSync(fd, STATE_HEADER);
-			if (receipt) {
-				fs.fsyncSync(fd);
-				syncPosixDirectory(dirname(state));
-			} else {
-				// No lease can recover this launch; only the open descriptors need it.
-				fs.unlinkSync(state);
-			}
+			const fd = this.fd = initializeState(state, receipt !== undefined);
 			const program = executableFor(executable, privateExecutable);
 			const macOS = process.platform === "darwin";
 			const invocation = macOS
@@ -175,9 +206,6 @@ export class PosixProcessSupervisor {
 			if (!keepExecutable) {
 				// spawn's exec handshake has finished. Only the macOS Bash adapter
 				// may need to load this path again; its native supervisor cleans it.
-				if (!receipt) {
-					try { fs.unlinkSync(state); } catch { /* Already unlinked or never created. */ }
-				}
 				this.cleanTemporaryExecutable(privateExecutable, dir);
 			}
 		}
@@ -209,10 +237,13 @@ export class PosixProcessSupervisor {
 	}
 
 	hasConfirmedExit(): boolean {
-		if (!this.confirmed && this.fd !== undefined && this.readState(DONE_OFFSET) === DRAINED) {
-			fs.fsyncSync(this.fd);
-			this.confirmed = true;
-			this.closeState();
+		if (!this.confirmed && this.fd !== undefined) {
+			this.drained ||= this.readState(DONE_OFFSET) === DRAINED;
+			if (this.drained) {
+				try { fs.fsyncSync(this.fd); } catch { return false; }
+				this.confirmed = true;
+				this.closeState();
+			}
 		}
 		return this.confirmed;
 	}
@@ -279,9 +310,24 @@ export class PosixProcessSupervisor {
 	private finish(): void {
 		this.finished = true;
 		try {
-			// If the gate was never released, even a failed helper cannot have started Pi.
-			if (!this.hasConfirmedExit() && !this.authorized) this.confirmed = true;
-		} catch { /* A failed receipt read does not establish successful cleanup. */ }
+			if (!this.hasConfirmedExit()) {
+				// Keep the original inode open after a failed sync, including for
+				// anonymous receipts, so a later check can finish the barrier.
+				if (this.drained && this.fd !== undefined) {
+					abandonedState.register(this, this.fd, this);
+					return;
+				}
+				// A helper that never received go cannot have started Pi.
+				if (!this.authorized) this.confirmed = true;
+			}
+		} catch {
+			// A transient read error can also hide a valid D. Keep the pinned inode,
+			// not just its name, so the next stop attempt can verify the same launch.
+			if (this.fd !== undefined) {
+				abandonedState.register(this, this.fd, this);
+				return;
+			}
+		}
 		this.closeState();
 	}
 
@@ -289,7 +335,8 @@ export class PosixProcessSupervisor {
 		const fd = this.fd;
 		this.fd = undefined;
 		if (fd !== undefined) {
-			try { fs.closeSync(fd); } catch { /* Never replace the original shutdown error. */ }
+			abandonedState.unregister(this);
+			closeStateFd(fd);
 		}
 	}
 

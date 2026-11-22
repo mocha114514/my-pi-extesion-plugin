@@ -1,13 +1,14 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { createInterface } from "node:readline";
 import { subagentRoot } from "./paths.ts";
 import { fullSyncDarwinFile } from "./posix-process-supervisor.ts";
 
 // Node cannot flush Windows directory handles. Use the same system PowerShell
 // as the process supervisor to call Win32 directly, without shell interpolation.
-const windowsStorage = Buffer.from(String.raw`
+const windowsStorage = String.raw`
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System;
@@ -35,20 +36,45 @@ public static class AgentStorage {
     }
 }
 '@
-$op = ConvertFrom-Json -InputObject $env:MPEP_SUBAGENT_STORAGE_OP
-if ($op.from) { [AgentStorage]::Move($op.from, $op.to, $op.replace) }
-foreach ($dir in $op.dirs) { [AgentStorage]::FlushDirectory($dir) }
-`, "utf16le").toString("base64");
+function Invoke-Storage($op) {
+    foreach ($dir in $op.before) { [AgentStorage]::FlushDirectory($dir) }
+    if ($op.from) { [AgentStorage]::Move($op.from, $op.to, $op.replace) }
+    foreach ($dir in $op.dirs) { [AgentStorage]::FlushDirectory($dir) }
+}
+`;
 
-function runWindowsStorage(dirs: string[], move?: { from: string; to: string; replace: boolean }): void {
-	const powershell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-	const op = {
+const powershell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+function storageCommand(script: string): string[] {
+	return ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(windowsStorage + script, "utf16le").toString("base64")];
+}
+const oneShot = storageCommand("Invoke-Storage (ConvertFrom-Json -InputObject $env:MPEP_SUBAGENT_STORAGE_OP)\n");
+const interactive = storageCommand(String.raw`
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+while ($null -ne ($line = [Console]::ReadLine())) {
+    try {
+        Invoke-Storage (ConvertFrom-Json -InputObject $line)
+        [Console]::WriteLine('null')
+    } catch {
+        [Console]::WriteLine((ConvertTo-Json -Compress -InputObject $_.Exception.Message))
+    }
+}
+`);
+
+type Move = { from: string; to: string; replace: boolean };
+
+function windowsOperation(dirs: string[], move?: Move, before: string[] = []): string {
+	return JSON.stringify({
+		before: before.map(p => path.toNamespacedPath(p)),
 		dirs: dirs.map(p => path.toNamespacedPath(p)),
 		...(move && { from: path.toNamespacedPath(move.from), to: path.toNamespacedPath(move.to), replace: move.replace }),
-	};
+	});
+}
+
+function runWindowsStorage(dirs: string[], move?: Move): void {
 	try {
-		execFileSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", windowsStorage], {
-			env: { ...process.env, MPEP_SUBAGENT_STORAGE_OP: JSON.stringify(op) },
+		execFileSync(powershell, oneShot, {
+			env: { ...process.env, MPEP_SUBAGENT_STORAGE_OP: windowsOperation(dirs, move) },
 			stdio: "pipe",
 			windowsHide: true,
 			timeout: 15_000,
@@ -108,10 +134,134 @@ export function syncFile(file: string): void {
 }
 
 /** Directories have already been synced. Now also flush the device write cache on Darwin. */
-function finishRecordBarrier(file: string): void {
+export function finishRecordBarrier(file: string): void {
 	if (process.platform !== "darwin") return;
 	const fd = fs.openSync(file, "r+");
 	try { fullSyncDarwinFile(fd); } finally { fs.closeSync(fd); }
+}
+
+/** Reuse one native helper for the asynchronous barriers in a drop transaction. */
+class WindowsDropStorage {
+	private readonly child = spawn(powershell, interactive, { windowsHide: true });
+	private readonly closed: Promise<void>;
+	private pending?: (error?: string) => void;
+	private failure?: string;
+	private closing = false;
+
+	constructor() {
+		let stderr = "";
+		const child = this.child;
+		child.stderr.setEncoding("utf8").on("data", text => { stderr = (stderr + text).slice(-4096); });
+		child.on("error", error => { this.failure ??= error.message; });
+		child.stdin.on("error", error => this.terminate(error.message));
+		const output = createInterface({ input: child.stdout });
+		output.on("line", line => {
+			if (this.failure) return;
+			try {
+				const result: unknown = JSON.parse(line);
+				if (!this.pending || (result !== null && typeof result !== "string")) throw new Error();
+				this.pending(result === null ? undefined : result);
+			} catch { this.terminate("Invalid response from the storage helper."); }
+		});
+		this.closed = new Promise(resolve => child.once("close", code => {
+			this.failure ??= stderr.trim() || `Storage helper exited (${code}).`;
+			this.pending?.(this.failure);
+			resolve();
+		}));
+	}
+
+	private terminate(reason: string): void {
+		this.failure ??= reason;
+		// Until close, a timed-out native call could still be finishing a move.
+		this.child.kill();
+	}
+
+	run(dirs: string[], move?: Move, before?: string[]): Promise<void> {
+		if (this.failure) return Promise.reject(new Error(`Windows subagent storage barrier failed: ${this.failure}`));
+		if (this.pending) throw new Error("Overlapping subagent storage barriers.");
+		return new Promise((resolve, reject) => {
+			const timeout = setTimeout(() => this.terminate("Storage helper timed out."), 15_000);
+			this.pending = error => {
+				clearTimeout(timeout);
+				this.pending = undefined;
+				if (error !== undefined) reject(new Error(`Windows subagent storage barrier failed: ${error}`));
+				else resolve();
+			};
+			this.child.stdin.write(`${windowsOperation(dirs, move, before)}\n`);
+		});
+	}
+
+	async close(): Promise<void> {
+		if (!this.closing) {
+			this.closing = true;
+			const timeout = setTimeout(() => this.terminate("Storage helper did not exit."), 15_000);
+			void this.closed.then(() => clearTimeout(timeout));
+			this.child.stdin.end();
+		}
+		await this.closed;
+	}
+}
+
+/** Each call is a barrier; identity checks and live-name moves stay with the lease owner. */
+export class DropStorage {
+	private helper?: WindowsDropStorage;
+
+	private windows(): WindowsDropStorage {
+		return this.helper ??= new WindowsDropStorage();
+	}
+
+	async sync(...roots: string[]): Promise<void> {
+		const dirs = [...new Set(roots.flatMap(cacheDirectories))]
+			.sort((a, b) => b.length - a.length);
+		if (process.platform === "win32") await this.windows().run(dirs);
+		else dirs.forEach(syncPosixDirectory);
+	}
+
+	async syncSurviving(dir: string): Promise<void> {
+		if (process.platform !== "win32") return syncCacheDirectories(dir, true);
+		const dirs = cacheDirectories(dir);
+		for (let i = 0; ; i++) {
+			try { return await this.windows().run(dirs.slice(i)); }
+			catch (error) {
+				if (i === dirs.length - 1 || fs.lstatSync(dirs[i], { throwIfNoEntry: false })) throw error;
+			}
+		}
+	}
+
+	async publishAnchor(file: string, text: string): Promise<void> {
+		if (process.platform !== "win32") return publishDurable(file, text);
+		const dir = path.dirname(file);
+		const dirs = cacheDirectories(dir);
+		const temp = path.join(dir, `.storage-${randomUUID()}.tmp`);
+		const fd = fs.openSync(temp, "wx", 0o600);
+		try {
+			try {
+				fs.writeFileSync(fd, text, "utf8");
+				fs.fsyncSync(fd);
+			} finally { fs.closeSync(fd); }
+			// The private source and non-replacing move cannot overwrite an anchor
+			// published by a later lease owner if Pi is killed during the call.
+			await this.windows().run(dirs, { from: temp, to: file, replace: false });
+		} finally {
+			try { fs.unlinkSync(temp); } catch { /* Only our private staging path. */ }
+		}
+	}
+
+	async drain(retired: string, pending: string, done: string): Promise<void> {
+		const before = cacheDirectories(retired);
+		const after = cacheDirectories(path.dirname(done));
+		if (process.platform === "win32") {
+			await this.windows().run(after, { from: pending, to: done, replace: false }, before);
+		} else {
+			before.forEach(syncPosixDirectory);
+			renameCacheEntry(pending, done);
+			after.forEach(syncPosixDirectory);
+		}
+	}
+
+	async close(): Promise<void> {
+		await this.helper?.close();
+	}
 }
 
 /** Retry a failed post-rename barrier without rewriting an already published record. */
