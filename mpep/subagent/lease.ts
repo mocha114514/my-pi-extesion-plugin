@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import { getSelfStartId, readProcessStartId, recoverWindowsProcessTree, type WindowsProcessTree } from "./process-reaper.ts";
+import { getSelfStartId, readProcessStartId } from "./process-reaper.ts";
+import { getWindowsBootId, isPriorWindowsBoot, recoverWindowsProcessTree, type WindowsProcessTree } from "./windows-process-job.ts";
 
 interface ProcessIdentity {
 	pid: number;
@@ -12,10 +13,11 @@ interface ProcessIdentity {
 interface Owner extends ProcessIdentity {
 	host: string;
 	token: string;
+	windowsBootId?: string;
 }
 
 type Writer = { state: "stopped" } | (
-	({ state: "starting" } | ({ state: "spawned" } & ProcessIdentity)) & { tree?: WindowsProcessTree }
+	({ state: "starting" } | ({ state: "spawned"; pidKind?: "windows-supervisor" } & ProcessIdentity)) & { tree?: WindowsProcessTree }
 );
 
 const localHost = hostname();
@@ -60,7 +62,7 @@ function pidProvenGone(pid: number): boolean {
 
 function processProvenDead({ pid, startId }: ProcessIdentity): boolean {
 	if (pidProvenGone(pid)) return true;
-	if (!startId) return false;
+	if (!startId || (process.platform === "win32" && !/^[1-9]\d{14,18}$/.test(startId))) return false;
 	const runningStart = pid === process.pid ? getSelfStartId() : readProcessStartId(pid);
 	if (!runningStart) return false;
 	// A different OS probe format is not proof of PID reuse.
@@ -82,8 +84,11 @@ function pendingWriter(slot: string): Pick<ForeignOwner, "writerPid" | "writerKi
 	const pending = spawned ? { writerPid: spawned.pid } : {};
 	if (writer.tree !== undefined) {
 		const { tree } = writer;
-		if (tree?.kind !== "windows-job" || typeof tree.token !== "string" || !/^[a-f0-9-]{36}$/.test(tree.token)) return pending;
-		return recoverWindowsProcessTree(tree.token, writerReceipt(slot, tree)) ? undefined : { ...pending, writerKind: tree.kind };
+		// Older job journals recorded the bootstrap wrapper. Do not report its
+		// PID as a supervisor PID, but still use the job token for recovery.
+		const supervisor = spawned?.pidKind === "windows-supervisor" ? pending : {};
+		if (tree?.kind !== "windows-job" || typeof tree.token !== "string" || !/^[a-f0-9-]{36}$/.test(tree.token)) return supervisor;
+		return recoverWindowsProcessTree(tree.token, writerReceipt(slot, tree)) ? undefined : { ...supervisor, writerKind: tree.kind };
 	}
 	// Legacy Windows records name only the root, not its descendants. POSIX has
 	// the detached process group, whose absence must also be established.
@@ -176,9 +181,15 @@ export class InstanceLease {
 		// Missing PID evidence is not confirmation that spawn never created a writer.
 		if (pid === undefined) return;
 		const target = `${this.slot}.writer`;
-		publishRecord(target, { state: "spawned", pid, tree: this.writerTree });
+		if (this.writerTree) {
+			// Readiness reports the real supervisor PID. Only the job token and
+			// receipts, not this diagnostic PID, authorize Windows recovery.
+			publishRecord(target, { state: "spawned", pid, pidKind: "windows-supervisor", tree: this.writerTree });
+			return;
+		}
+		publishRecord(target, { state: "spawned", pid });
 		const startId = readProcessStartId(pid);
-		if (startId) publishRecord(target, { state: "spawned", pid, startId, tree: this.writerTree });
+		if (startId) publishRecord(target, { state: "spawned", pid, startId });
 	}
 
 	recordWriterStopped(): void {
@@ -270,22 +281,33 @@ function elect(dir: string, sealLegacy: boolean): LeaseClaim {
 		if (!previous && floor > 0) throw new Error(`Missing subagent lease floor slot: ${dir}`);
 		if (previous && !hasMarker(`${previous.slot}.released`)) {
 			const { pid, host } = previous.owner;
-			if (host !== localHost || !processProvenDead(previous.owner)) {
-				if (readFloor(floorFile) !== floor) continue;
-				return { foreignOwner: { pid, host } };
-			}
-			// Only after proving owner death: a writer may have spawned just before it exited.
-			const writer = hasMarker(`${previous.slot}.released`) ? undefined : pendingWriter(previous.slot);
-			if (writer) {
-				if (readFloor(floorFile) !== floor) continue;
-				return { foreignOwner: { pid, host, unconfirmedReap: true, ...writer } };
+			// A different kernel lifetime rules out both the owner and every
+			// writer, even if the old PID has been reused or a receipt was lost.
+			// Legacy records and failed probes still require the usual OS evidence.
+			if (!(host === localHost && isPriorWindowsBoot(previous.owner.windowsBootId))) {
+				if (host !== localHost || !processProvenDead(previous.owner)) {
+					if (readFloor(floorFile) !== floor) continue;
+					return { foreignOwner: { pid, host } };
+				}
+				// Only after proving owner death: a writer may have spawned just before it exited.
+				const writer = hasMarker(`${previous.slot}.released`) ? undefined : pendingWriter(previous.slot);
+				if (writer) {
+					if (readFloor(floorFile) !== floor) continue;
+					return { foreignOwner: { pid, host, unconfirmedReap: true, ...writer } };
+				}
 			}
 		}
 
 		const generationDir = join(dir, String(generation));
 		const slot = join(generationDir, "owner.json");
 		const host = sealLegacy ? SEALED_LEGACY_HOST : localHost;
-		const candidate: Owner = { pid: process.pid, host, startId: getSelfStartId(), token: randomUUID() };
+		const candidate: Owner = {
+			pid: process.pid,
+			host,
+			startId: getSelfStartId(),
+			token: randomUUID(),
+			windowsBootId: sealLegacy ? undefined : getWindowsBootId(),
+		};
 		const staging = fs.mkdtempSync(join(dir, `.claim-${generation}-`));
 		try {
 			fs.writeFileSync(join(staging, "owner.json"), JSON.stringify(candidate), { flag: "wx", mode: 0o600 });

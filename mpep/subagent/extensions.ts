@@ -1,14 +1,18 @@
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
-import { DefaultPackageManager, getAgentDir, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { DefaultPackageManager, getAgentDir, SettingsManager, type ResolvedPaths } from "@earendil-works/pi-coding-agent";
 
 const BUNDLED_PREFIX = "bundled:";
 const MPEP_ROOT = fileURLToPath(new URL("../", import.meta.url));
-const NATIVE_EXTENSION_SOURCE = /^(?:npm|git|https?|ssh):/;
+const NATIVE_EXTENSION_SOURCE = /^(?:npm|git|github|https?|ssh):/;
 const PI_UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+const RESOURCE_TYPES = ["extensions", "skills", "prompts", "themes"] as const;
 const requireFromHere = createRequire(import.meta.url);
+
+type ResourcePaths = { [Type in (typeof RESOURCE_TYPES)[number]]: string[] };
 
 /** Explicit ./ and ../ paths belong to the dispatching project, not global extensions. */
 function isProjectRelative(source: string): boolean {
@@ -41,91 +45,193 @@ export function resolveAgentExtension(source: string, cwd: string): string {
 	return path.resolve(getAgentDir(), "extensions", source);
 }
 
-/** Pi deduplicates extension paths after realpath, folding case on Windows. */
-function extensionKey(file: string): string {
-	return process.platform === "win32" ? file.toLowerCase() : file;
+function enabledResources(resolved: ResolvedPaths): ResourcePaths {
+	const enabled = (type: (typeof RESOURCE_TYPES)[number]) => resolved[type]
+		.filter((entry) => entry.enabled)
+		.map((entry) => entry.path);
+	return { extensions: enabled("extensions"), skills: enabled("skills"), prompts: enabled("prompts"), themes: enabled("themes") };
 }
 
-function concreteExtensionFile(entry: string): string {
-	// Match the normalization used by Pi's package and extension loaders. A physical
-	// path that would be reinterpreted by the child cannot safely be emitted as a file.
-	let file = entry.replace(PI_UNICODE_SPACES, " ");
-	if (!path.isAbsolute(file) || file !== file.trim()) {
-		throw new Error(`Pi cannot pass "${entry}" unchanged as an absolute extension path.`);
-	}
-	if (fs.statSync(file).isDirectory()) {
-		// Pi can fall back to importing a directory as a module when it has no
-		// resource manifest. Resolve common main/index entries without importing them.
-		try {
-			file = requireFromHere.resolve(file);
-		} catch {
-			file = path.join(file, "index.ts");
-		}
-	}
-	const realFile = fs.realpathSync.native(file);
-	if (realFile !== realFile.replace(PI_UNICODE_SPACES, " ").trim() || !fs.statSync(realFile).isFile()) {
-		throw new Error(`Pi cannot load "${entry}" as a concrete extension file.`);
-	}
-	return realFile;
+function sameResources(a: ResourcePaths, b: ResourcePaths): boolean {
+	return RESOURCE_TYPES.every((type) => a[type].length === b[type].length &&
+		a[type].every((entry, index) => entry === b[type][index]));
 }
 
-/** Expand explicit packages before appending the one copy of the bundled guard. */
-export async function resolveSpawnExtensions(
-	sources: readonly string[], cwd: string, guard: string,
-): Promise<{ paths: string[]; resourceArgs: string[] }> {
-	const guardFile = concreteExtensionFile(guard);
-	const guardKey = extensionKey(guardFile);
-	const files = new Map<string, string>();
-	const resources = {
-		"--skill": new Set<string>(),
-		"--prompt-template": new Set<string>(),
-		"--theme": new Set<string>(),
-	};
-	let packages: DefaultPackageManager | undefined;
-	for (const source of sources) {
-		try {
-			const native = NATIVE_EXTENSION_SOURCE.test(source);
-			let entries: string[];
-			if (!native && !fs.statSync(source.trim()).isDirectory()) {
-				entries = [source];
-			} else {
-				// Use the same temporary scope as Pi's --extension, without reading or
-				// persisting either project's package configuration in the parent.
-				if (!packages) {
-					const options = {
-						cwd,
-						agentDir: path.resolve(getAgentDir()),
-						settingsManager: SettingsManager.inMemory(),
-						commandOutput: "capture" as const,
-					};
-					packages = new DefaultPackageManager(options);
-				}
-				const resolved = await packages.resolveExtensionSources([source], { temporary: true });
-				const enabledPaths = (entries: typeof resolved.extensions) => entries.filter((entry) => entry.enabled).map((entry) => entry.path);
-				entries = enabledPaths(resolved.extensions);
-				// Keep companion resources without reintroducing the original package source.
-				const skills = enabledPaths(resolved.skills);
-				const prompts = enabledPaths(resolved.prompts);
-				const themes = enabledPaths(resolved.themes);
-				if (!entries.length && !skills.length && !prompts.length && !themes.length) {
-					throw new Error("Pi did not resolve any enabled package resources.");
-				}
-				for (const file of skills) resources["--skill"].add(file);
-				for (const file of prompts) resources["--prompt-template"].add(file);
-				for (const file of themes) resources["--theme"].add(file);
+function revision(stat: fs.BigIntStats | undefined): string | undefined {
+	return stat && `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+/** A conflicting source must still be a CLI package, not a set of late --skill/--theme/etc. paths. */
+function planPackageProjection(resources: ResourcePaths, instanceDir: string) {
+	const content = JSON.stringify({ pi: resources });
+	const hash = createHash("sha256").update(content).digest("hex").slice(0, 24);
+	// Keep the manifest for child reloads. Identical plans share it within the same instance.
+	const dir = path.join(instanceDir, `.cli-package-${hash}`);
+	const manifest = path.join(dir, "package.json");
+	return {
+		dir,
+		manifest,
+		write() {
+			fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+			try {
+				fs.writeFileSync(manifest, content, { flag: "wx", mode: 0o600 });
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST" || fs.readFileSync(manifest, "utf8") !== content) throw error;
 			}
-			for (const entry of entries) {
-				const file = concreteExtensionFile(entry);
-				const key = extensionKey(file);
-				if (key !== guardKey && !files.has(key)) files.set(key, file);
+		},
+	};
+}
+
+/** Use a fresh hidden entry so a package's old path or glob cannot claim the final CLI slot. */
+function writeFinalGuardEntry(instanceDir: string, bundledGuard: string): string {
+	// Pi's loader can resolve a junction/symlink before evaluating import.meta.url.
+	const entry = path.join(fs.realpathSync.native(instanceDir), `.delete-guard-${randomUUID()}.ts`);
+	if (entry !== entry.replace(PI_UNICODE_SPACES, " ").trim()) {
+		throw new Error(`Pi cannot pass "${entry}" unchanged as the final delete-guard entry.`);
+	}
+	const specifier = JSON.stringify(pathToFileURL(bundledGuard).href);
+	// This is a distinct extension identity, not a symlink that Pi would deduplicate.
+	const source = `import { installManagedDeleteGuard } from ${specifier};\n` +
+		`export default (pi: Parameters<typeof installManagedDeleteGuard>[0]) => installManagedDeleteGuard(pi, import.meta.url);\n`;
+	fs.writeFileSync(entry, source, { flag: "wx", mode: 0o600 });
+	return entry;
+}
+
+export async function resolveSpawnExtensions(
+	sources: readonly string[],
+	options: { cwd: string; projectTrusted: boolean; instanceDir: string; guard: string; beforeWrite?: () => void },
+): Promise<{ paths: string[]; finalGuard: string; assertUnchanged(): void }> {
+	const { cwd, projectTrusted, instanceDir, guard } = options;
+	const agentDir = path.resolve(getAgentDir());
+	// Consult the child's trust-scoped settings for npm (including Git dependency installs),
+	// without resolving or saving any of its configured packages during preflight.
+	const npmCommand = sources.some((source) => NATIVE_EXTENSION_SOURCE.test(source))
+		? SettingsManager.create(cwd, agentDir, { projectTrusted }).getNpmCommand()
+		: undefined;
+	const packageOptions = {
+		cwd,
+		agentDir,
+		settingsManager: SettingsManager.inMemory({ npmCommand }),
+		commandOutput: "capture" as const, // Supported by Pi versions with explicit command routing.
+	};
+	const packages = new DefaultPackageManager(packageOptions);
+	const resolve = (source: string) => packages.resolveExtensionSources([source], { temporary: true });
+	const watched = new Map<string, fs.BigIntStats | undefined>();
+	const watchedDirs = new Set<string>();
+	const stat = (file: string) => fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+	const watch = (file: string) => {
+		if (!watched.has(file)) watched.set(file, stat(file));
+		return watched.get(file);
+	};
+	const watchDirectory = (dir: string) => {
+		if (watchedDirs.has(dir) || !watch(dir)?.isDirectory()) return;
+		watchedDirs.add(dir);
+		for (const name of [".gitignore", ".ignore", ".fdignore"]) watch(path.join(dir, name));
+	};
+	const guardFile = fs.realpathSync.native(guard);
+	const guardStat = watch(guardFile);
+	if (!guardStat?.isFile() || guardFile !== guardFile.replace(PI_UNICODE_SPACES, " ").trim()) {
+		throw new Error(`Pi cannot load "${guard}" as a concrete delete-guard file.`);
+	}
+	const isGuardFile = (file: string, info: fs.BigIntStats | undefined): boolean => {
+		if (!info?.isFile()) return false;
+		// Include hard links as well as symlinks; not every filesystem reports a usable inode.
+		if (guardStat.ino !== 0n && info.ino !== 0n) return info.dev === guardStat.dev && info.ino === guardStat.ino;
+		const real = fs.realpathSync.native(file);
+		return process.platform === "win32" ? real.toLowerCase() === guardFile.toLowerCase() : real === guardFile;
+	};
+	const isGuardEntry = (entry: string): boolean => {
+		// The package resolver returns paths before the extension loader's Unicode-space normalization.
+		const file = entry.replace(PI_UNICODE_SPACES, " ");
+		const info = watch(file);
+		if (!info?.isDirectory()) return isGuardFile(file, info);
+
+		// A manifest-less directory can be loaded as a module by Pi/Jiti. Check its
+		// main/index candidates without importing any extension code in the parent.
+		const manifest = path.join(file, "package.json");
+		let main: string | undefined;
+		if (watch(manifest)?.isFile()) {
+			try {
+				const value = JSON.parse(fs.readFileSync(manifest, "utf8").replace(/^\uFEFF/, ""))?.main;
+				if (typeof value === "string" && value) main = path.resolve(file, value);
+			} catch (error) {
+				if (!(error instanceof SyntaxError)) throw error;
+			}
+		}
+		const candidates = new Set<string>();
+		try { candidates.add(requireFromHere.resolve(file)); } catch { /* Jiti can also resolve TypeScript. */ }
+		if (main) candidates.add(main);
+		for (const stem of [path.join(file, "index"), ...(main ? [main, path.join(main, "index")] : [])]) {
+			for (const suffix of [".ts", ".js", ".mts", ".mjs", ".cts", ".cjs", ".tsx", ".jsx"]) candidates.add(stem + suffix);
+		}
+		const files = [...candidates].flatMap((candidate) => {
+			const info = watch(candidate);
+			return info?.isFile() ? [isGuardFile(candidate, info)] : [];
+		});
+		if (!files.includes(true)) return false;
+		if (files.includes(false)) throw new Error(`Ambiguous delete-guard entry in directory "${file}"; declare the entry file explicitly.`);
+		return true;
+	};
+	const assertUnchanged = () => {
+		for (const [file, expected] of watched) {
+			if (revision(stat(file)) !== revision(expected)) throw new Error(`Subagent extension inputs changed before startup: "${file}".`);
+		}
+	};
+
+	const paths: string[] = [];
+	const projections: { source: string; resources: ResourcePaths; plan: ReturnType<typeof planPackageProjection> }[] = [];
+	for (const source of sources) {
+		const remote = NATIVE_EXTENSION_SOURCE.test(source);
+		// A remote resolve may start a new install or refresh in Pi's cache.
+		if (remote) options.beforeWrite?.();
+		try {
+			const resolved = await resolve(source);
+			const resources = enabledResources(resolved);
+			const entries = RESOURCE_TYPES.flatMap((type) => resolved[type]);
+			const root = remote ? entries[0]?.metadata.baseDir : path.resolve(cwd, source.trim());
+			if (root && watch(root)?.isDirectory()) {
+				watchDirectory(root);
+				watch(path.join(root, "package.json"));
+				watchDirectory(path.join(root, "extensions"));
+			}
+			for (const { path: entry } of entries) {
+				watch(entry);
+				// Watch observed glob/convention directories, not the entire package tree.
+				for (let dir = path.dirname(entry); root && dir.startsWith(root + path.sep); dir = path.dirname(dir)) {
+					watchDirectory(dir);
+				}
+			}
+			const extensions = resources.extensions.filter((entry) => !isGuardEntry(entry));
+			if (extensions.length !== resources.extensions.length) {
+				resources.extensions = extensions;
+				if (RESOURCE_TYPES.some((type) => resources[type].length)) {
+					const plan = planPackageProjection(resources, instanceDir);
+					projections.push({ source, resources, plan });
+					paths.push(plan.dir);
+				}
+			} else {
+				// Keep the original source, including a Git ref or an empty/offline package.
+				// Any guard introduced by the child's native resolve is inert at this slot.
+				paths.push(source);
 			}
 		} catch (error) {
 			throw new Error(`Cannot safely load subagent extension "${source}": ${(error as Error).message}`, { cause: error });
 		}
 	}
-	// File arguments cannot expand to other extensions in the child's package loader.
-	return {
-		paths: [...files.values(), guardFile],
-		resourceArgs: Object.entries(resources).flatMap(([flag, paths]) => [...paths].flatMap((file) => [flag, file])),
-	};
+	// Package discovery may install or refresh sources asynchronously. Do not create
+	// instance assets until discovery is complete and dispatch/cwd are revalidated.
+	assertUnchanged();
+	for (const { source, resources, plan } of projections) {
+		options.beforeWrite?.();
+		plan.write();
+		watch(plan.manifest);
+		if (!sameResources(resources, enabledResources(await resolve(plan.dir)))) {
+			throw new Error(`Cannot safely load subagent extension "${source}": Pi did not reproduce the filtered package resources.`);
+		}
+	}
+	assertUnchanged();
+	options.beforeWrite?.();
+	const finalGuard = writeFinalGuardEntry(instanceDir, guardFile);
+	watch(finalGuard);
+	return { paths: [...paths, finalGuard], finalGuard, assertUnchanged };
 }

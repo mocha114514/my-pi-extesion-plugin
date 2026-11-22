@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { DELETE_GUARD_CHILD_ENV, type DeleteApprovalRequest } from "../shared/delete-approval.ts";
@@ -38,11 +39,28 @@ function describeRequest(request: DeleteApprovalRequest): string {
 	].join("\n");
 }
 
+function managedEntry(): string | undefined {
+	const entry = process.env[DELETE_GUARD_CHILD_ENV];
+	const finalExtension = process.argv.lastIndexOf("--extension");
+	// An inherited marker alone must not suppress a normal Pi's manual guard.
+	return entry && entry !== "1" && finalExtension >= 0 && process.argv[finalExtension + 1] === entry ? entry : undefined;
+}
+
 export default function deleteGuard(pi: ExtensionAPI): void {
+	// A native package may reintroduce this file after preflight. Only the
+	// distinct, final CLI entry may register the guard in a managed subagent.
+	if (managedEntry()) return;
+	registerDeleteGuard(pi, process.env[DELETE_GUARD_CHILD_ENV] === "1");
+}
+
+export function installManagedDeleteGuard(pi: ExtensionAPI, entryUrl: string): void {
+	if (managedEntry() !== fileURLToPath(entryUrl)) return;
+	registerDeleteGuard(pi, true);
+}
+
+function registerDeleteGuard(pi: ExtensionAPI, child: boolean): void {
 	installations[SLOT]?.();
 	if (!isPluginEnabled("delete-guard")) return;
-
-	const child = process.env[DELETE_GUARD_CHILD_ENV] === "1";
 	const queue = new ApprovalQueue();
 	let active = true;
 	let sessionId: string | undefined;

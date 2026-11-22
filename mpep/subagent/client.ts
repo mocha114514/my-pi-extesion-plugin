@@ -27,7 +27,10 @@ import { type ChildProcess, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { fileURLToPath } from "node:url";
+import { resolve as resolveModule } from "import-meta-resolve";
 import { setTimeout as delay } from "node:timers/promises";
+import { PosixProcessSupervisor } from "./posix-process-supervisor.ts";
 import { getSelfStartId, OwnedProcessReaper } from "./process-reaper.ts";
 import { WindowsProcessJob, type WindowsProcessTree } from "./windows-process-job.ts";
 
@@ -95,6 +98,15 @@ export type RpcUIRequestHandler = (request: Record<string, unknown>, respond: Rp
  */
 export function getPiInvocation(extraArgs: string[]): { command: string; args: string[] } {
 	const currentScript = process.argv[1];
+	if (process.platform === "darwin") {
+		// A process-local preload (not inherited NODE_OPTIONS) keeps Pi's Bash
+		// group in the registered session. Never launch unsupervised on fallback.
+		const adapter = fileURLToPath(new URL("./macos-bash-group.cjs", import.meta.url));
+		const nodeHost = !process.versions.bun && process.release.name === "node";
+		const entry = nodeHost && currentScript && fs.existsSync(currentScript) ? currentScript :
+			fileURLToPath(resolveModule("@earendil-works/pi-coding-agent/rpc-entry", import.meta.url));
+		return { command: nodeHost ? process.execPath : "node", args: ["--require", adapter, entry, ...extraArgs] };
+	}
 	if (currentScript && fs.existsSync(currentScript)) {
 		return { command: process.execPath, args: [currentScript, ...extraArgs] };
 	}
@@ -134,6 +146,7 @@ export class RpcSubprocess {
 	private proc: ChildProcess | null = null;
 	private spawnObserver: SpawnObserver | undefined;
 	private startup: AbortController | undefined;
+	private posixSupervisor: PosixProcessSupervisor | undefined;
 	private windowsJob: WindowsProcessJob | undefined;
 	private buffer = "";
 	private bufferScanOffset = 0;
@@ -229,12 +242,13 @@ export class RpcSubprocess {
 		const windows = this.windowsJob = process.platform === "win32" ? new WindowsProcessJob() : undefined;
 		const spec = windows ? windows.invocation(invocation.command, invocation.args, getSelfStartId() ?? "", env) : { ...invocation, env };
 		const receipt = this.spawnObserver?.beforeSpawn(windows?.identity);
+		const posix = this.posixSupervisor = PosixProcessSupervisor.create();
 		let proc: ChildProcess;
 		try {
 			windows?.setReceipt(receipt, spec.env);
 			signal.throwIfAborted();
 			this.assertCwd?.();
-			proc = spawn(spec.command, spec.args, {
+			proc = posix ? posix.launch(invocation.command, invocation.args, this.cwd, env) : spawn(spec.command, spec.args, {
 				cwd: this.cwd,
 				shell: false,
 				stdio: ["pipe", "pipe", "pipe"],
@@ -254,7 +268,7 @@ export class RpcSubprocess {
 			throw error;
 		}
 		this.proc = proc;
-		this.reaper = new OwnedProcessReaper(proc, windows);
+		this.reaper = new OwnedProcessReaper(proc, windows, posix);
 		this.alive = true;
 
 		proc.stdout?.on("data", (chunk: Buffer) => this.handleData(this.stdoutDecoder.write(chunk)));
@@ -275,7 +289,7 @@ export class RpcSubprocess {
 		// Install the error listeners first: a failed spawn can report ENOENT on
 		// the next tick even after returning a child with no PID.
 		if (proc.pid === undefined) this.spawnObserver?.spawnFailed();
-		else this.spawnObserver?.afterSpawn(proc.pid);
+		else if (!windows) this.spawnObserver?.afterSpawn(proc.pid);
 		return proc;
 	}
 
@@ -284,11 +298,18 @@ export class RpcSubprocess {
 			const ready = new Promise((resolve, reject) => {
 				this.pending.set(WINDOWS_JOB_READY, { command: WINDOWS_JOB_READY, resolve, reject });
 			});
-			await this.boundRequest(WINDOWS_JOB_READY, ready, 15_000, false, signal);
+			const supervisorPid = await this.boundRequest(WINDOWS_JOB_READY, ready, 15_000, false, signal) as number;
 			signal.throwIfAborted();
 			if (!this.alive) throw new RpcTransportError("Windows RPC supervisor closed during startup");
+			// The spawned PID is only the bootstrap wrapper. Journal the real
+			// supervisor while it is still waiting for launch authorization.
+			this.spawnObserver?.afterSpawn(supervisorPid);
+			signal.throwIfAborted();
 			this.windowsJob.authorize(proc);
 		}
+		// The POSIX supervisor PID was journaled by spawnProcess; its launch gate
+		// still waits for native containment registration before any RPC code runs.
+		if (this.posixSupervisor) await this.posixSupervisor.authorize(signal);
 		// Keep handles referenced until a real RPC reply. A headless host must
 		// not exit mid-handshake, but a resident child must not hold it open later.
 		const deadline = Date.now() + 60_000;
@@ -359,10 +380,11 @@ export class RpcSubprocess {
 	}
 
 	private handleLine(line: string): void {
-		if (line === this.windowsJob?.readyLine) {
+		const supervisorPid = this.windowsJob?.readReadyPid(line);
+		if (supervisorPid !== undefined) {
 			const ready = this.pending.get(WINDOWS_JOB_READY);
 			this.pending.delete(WINDOWS_JOB_READY);
-			ready?.resolve(undefined);
+			ready?.resolve(supervisorPid);
 			return;
 		}
 		if (this.windowsJob?.recordExitLine(line)) return;

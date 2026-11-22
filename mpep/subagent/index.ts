@@ -29,7 +29,8 @@ import { registerSigintCleanup } from "../shared/sigint.ts";
 import { discoverAgents, seedPresets, type AgentConfig } from "./agents.ts";
 import { RpcPromptUnconfirmedError, RpcSubprocess, RpcTransportError } from "./client.ts";
 import { DELETE_APPROVAL_SUPERVISOR_PROMPT, DeleteApprovalBroker, registerDeleteApprovalTool } from "./delete-approvals.ts";
-import { emptyUsage, InstancePool, retryPendingPoolReaps, type Instance } from "./pool.ts";
+import { emptyUsage, InstancePool, type Instance } from "./pool.ts";
+import { flushRetiredPoolsBeforeExit } from "./retired-pools.ts";
 import { canonicalId, ensureSubagentDirs, mainSessionKey } from "./paths.ts";
 import { buildSpawn, findHistory, resolveWorkingDirectory } from "./spawn-policy.ts";
 import { commitDispatch } from "./dispatch.ts";
@@ -94,12 +95,10 @@ export default function (pi: ExtensionAPI): void {
 		const manager = context.sessionManager;
 		const key = mainSessionKey(manager.getSessionFile(), context.cwd, manager.getSessionId());
 		if (closed) throw new Error("Main session has shut down.");
-		// Retained pools own their original reapers even after an extension reload.
-		retryPendingPoolReaps();
 		if (!pool || pool.sessionKey !== key) {
 			clearSessionNotices();
 			deleteApprovals.closeAll("Main session was replaced.");
-			pool?.killAll();
+			pool?.retire();
 			pool = new InstancePool(key);
 		}
 		ctx = context;
@@ -574,6 +573,7 @@ export default function (pi: ExtensionAPI): void {
 				if (!existing) throw new Error(`No subagent instance "${params.instance}" in this session.`);
 				instance = existing;
 				currentPool.assertOwned(instance);
+				currentPool.retryAbortedRun(instance);
 				if (instance.starting || instance.meta.status === "running") {
 					throw new Error(`Subagent instance "${instance.meta.id}" is still running its previous task.`);
 				}
@@ -708,7 +708,10 @@ export default function (pi: ExtensionAPI): void {
 							finishRunTiming(instance.meta);
 							instance.meta.status = "recovered";
 							instance.meta.lastError = `Could not drop instance: ${String(error)}`;
-							currentPool.saveMeta(instance);
+							try { currentPool.saveMeta(instance); }
+							catch (saveError) {
+								throw new AggregateError([error, saveError], `Drop failed and its state could not be saved: ${String(error)}`);
+							}
 						}
 					}
 					throw error;
@@ -724,6 +727,7 @@ export default function (pi: ExtensionAPI): void {
 			// a second run handler on the same event stream. (Drop stays legal —
 			// it is the force-stop for a runaway.)
 			currentPool.assertOwned(instance);
+			currentPool.retryAbortedRun(instance);
 			if (instance.starting || instance.meta.status === "running") {
 				throw new Error(`Subagent instance "${instance.meta.id}" is still running; wait for its completion notification or abort it first.`);
 			}
@@ -765,6 +769,12 @@ export default function (pi: ExtensionAPI): void {
 				);
 			}
 			currentPool.assertOwned(instance);
+			if (currentPool.retryAbortedRun(instance)) {
+				return {
+					content: [{ type: "text" as const, text: `Finished saving the abort state for "${instance.meta.id}".` }],
+					details: { instanceId: instance.meta.id, aborted: true },
+				};
+			}
 			const client = instance.client;
 			if (instance.starting) {
 				// Invalidate the pending handshake before reaping. Its catch/finally can
@@ -775,7 +785,7 @@ export default function (pi: ExtensionAPI): void {
 					needsReap.add(client);
 					const failure = client.killSync();
 					if (failure) throw failure;
-					currentPool.detachStoppedClient(instance, client);
+					currentPool.finishAbortedStartup(instance, client);
 				}
 				return {
 					content: [{ type: "text" as const, text: `Aborted startup of "${instance.meta.id}" before sending the task. The previous mailbox is unchanged.` }],
@@ -788,7 +798,7 @@ export default function (pi: ExtensionAPI): void {
 			const generation = generations.get(instance);
 			const retiring = instance.runPromise;
 			const current = () => generations.get(instance) === generation && instance.client === client && currentPool.owns(instance);
-			instance.abortInitiated = true;
+			currentPool.beginAbort(instance);
 			deleteApprovals.closeClient(client, "Child run was aborted by the main agent.");
 
 			// ONE deadline covers BOTH phases: the RPC abort itself can pend forever
@@ -830,9 +840,8 @@ export default function (pi: ExtensionAPI): void {
 				// Closing RPC retires the local handler; no unconfirmed prompt can be reused.
 				if (!reapError) await retiring;
 			}
-			// A parallel decide(drop) may have deleted the instance while we
-			// awaited: never persist or report state for an unregistered instance
-			// (saveMeta would resurrect the deleted directory).
+			// A parallel drop may have revoked the lease while we awaited.
+			// Only the original, still-owned instance can finalize this abort.
 			if (!current()) {
 				return {
 					content: [{ type: "text" as const, text: `Subagent "${instance.meta.id}" was dropped while the abort was in flight; nothing left to update.` }],
@@ -840,13 +849,15 @@ export default function (pi: ExtensionAPI): void {
 				};
 			}
 			if (reapError) {
-				currentPool.saveAbortedRun(instance, "recovered", reapError.message);
+				try { currentPool.saveAbortedRun(instance, "recovered", reapError.message); }
+				catch (saveError) {
+					throw new AggregateError([reapError, saveError], `Abort state could not be saved after process cleanup failed: ${reapError.message}`);
+				}
 				throw reapError;
 			}
 			if (!retired || !client.alive) {
-				// A pending preflight may not have created any session history yet.
-				currentPool.detachStoppedClient(instance, client);
-				currentPool.saveAbortedRun(instance, "recovered", "Run interrupted; its process was stopped. Any saved history remains available.");
+				// Keep the final state retryable if either the writer journal or metadata fails.
+				currentPool.saveAbortedRun(instance, "recovered", "Run interrupted; its process was stopped. Any saved history remains available.", client);
 				return {
 					content: [{
 						type: "text" as const,
@@ -1157,28 +1168,32 @@ export default function (pi: ExtensionAPI): void {
 	// the parent cannot be intercepted, but crash recovery covers that case.
 	// The RPC pipe normally closes with the parent. A surviving writer must still
 	// be ruled out by the lease before another host can resume its session.
-	const killAll = () => {
+	const retireSession = () => {
 		closed = true;
 		clearSessionNotices();
 		deleteApprovals.closeAll("Main session shut down or reloaded.");
-		retryPendingPoolReaps();
-		pool?.killAll();
+		pool?.retire();
 		pool = undefined;
 		ctx = undefined;
 	};
-	process.on("exit", killAll);
+	const finishProcess = () => {
+		retireSession();
+		flushRetiredPoolsBeforeExit();
+	};
+	process.on("exit", finishProcess);
 	// Signals: coordinate SIGINT across MPEP plugins so sibling cleanups run
 	// before re-raising SIGINT to terminate cleanly.
-	const unregisterSigint = registerSigintCleanup(killAll);
+	const unregisterSigint = registerSigintCleanup(finishProcess);
 	const onSigterm = () => {
 		process.off("SIGTERM", onSigterm);
-		killAll();
+		retireSession();
 		// If the host (e.g. Pi interactive/rpc/print mode) owns SIGTERM shutdown, let
 		// its handler complete gracefully instead of re-raising a second SIGTERM.
 		const hasExternalHandler = process.listeners("SIGTERM").some(
 			(fn) => fn !== onSigterm && !isSignalExitListener(fn as (...args: never[]) => void),
 		);
 		if (!hasExternalHandler) {
+			flushRetiredPoolsBeforeExit();
 			process.kill(process.pid, "SIGTERM");
 		}
 	};
@@ -1193,11 +1208,11 @@ export default function (pi: ExtensionAPI): void {
 			// UI teardown must never block process cleanup.
 		}
 		widget = undefined;
-		killAll();
+		retireSession();
 	});
 
 	installations[SLOT] = () => {
-		process.off("exit", killAll);
+		process.off("exit", finishProcess);
 		unregisterSigint();
 		process.off("SIGTERM", onSigterm);
 		if (compactionFlushTimer) {
@@ -1210,9 +1225,7 @@ export default function (pi: ExtensionAPI): void {
 			// The context may already be invalidated (reload ordering).
 		} finally {
 			widget = undefined;
-			killAll();
-			pool = undefined;
-			ctx = undefined;
+			retireSession();
 		}
 		if (installations[SLOT] !== undefined) delete installations[SLOT];
 	};

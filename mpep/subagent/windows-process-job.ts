@@ -1,5 +1,5 @@
 import { execFile, execFileSync, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -9,6 +9,10 @@ const run = promisify(execFile);
 const tokenPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const options = { timeout: 8_000, windowsHide: true } as const;
 const drainedExitCode = 73;
+const waitedExitCode = 74;
+const wrapperWaitMs = 5_000;
+const maxCreateProcessChars = 32_767; // Includes the terminating UTF-16 NUL.
+const bootIdPattern = /^win-system-v1:([a-f0-9]{64}):[1-9]\d{14,18}$/;
 
 export interface WindowsProcessTree {
 	kind: "windows-job";
@@ -66,6 +70,7 @@ public static class MpepProcessJob {
     [DllImport("kernel32", SetLastError=true)] static extern bool TerminateJobObject(IntPtr job, uint code);
     [DllImport("kernel32", SetLastError=true)] static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32", SetLastError=true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32")] static extern uint GetCurrentProcessId();
     [DllImport("kernel32", SetLastError=true)]
     static extern bool GetProcessTimes(IntPtr handle, out long created, out long ended, out long kernel, out long user);
     [DllImport("kernel32", SetLastError=true)] static extern uint WaitForSingleObject(IntPtr handle, uint ms);
@@ -186,7 +191,7 @@ public static class MpepProcessJob {
                             long created, ended, kernel, user;
                             Check(GetProcessTimes(owner, out created, out ended, out kernel, out user));
                             if (created != ownerStart || WaitForSingleObject(owner, 0) != 258) return;
-                            Console.Out.WriteLine("mpep-windows-job-ready:" + token);
+                            Console.Out.WriteLine("mpep-windows-job-ready:" + token + ":" + GetCurrentProcessId());
                             Console.Out.Flush();
                             // The host sends one byte only after seeing ready. Until then,
                             // even abrupt termination of this supervisor cannot orphan a writer.
@@ -220,6 +225,19 @@ public static class MpepProcessJob {
                 }
             } finally { gate.ReleaseMutex(); }
         }
+    }
+
+    public static uint WaitForWrapper(int pid, uint timeout) {
+        var wrapper = OpenProcess(0x101000, false, pid); // SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+        Check(wrapper != IntPtr.Zero);
+        try {
+            uint result = WaitForSingleObject(wrapper, timeout);
+            if (result == 258) throw new TimeoutException("Windows RPC wrapper did not exit");
+            Check(result == 0);
+            uint code;
+            Check(GetExitCodeProcess(wrapper, out code));
+            return code;
+        } finally { CloseHandle(wrapper); }
     }
 
     public static void Reap(string token, string receipt) {
@@ -275,8 +293,47 @@ function reapArgs(token: string): string[] {
 	return [...psFlags, "-Command", script(`[MpepProcessJob]::Reap('${token}', $env:MPEP_WINDOWS_JOB_RECEIPT)`)];
 }
 
-function reapOptions(receipt: string | undefined) {
+function nativeOptions(receipt?: string) {
 	return { ...options, env: { ...process.env, MPEP_WINDOWS_JOB_SOURCE: native, MPEP_WINDOWS_JOB_RECEIPT: receipt } };
+}
+
+let bootId: string | undefined;
+
+export function getWindowsBootId(): string | undefined {
+	if (process.platform !== "win32" || bootId) return bootId;
+	try {
+		// PID 4 is the kernel's System process; its creation record survives sleep,
+		// hibernation and wall-clock corrections. Never compare time minus uptime.
+		const probe = [
+			"$ErrorActionPreference = 'Stop'",
+			"$p = Get-WmiObject -Query 'SELECT Name, CreationDate FROM Win32_Process WHERE ProcessId=4'",
+			"if ($p.Name -ne 'System' -or !$p.CreationDate) { exit 1 }",
+			"$date = New-Object -ComObject WbemScripting.SWbemDateTime; $date.Value = $p.CreationDate",
+			"$base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')",
+			"$base.OpenSubKey('SOFTWARE\\Microsoft\\Cryptography').GetValue('MachineGuid')",
+			"$date.GetFileTime($false)",
+		].join("; ");
+		const result = execFileSync(powershell, [...psFlags, "-Command", probe], {
+			...options, timeout: 2_000, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+		}).trim().toLowerCase().split(/\r?\n/);
+		const [machine, creationTime] = result;
+		if (result.length !== 2 || !machine || !tokenPattern.test(machine) || machine === "00000000-0000-0000-0000-000000000000") return;
+		const machineHash = createHash("sha256").update(machine).digest("hex");
+		const candidate = `win-system-v1:${machineHash}:${creationTime}`;
+		if (bootIdPattern.test(candidate)) bootId = candidate;
+	} catch {
+		// Unsupported or unavailable evidence must not authorize cross-boot recovery.
+	}
+	return bootId;
+}
+
+/** Only a different kernel lifetime from the same Windows installation is proof. */
+export function isPriorWindowsBoot(id: unknown): boolean {
+	if (typeof id !== "string") return false;
+	const previous = bootIdPattern.exec(id);
+	if (!previous) return false;
+	const current = getWindowsBootId();
+	return !!current && current !== id && bootIdPattern.exec(current)?.[1] === previous[1];
 }
 
 /** Call only after proving the old owner dead; otherwise it might still authorize a launch. */
@@ -284,7 +341,7 @@ export function recoverWindowsProcessTree(token: string, receiptStem: string): b
 	if (process.platform !== "win32" || !tokenPattern.test(token) || !receiptStem) return false;
 	try {
 		if (lstatSync(`${receiptStem}.drained`, { throwIfNoEntry: false })?.isFile()) return true;
-		execFileSync(powershell, reapArgs(token), { ...reapOptions(receiptStem), stdio: "pipe" });
+		execFileSync(powershell, reapArgs(token), { ...nativeOptions(receiptStem), stdio: "pipe" });
 		return true;
 	} catch {
 		return false;
@@ -294,10 +351,17 @@ export function recoverWindowsProcessTree(token: string, receiptStem: string): b
 export class WindowsProcessJob {
 	readonly identity: WindowsProcessTree = { kind: "windows-job", token: randomUUID() };
 	private launchAuthorized = false;
+	private launchCancelled = false;
 	private receipt: string | undefined;
 	private rootExitCode: number | undefined;
 
-	get readyLine(): string { return `mpep-windows-job-ready:${this.identity.token}`; }
+	readReadyPid(line: string): number | undefined {
+		const prefix = `mpep-windows-job-ready:${this.identity.token}:`;
+		if (!line.startsWith(prefix)) return;
+		const value = line.slice(prefix.length);
+		const pid = Number(value);
+		if (/^[1-9]\d{0,9}$/.test(value) && pid <= 0x7fffffff) return pid;
+	}
 
 	recordExitLine(line: string): boolean {
 		const prefix = `mpep-windows-job-exit:${this.identity.token}:`;
@@ -308,11 +372,15 @@ export class WindowsProcessJob {
 	}
 
 	reportExitCode(code: number | null): number | null {
-		return this.rootExitCode ?? (code === drainedExitCode ? null : code);
+		return this.rootExitCode ?? (code === drainedExitCode ? null : code === waitedExitCode ? 1 : code);
 	}
 
 	invocation(command: string, args: string[], ownerStart: string, env: NodeJS.ProcessEnv) {
 		if (!/^\d+$/.test(ownerStart)) throw new Error("Cannot identify Windows subagent owner");
+		const commandLine = [command, ...args].map(quote).join(" ");
+		if (commandLine.length + 1 > maxCreateProcessChars) {
+			throw new Error(`Windows RPC command line is ${commandLine.length + 1} UTF-16 code units including NUL; CreateProcessW allows ${maxCreateProcessChars}`);
+		}
 		const supervisor = script([
 			"$app = $env:MPEP_WINDOWS_JOB_APP; $env:MPEP_WINDOWS_JOB_APP = $null",
 			"$line = $env:MPEP_WINDOWS_JOB_LINE; $env:MPEP_WINDOWS_JOB_LINE = $null",
@@ -329,13 +397,15 @@ export class WindowsProcessJob {
 			args: [...psFlags, "-Command", [
 				"$ErrorActionPreference = 'Stop'",
 				`$child = Start-Process -FilePath '${powershell.replace(/'/g, "''")}' -ArgumentList '-NoLogo -NoProfile -NonInteractive -EncodedCommand ${encoded}' -NoNewWindow -PassThru`,
-				"[void]$child.Handle; $child.WaitForExit(); exit $child.ExitCode",
+				"[void]$child.Handle; $child.WaitForExit()",
+				// Do not forward arbitrary inner status as wrapper confirmation.
+				`if ($child.ExitCode -eq ${drainedExitCode}) { exit ${drainedExitCode} }; exit ${waitedExitCode}`,
 			].join("; ")],
 			env: {
 				...env,
 				MPEP_WINDOWS_JOB_SOURCE: native,
 				MPEP_WINDOWS_JOB_APP: command,
-				MPEP_WINDOWS_JOB_LINE: [command, ...args].map(quote).join(" "),
+				MPEP_WINDOWS_JOB_LINE: commandLine,
 			},
 		};
 	}
@@ -346,37 +416,68 @@ export class WindowsProcessJob {
 	}
 
 	authorize(child: ChildProcess): void {
-		if (!child.stdin) throw new Error("Windows RPC supervisor has no stdin");
+		if (this.launchCancelled || !child.stdin) throw new Error("Windows RPC supervisor cannot accept launch authorization");
 		this.launchAuthorized = true;
 		child.stdin.write("\n");
 	}
 
-	hasConfirmedExit(child: ChildProcess): boolean {
-		return child.exitCode === drainedExitCode || (!this.launchAuthorized &&
-			(child.exitCode !== null || child.signalCode !== null));
+	private confirmsExit(code: number | null): boolean {
+		return code === drainedExitCode || (!this.launchAuthorized && code === waitedExitCode);
 	}
 
-	private needsReap(child: ChildProcess): boolean {
-		if (this.hasConfirmedExit(child)) return false;
-		if (this.launchAuthorized) return true;
-		// No process can have entered the job yet. Kill the exact supervisor
-		// through Node's process handle, never via a PID lookup.
+	hasConfirmedExit(child: ChildProcess): boolean {
+		return this.confirmsExit(child.exitCode);
+	}
+
+	private cancelBeforeAuthorization(child: ChildProcess): void {
+		this.launchCancelled = true;
+		// EOF cancels the one-byte handshake. Leave the wrapper alive to wait
+		// on the real supervisor handle and report that it actually exited.
 		child.stdin?.destroy();
-		child.kill();
-		return false;
+	}
+
+	private requireWrapperExit(code: number | null): void {
+		if (!this.confirmsExit(code)) throw new Error("Windows RPC wrapper did not confirm supervisor exit");
 	}
 
 	async stop(child: ChildProcess): Promise<void> {
-		if (this.needsReap(child)) {
-			try {
-				await run(powershell, reapArgs(this.identity.token), reapOptions(this.receipt));
-			} catch (error) {
-				if (!this.hasConfirmedExit(child)) throw error;
-			}
+		if (this.hasConfirmedExit(child)) return;
+		if (!this.launchAuthorized) {
+			this.cancelBeforeAuthorization(child);
+			if (child.exitCode !== null || child.signalCode !== null) return this.requireWrapperExit(child.exitCode);
+			const code = await new Promise<number | null>((resolve, reject) => {
+				const onExit = (code: number | null) => {
+					clearTimeout(timer);
+					resolve(code);
+				};
+				const timer = setTimeout(() => {
+					child.off("exit", onExit);
+					reject(new Error("Windows RPC wrapper did not exit after launch cancellation"));
+				}, wrapperWaitMs);
+				child.once("exit", onExit);
+			});
+			return this.requireWrapperExit(code);
+		}
+		try {
+			await run(powershell, reapArgs(this.identity.token), nativeOptions(this.receipt));
+		} catch (error) {
+			if (!this.hasConfirmedExit(child)) throw error;
 		}
 	}
 
 	force(child: ChildProcess): void {
-		if (this.needsReap(child)) execFileSync(powershell, reapArgs(this.identity.token), { ...reapOptions(this.receipt), stdio: "pipe" });
+		if (this.hasConfirmedExit(child)) return;
+		if (!this.launchAuthorized) {
+			this.cancelBeforeAuthorization(child);
+			if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return this.requireWrapperExit(child.exitCode);
+			// With no delivered exit event, libuv still holds the exact wrapper
+			// process handle. Its PID cannot be recycled during this sync wait.
+			const wait = script(`[MpepProcessJob]::WaitForWrapper(${child.pid}, ${wrapperWaitMs})`);
+			const code = execFileSync(powershell, [...psFlags, "-Command", wait], {
+				...nativeOptions(), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+			}).trim();
+			return this.requireWrapperExit(/^\d+$/.test(code) ? Number(code) : null);
+		}
+		execFileSync(powershell, reapArgs(this.identity.token), { ...nativeOptions(this.receipt), stdio: "pipe" });
 	}
 }

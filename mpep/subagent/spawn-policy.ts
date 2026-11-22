@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
@@ -73,18 +74,40 @@ export function sameDirectory(a: string, b: string): boolean {
 	}
 }
 
-/** Check the header only; a native match can still use Pi's lexical cwd comparison. */
+// Pi's discovery reader bounds header discovery at 1 MiB. Read in chunks and
+// stop at the first parsed entry; never search later messages for a matching id.
+function readFirstSessionEntry(fd: number, chunk: Buffer): Record<string, unknown> | undefined {
+	const limit = 1024 * 1024;
+	const decoder = new StringDecoder("utf8");
+	let scanned = 0;
+	let partial = "";
+	const parse = (line: string) => {
+		if (!line.trim()) return undefined;
+		try { return JSON.parse(line); } catch { return undefined; }
+	};
+	while (scanned < limit) {
+		const size = fs.readSync(fd, chunk, 0, Math.min(chunk.length, limit - scanned), null);
+		if (!size) return parse(partial + decoder.end());
+		scanned += size;
+		const lines = decoder.write(chunk.subarray(0, size)).split("\n");
+		for (let i = 0; i < lines.length - 1; i++) {
+			const entry = parse(partial + lines[i]);
+			if (entry) return entry;
+			partial = "";
+		}
+		partial += lines[lines.length - 1];
+	}
+	return fs.readSync(fd, chunk, 0, 1, null) === 0 ? parse(partial + decoder.end()) : undefined;
+}
+
 function matchingHistoryCwd(file: string, id: string, working: WorkingDirectory, header: Buffer): string | undefined {
 	let fd: number | undefined;
 	try {
 		if (!fs.lstatSync(file).isFile()) return undefined;
 		fd = fs.openSync(file, "r");
-		const n = fs.readSync(fd, header, 0, header.length, 0);
-		const newline = header.subarray(0, n).indexOf(10);
-		if (newline < 0 && n === header.length) return undefined;
-		const first = JSON.parse(header.toString("utf8", 0, newline < 0 ? n : newline).replace(/^\uFEFF/, ""));
-		if (first?.type === "session" && first.id === id && typeof first.cwd === "string" &&
-			sameIdentity(identifyDirectory(first.cwd), working)) return first.cwd;
+		const entry = readFirstSessionEntry(fd, header);
+		if (entry?.type === "session" && entry.id === id && typeof entry.cwd === "string" &&
+			sameIdentity(identifyDirectory(entry.cwd), working)) return entry.cwd;
 		return undefined;
 	} catch {
 		return undefined;
@@ -96,7 +119,7 @@ function matchingHistoryCwd(file: string, id: string, working: WorkingDirectory,
 export function findHistory(cwd: string, id: string, dir: string): string | undefined {
 	const working = identifyDirectory(cwd);
 	const sessionDir = path.resolve(dir);
-	const header = Buffer.alloc(64 * 1024);
+	const header = Buffer.allocUnsafe(4096);
 	const host = SessionManager as typeof SessionManager & {
 		findById?: (cwd: string, id: string, dir: string) => string | undefined;
 	};
@@ -108,7 +131,7 @@ export function findHistory(cwd: string, id: string, dir: string): string | unde
 	} catch { /* Search locally if native discovery is unavailable. */ }
 
 	// Even current Pi can miss histories written through a different spelling of
-	// the same directory. Inspect only the bounded first line, never the transcript.
+	// the same directory. Validate the first parsed entry under Pi's discovery bound.
 	try {
 		for (const entry of fs.readdirSync(sessionDir, { withFileTypes: true })) {
 			if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
@@ -146,7 +169,7 @@ export async function buildSpawn(
 ): Promise<SpawnPlan> {
 	const working = identifyDirectory(cwd);
 	const sessionId = instance.meta.sessionId;
-	const header = history ? Buffer.alloc(64 * 1024) : undefined;
+	const header = history ? Buffer.allocUnsafe(4096) : undefined;
 	const historyCwd = history && header ? matchingHistoryCwd(history, sessionId, working, header) : undefined;
 	if (history && !historyCwd) throw new Error(`Session history does not match the bound subagent cwd: "${history}".`);
 	const assertCwd = () => {
@@ -235,19 +258,32 @@ export async function buildSpawn(
 		extensionSources.push(childMcpPath);
 	}
 	if (agent.output) extensionSources.push(childExtensionPath);
-	const extensions = await resolveSpawnExtensions(extensionSources, working.cwd, deleteGuardPath);
-	args.push(...extensions.resourceArgs);
+	const verifyDispatch = () => {
+		verify?.();
+		assertCwd();
+	};
+	const extensions = await resolveSpawnExtensions(extensionSources, {
+		cwd: historyCwd ?? working.cwd,
+		projectTrusted: inheritTrust,
+		instanceDir: instance.dir,
+		guard: deleteGuardPath,
+		beforeWrite: verifyDispatch,
+	});
 	for (const extensionPath of extensions.paths) args.push("--extension", extensionPath);
+	const assertSpawnInputs = () => {
+		assertCwd();
+		extensions.assertUnchanged();
+	};
 	// The package resolver can yield. Don't write a stale prompt or start in a
 	// replaced directory if this dispatch was superseded during resolution.
 	verify?.();
-	assertCwd();
+	assertSpawnInputs();
 
 	// Always reset the selection, including an empty one, rather than inheriting
 	// an ancestor process's selection. Only names, never config secrets, travel.
 	const env: Record<string, string> = {
 		[MCP_SERVERS_ENV]: JSON.stringify(agent.mcp),
-		[DELETE_GUARD_CHILD_ENV]: "1",
+		[DELETE_GUARD_CHILD_ENV]: extensions.finalGuard,
 	};
 	// Structured output: pass schema + output path through the environment.
 	if (agent.output) {
@@ -264,5 +300,5 @@ export async function buildSpawn(
 		fs.writeFileSync(promptFile, promptBody, "utf-8");
 		args.push("--append-system-prompt", promptFile);
 	}
-	return { cwd: working.cwd, assertCwd, args, env, model, thinking };
+	return { cwd: working.cwd, assertCwd: assertSpawnInputs, args, env, model, thinking };
 }

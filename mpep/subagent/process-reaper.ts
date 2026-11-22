@@ -2,6 +2,7 @@ import { type ChildProcess, execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { type PosixProcessSupervisor } from "./posix-process-supervisor.ts";
 import { type WindowsProcessJob } from "./windows-process-job.ts";
 
 export { recoverWindowsProcessTree, type WindowsProcessTree } from "./windows-process-job.ts";
@@ -151,12 +152,18 @@ export class OwnedProcessReaper {
 	private ownedGroup: number | undefined;
 	private confirmed = false;
 	private readonly windowsJob: WindowsProcessJob | undefined;
+	private readonly posixSupervisor: PosixProcessSupervisor | undefined;
 
-	constructor(child: ChildProcess, windowsJob?: WindowsProcessJob) {
+	constructor(
+		child: ChildProcess,
+		windowsJob?: WindowsProcessJob,
+		posixSupervisor?: PosixProcessSupervisor,
+	) {
 		this.child = child;
+		this.posixSupervisor = posixSupervisor;
 		this.windowsJob = windowsJob;
 		const pid = child.pid;
-		if (pid === undefined || process.platform === "win32") return;
+		if (pid === undefined || process.platform === "win32" || this.posixSupervisor) return;
 		try {
 			this.rememberRoot(readUnixProcess(pid));
 		} catch {
@@ -233,7 +240,7 @@ export class OwnedProcessReaper {
 
 	/** Preserve the tree while the leader still exists, before abort or callbacks. */
 	capture(): void {
-		if (this.confirmed || this.child.pid === undefined || process.platform === "win32") return;
+		if (this.confirmed || this.child.pid === undefined || process.platform === "win32" || this.posixSupervisor) return;
 		try {
 			this.inspectUnix();
 		} catch {
@@ -254,6 +261,7 @@ export class OwnedProcessReaper {
 	hasConfirmedExit(): boolean {
 		if (this.confirmed || this.child.pid === undefined) return true;
 		try {
+			if (this.posixSupervisor) return this.posixSupervisor.hasConfirmedExit();
 			if (process.platform === "win32") return this.windowsJob?.hasConfirmedExit(this.child) ?? false;
 			const { live, unverified } = this.inspectUnix();
 			return live.length === 0 && !unverified;
@@ -264,6 +272,11 @@ export class OwnedProcessReaper {
 
 	async stop(): Promise<void> {
 		if (this.hasConfirmedExit()) return;
+		if (this.posixSupervisor) {
+			await this.posixSupervisor.stop();
+			this.confirmed = true;
+			return;
+		}
 		if (this.windowsJob) {
 			await this.windowsJob.stop(this.child);
 			this.confirmed = true;
@@ -292,6 +305,11 @@ export class OwnedProcessReaper {
 	force(): void {
 		const pid = this.child.pid;
 		if (this.confirmed || pid === undefined) return;
+		if (this.posixSupervisor) {
+			this.posixSupervisor.force();
+			this.confirmed = true;
+			return;
+		}
 		if (process.platform === "win32") {
 			if (!this.windowsJob) throw new Error("Cannot verify an uncontained Windows RPC process");
 			this.windowsJob.force(this.child);
