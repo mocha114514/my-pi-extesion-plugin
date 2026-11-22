@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { writerReceiptFailure, type WriterRecovery } from "./storage-recovery.ts";
 
 // Keep the first four byte offsets in sync with posix-supervisor.c. The last
 // byte versions the persistent receipt; the command byte is not a receipt.
@@ -116,29 +117,30 @@ function initializeState(state: string, persistent: boolean): number {
 const abandonedState = new FinalizationRegistry(closeStateFd);
 
 /** Only called after proving the owner died, so no future owner write can arm this gate. */
-export function recoverPosixProcessTree(receipt: string, starting: boolean): boolean {
+export function recoverPosixProcessTree(receipt: string, starting: boolean): WriterRecovery {
 	let fd: number;
 	try {
 		fd = fs.openSync(receipt, fs.constants.O_RDWR | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
 	} catch (error) {
 		// No receipt can precede a fork of the RPC child. A spawned journal,
 		// however, is not allowed to lose its already-created state file.
-		return starting && (error as NodeJS.ErrnoException).code === "ENOENT";
+		if (starting && (error as NodeJS.ErrnoException).code === "ENOENT") return "confirmed";
+		return writerReceiptFailure(error);
 	}
 	try {
-		if (!fs.fstatSync(fd).isFile()) return false;
+		if (!fs.fstatSync(fd).isFile()) return "blocked";
 		const bytes = Buffer.alloc(STATE_HEADER.length + 1);
-		if (fs.readSync(fd, bytes, 0, bytes.length, 0) !== STATE_HEADER.length || bytes[4] !== STATE_HEADER[4]) return false;
+		if (fs.readSync(fd, bytes, 0, bytes.length, 0) !== STATE_HEADER.length || bytes[4] !== STATE_HEADER[4]) return "blocked";
 		const [ready, command, done, armed] = bytes;
-		if ((ready !== 0 && ready !== READY) || (done !== 0 && done !== DRAINED)) return false;
-		if (armed === 0) return command === 0 || command === 84 || command === 75; // Blank, T, K; never G.
-		if (armed !== ARMED || ready !== READY || done !== DRAINED) return false;
+		if ((ready !== 0 && ready !== READY) || (done !== 0 && done !== DRAINED)) return "blocked";
+		if (armed === 0) return command === 0 || command === 84 || command === 75 ? "confirmed" : "blocked"; // Blank, T, K; never G.
+		if (armed !== ARMED || ready !== READY || done !== DRAINED) return "blocked";
 		// If the supervisor died just after pwrite rather than after fsync,
 		// complete the sync here. It can only write D after containment drains.
 		fs.fsyncSync(fd);
-		return true;
-	} catch {
-		return false;
+		return "confirmed";
+	} catch (error) {
+		return writerReceiptFailure(error);
 	} finally {
 		closeStateFd(fd);
 	}

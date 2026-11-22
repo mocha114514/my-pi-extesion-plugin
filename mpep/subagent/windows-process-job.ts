@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { writerReceiptFailure, type WriterRecovery } from "./storage-recovery.ts";
 
 const powershell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 const run = promisify(execFile);
@@ -353,14 +354,23 @@ export function isPriorWindowsBoot(id: unknown): boolean {
 }
 
 /** Call only after proving the old owner dead; otherwise it might still authorize a launch. */
-export function recoverWindowsProcessTree(token: string, receiptStem: string): boolean {
-	if (process.platform !== "win32" || !tokenPattern.test(token) || !receiptStem) return false;
+export function recoverWindowsProcessTree(token: string, receiptStem: string): WriterRecovery {
+	if (process.platform !== "win32" || !tokenPattern.test(token) || !receiptStem) return "blocked";
 	try {
-		if (lstatSync(`${receiptStem}.drained`, { throwIfNoEntry: false })?.isFile()) return true;
+		const receipt = lstatSync(`${receiptStem}.drained`, { throwIfNoEntry: false });
+		if (receipt) return receipt.isFile() ? "confirmed" : "blocked";
+	} catch (error) {
+		// An unreadable receipt is not an absent receipt. Do not signal the job
+		// until the read has succeeded, or keep reaping because a probe failed.
+		return writerReceiptFailure(error);
+	}
+	try {
 		execFileSync(powershell, reapArgs(token), { ...nativeOptions(receiptStem), stdio: "pipe" });
-		return true;
+		return "confirmed";
 	} catch {
-		return false;
+		// The helper may already have signalled or terminated the job. Its
+		// failure does not justify running the reaper again on each context.
+		return "blocked";
 	}
 }
 

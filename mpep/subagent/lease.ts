@@ -5,6 +5,7 @@ import { dirname, join, toNamespacedPath } from "node:path";
 import { comparePosixLeaseIdentity, getPosixLeaseIdentity, type PosixLeaseIdentity } from "./posix-lease-identity.ts";
 import { recoverPosixProcessTree, syncPosixDirectory, type PosixProcessTree } from "./posix-process-supervisor.ts";
 import { getSelfStartId, processStartIdsProveReuse, readProcessStartId } from "./process-reaper.ts";
+import type { WriterRecovery } from "./storage-recovery.ts";
 import { getWindowsBootId, isPriorWindowsBoot, recoverWindowsProcessTree, type WindowsProcessTree } from "./windows-process-job.ts";
 
 interface ProcessIdentity {
@@ -20,6 +21,7 @@ interface Owner extends ProcessIdentity {
 }
 
 type WriterTree = WindowsProcessTree | PosixProcessTree;
+type PendingWriter = Pick<ForeignOwner, "writerPid" | "writerKind" | "writerReceiptRetry">;
 
 type Writer = { state: "stopped" } | (
 	({ state: "starting" } | ({ state: "spawned"; pidKind?: "windows-supervisor" | "posix-supervisor" } & ProcessIdentity)) & { tree?: WriterTree }
@@ -77,7 +79,7 @@ function writerReceipt(slot: string, tree: WriterTree): string {
 	return tree.kind === "posix-supervisor" ? `${stem}.posix` : stem;
 }
 
-function pendingWriter(slot: string): Pick<ForeignOwner, "writerPid" | "writerKind"> | undefined {
+function pendingWriter(slot: string): PendingWriter | undefined {
 	const writer = readRecord<Writer>(`${slot}.writer`);
 	// The old marker has no writer identity to verify. New launches never create it.
 	if (writer === undefined) return hasMarker(`${slot}.unconfirmed`) ? {} : undefined;
@@ -85,24 +87,30 @@ function pendingWriter(slot: string): Pick<ForeignOwner, "writerPid" | "writerKi
 	if (writer?.state !== "starting" && writer?.state !== "spawned") return {};
 	const spawned = writer.state === "spawned" && isProcessIdentity(writer) ? writer : undefined;
 	const pending = spawned ? { writerPid: spawned.pid } : {};
-	if (writer.tree !== undefined) {
-		const { tree } = writer;
-		if (!tree || typeof tree.token !== "string" || !/^[a-f0-9-]{36}$/.test(tree.token)) return {};
-		if (tree.kind === "posix-supervisor") {
-			const supervisor = spawned?.pidKind === tree.kind ? pending : {};
-			return (process.platform === "linux" || process.platform === "darwin") &&
-				recoverPosixProcessTree(writerReceipt(slot, tree), writer.state === "starting")
-				? undefined : { ...supervisor, writerKind: tree.kind };
-		}
-		// Older job journals recorded the bootstrap wrapper. Do not report its
-		// PID as a supervisor PID, but still use the job token for recovery.
-		const supervisor = spawned?.pidKind === "windows-supervisor" ? pending : {};
-		if (tree.kind !== "windows-job") return supervisor;
-		return recoverWindowsProcessTree(tree.token, writerReceipt(slot, tree)) ? undefined : { ...supervisor, writerKind: tree.kind };
+	if (writer.tree === undefined) {
+		// A legacy journal has no containment proof. The absence of a leader
+		// or its group does not rule out detached groups or adopted descendants.
+		return pending;
 	}
-	// A legacy journal has no containment proof. The absence of a leader
-	// or its group does not rule out detached groups or adopted descendants.
-	return pending;
+	const { tree } = writer;
+	if (!tree || typeof tree.token !== "string" || !/^[a-f0-9-]{36}$/.test(tree.token)) return {};
+	// Older job journals recorded the bootstrap wrapper. Do not report its
+	// PID as a supervisor PID, but still use the job token for recovery.
+	const pidKind = tree.kind === "posix-supervisor" ? tree.kind : "windows-supervisor";
+	const supervisor = spawned?.pidKind === pidKind ? pending : {};
+	if (tree.kind !== "posix-supervisor" && tree.kind !== "windows-job") return supervisor;
+	const receipt = writerReceipt(slot, tree);
+	let recovery: WriterRecovery = "blocked";
+	if (tree.kind === "windows-job") recovery = recoverWindowsProcessTree(tree.token, receipt);
+	else if (process.platform === "linux" || process.platform === "darwin") {
+		recovery = recoverPosixProcessTree(receipt, writer.state === "starting");
+	}
+	if (recovery === "confirmed") return undefined;
+	return {
+		...supervisor,
+		writerKind: tree.kind,
+		...(recovery === "retryable" && { writerReceiptRetry: true as const }),
+	};
 }
 
 function publishRecord(target: string, record: Owner | Writer | number, durable = false): void {
@@ -240,6 +248,8 @@ export interface ForeignOwner {
 	/** A supervised writer's PID is diagnostic only; containment receipts authorize recovery. */
 	writerPid?: number;
 	writerKind?: "windows-job" | "posix-supervisor";
+	/** Only a transient read of a dead local owner's drain proof requests another probe. */
+	writerReceiptRetry?: true;
 }
 
 export type LeaseClaim = { lease: InstanceLease } | { foreignOwner: ForeignOwner };

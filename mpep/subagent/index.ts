@@ -551,6 +551,7 @@ export default function (pi: ExtensionAPI): void {
 		if (exact) return pool.recheckForeign(exact);
 		const discovered = pool.retryExactDiscovery(ref);
 		if (discovered) return discovered;
+		pool.assertSuffixDiscoveryComplete();
 		const matches = pool.list().filter((i) => i.meta.id.endsWith(`-${ref}`));
 		if (matches.length > 1) {
 			throw new Error(

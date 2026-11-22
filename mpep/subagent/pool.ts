@@ -1143,6 +1143,16 @@ export class InstancePool {
 		if (this.leases.size) enqueueRetiredPool(this);
 	}
 
+	/** Suppress the original dispatch independently of stop and drop cleanup. */
+	private trySealRetiredAbortIntent(instance: Instance, lease: InstanceLease): void {
+		const pending = this.pendingAborts.get(instance);
+		if (pending?.phase !== "intent") return;
+		// Sealing only fences recovery of the result. It proves neither writer
+		// exit nor drop completion, and an unproven live name still blocks it.
+		try { this.sealAbortIntent(instance, lease, pending); }
+		catch { /* The final handoff still requires the barrier under this lease. */ }
+	}
+
 	private finishRetiredLease(instance: Instance, lease: InstanceLease, client?: RpcSubprocess): boolean {
 		if (!this.preparedRetirements.has(lease)) {
 			this.prepareRetiredLease(instance, lease, client);
@@ -1167,8 +1177,8 @@ export class InstancePool {
 		}
 		let pending = this.pendingAborts.get(instance);
 		if (pending?.phase === "intent") {
-			// The foreground abort may have failed before the rename or after it.
-			// Finish the same barrier before clearing any journal or handing off.
+			// The independent retry may have failed or found an uncertain move.
+			// Handoff still requires the barrier before clearing any writer journal.
 			pending = this.sealAbortIntent(instance, lease, pending);
 		}
 		if (pending?.phase === "stop" || pending?.phase === "running") {
@@ -1226,6 +1236,7 @@ export class InstancePool {
 		for (const [instance, lease] of this.leases) {
 			if (this.finalizingExit) return false;
 			try {
+				this.trySealRetiredAbortIntent(instance, lease);
 				if (this.dropStorageInFlight(instance)) {
 					this.publishFailedDrop(instance, lease);
 					continue;
@@ -1250,6 +1261,7 @@ export class InstancePool {
 		this.finalizingExit = true;
 		for (const [instance, lease] of this.leases) {
 			try {
+				this.trySealRetiredAbortIntent(instance, lease);
 				const client = this.processFor(instance);
 				const inFlight = this.dropStorageInFlight(instance);
 				if (!inFlight) {
@@ -1373,16 +1385,26 @@ export class InstancePool {
 	retryExactDiscovery(id: string): Instance | undefined {
 		const key = canonicalId(id);
 		if (this.closed || !key || !this.discoveryRetry.needsKey(key)) return undefined;
-		const found = this.discoverKey(key, true);
+		const found = this.discoverKey(key, id);
 		if (found) this.emit();
-		return found?.meta.id === id ? found : undefined;
+		return found;
+	}
+
+	/** A suffix is a convenience, not an identity: never pick the only *visible*
+	 * match if discovery could still be hiding another instance. */
+	assertSuffixDiscoveryComplete(): void {
+		if (!this.discoveryRetry.complete) {
+			throw new Error("Subagent discovery is incomplete. Use the full instance ID, or retry subagent_list before using a suffix.");
+		}
 	}
 
 	retryDiscoveryForContext(): void {
 		if (this.closed) return;
 		if (this.discoveryRetry.needsDirectory) {
 			this.recoverFromDisk();
-			return;
+			if (this.discoveryRetry.enumerated) return;
+			// Directory listing and named lookup can have different permissions.
+			// Continue with the bounded batch even if enumeration is still unavailable.
 		}
 		let changed = false;
 		for (const key of this.discoveryRetry.nextKeys()) {
@@ -1391,22 +1413,27 @@ export class InstancePool {
 		if (changed) this.emit();
 	}
 
-	private discoverKey(key: string, explicit = false): Instance | undefined {
+	private discoverKey(key: string, expectedId?: string): Instance | undefined {
 		return this.discoveryRetry.probe(key, () => {
 			const existing = this.instances.get(key);
-			if (existing && !existing.foreignOwner) return existing;
+			if (existing && !existing.foreignOwner) {
+				return expectedId === undefined || existing.meta.id === expectedId ? existing : undefined;
+			}
 			const dir = this.directoryFor(key);
 			const meta = readMeta(dir)?.meta;
+			if (expectedId !== undefined && meta && meta.id !== expectedId) {
+				// A differently spelled lookup may share this path. Leave its actual
+				// occupant discoverable without touching the registry or acquiring its lease.
+				this.discoveryRetry.defer(key);
+				return undefined;
+			}
 			const same = meta && existing && this.sameInstance(existing.meta, meta);
 			// Never repurpose another child session's outstanding references.
 			if (existing && !same) this.instances.delete(key);
 			const instance = meta ? this.load(dir, meta, same ? existing : undefined) : undefined;
 			if (!instance && same) this.instances.delete(key);
-			if (instance?.foreignOwner && hasTemporaryLeaseCleanup(instanceLeaseDir(this.sessionKey, key))) {
-				this.discoveryRetry.defer(key);
-			}
 			return instance;
-		}, explicit);
+		}, expectedId !== undefined);
 	}
 
 	private sameInstance(a: InstanceMeta, b: InstanceMeta): boolean {
@@ -1467,7 +1494,16 @@ export class InstancePool {
 				if (!loaded) releaseUnregisteredLease(this.sessionKey, leaseDir, lease);
 			}
 		}
-		this.instances.set(canonicalId(snapshot.id), instance);
+		const key = canonicalId(snapshot.id);
+		this.instances.set(key, instance);
+		// An exact check can be the first to see receipt I/O after a foreign owner
+		// dies. Use the same bounded context queue as a cold scan: do not poll live
+		// owners, and do not abandon a known key merely because the outage persists.
+		if (instance.foreignOwner && (instance.foreignOwner.writerReceiptRetry || hasTemporaryLeaseCleanup(leaseDir))) {
+			this.discoveryRetry.defer(key);
+		} else {
+			this.discoveryRetry.resolved(key);
+		}
 		// Discovery may first succeed on list, an exact lookup, or a handoff. Stage
 		// only an owned unread mailbox; the context projection deduplicates the notice.
 		if (!instance.foreignOwner && instance.meta.unread) this.onDiscoveredUnread?.(instance);
