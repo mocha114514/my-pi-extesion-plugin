@@ -36,13 +36,17 @@ interface WorkingDirectory {
 	ino: bigint;
 }
 
-function identifyDirectory(input: string): WorkingDirectory {
-	// Like Pi, collapse dot segments before following links. Drive-relative roots
-	// are not an absolute location on Windows, even though node:path accepts them.
+function isAbsoluteCwd(input: string): boolean {
+	// Drive-relative roots are not an absolute location on Windows, even though node:path accepts them.
 	const driveRelativeRoot = process.platform === "win32" && /^[\\/]+$/.test(path.parse(input).root);
-	if (!path.isAbsolute(input) || driveRelativeRoot) {
+	return path.isAbsolute(input) && !driveRelativeRoot;
+}
+
+function identifyDirectory(input: string): WorkingDirectory {
+	if (!isAbsoluteCwd(input)) {
 		throw new Error(`Subagent cwd must be an absolute path: "${input}".`);
 	}
+	// Like Pi, collapse dot segments before following links.
 	const normalized = path.resolve(input);
 	let cwd: string;
 	let stat: fs.BigIntStats;
@@ -75,8 +79,9 @@ export function sameDirectory(a: string, b: string): boolean {
 }
 
 const DISCOVERY_HEADER_LIMIT = 1024 * 1024;
+const HEADER_OVER_LIMIT = Symbol("session header over discovery limit");
 
-// Like Pi 0.85.1, skip malformed lines and parsed falsy values, but never
+// Like Pi, skip malformed lines and parsed falsy values, but never
 // search past the first parsed truthy entry, even if it isn't a session header.
 function readFirstSessionEntry(fd: number, chunk: Buffer, limit: number): unknown {
 	const decoder = new StringDecoder("utf8");
@@ -98,98 +103,181 @@ function readFirstSessionEntry(fd: number, chunk: Buffer, limit: number): unknow
 		}
 		partial += lines[lines.length - 1];
 	}
-	return fs.readSync(fd, chunk, 0, 1, null) === 0 ? parse(partial + decoder.end()) : undefined;
+	return fs.readSync(fd, chunk, 0, 1, null) === 0 ? parse(partial + decoder.end()) : HEADER_OVER_LIMIT;
 }
 
-function matchingHistoryCwd(
-	file: string,
-	id: string,
-	working: WorkingDirectory,
-	header: Buffer,
-	limit = DISCOVERY_HEADER_LIMIT,
-): string | undefined {
-	let fd: number | undefined;
+interface HistoryHeader {
+	id: string;
+	cwd?: string;
+}
+
+type HeaderRead = HistoryHeader | typeof HEADER_OVER_LIMIT | undefined;
+
+function readHistoryHeader(fd: number, chunk: Buffer, limit: number): HeaderRead {
+	const entry = readFirstSessionEntry(fd, chunk, limit);
+	if (entry === HEADER_OVER_LIMIT) return entry;
+	if (!entry || typeof entry !== "object" || !("type" in entry) || entry.type !== "session" ||
+		!("id" in entry) || typeof entry.id !== "string" || !entry.id) return undefined;
+	return { id: entry.id, cwd: "cwd" in entry && typeof entry.cwd === "string" ? entry.cwd : undefined };
+}
+
+function readFileHistoryHeader(file: string, chunk: Buffer, limit: number): HeaderRead {
+	const fd = fs.openSync(file, "r");
 	try {
-		if (!fs.lstatSync(file).isFile()) return undefined;
-		fd = fs.openSync(file, "r");
-		const entry = readFirstSessionEntry(fd, header, limit);
-		if (entry && typeof entry === "object" && "type" in entry && entry.type === "session" &&
-			"id" in entry && entry.id === id && "cwd" in entry && typeof entry.cwd === "string" &&
-			sameIdentity(identifyDirectory(entry.cwd), working)) return entry.cwd;
-		return undefined;
-	} catch {
-		return undefined;
+		return readHistoryHeader(fd, chunk, limit);
 	} finally {
-		if (fd !== undefined) fs.closeSync(fd);
+		fs.closeSync(fd);
 	}
 }
 
-export function findHistory(cwd: string, id: string, dir: string, options?: { coldResume: boolean }): string | undefined {
-	const working = identifyDirectory(cwd);
-	const sessionDir = path.resolve(dir);
-	const header = Buffer.allocUnsafe(4096);
+function matchesHistoryCwd(cwd: string | undefined, working: WorkingDirectory): cwd is string {
+	if (cwd === undefined) return false;
+	try {
+		return sameIdentity(identifyDirectory(cwd), working);
+	} catch {
+		return false;
+	}
+}
+
+function matchingHistoryCwd(file: string, id: string, working: WorkingDirectory, chunk: Buffer): string | undefined {
+	try {
+		if (!fs.lstatSync(file).isFile()) return undefined;
+		const header = readFileHistoryHeader(file, chunk, Infinity);
+		if (header && header !== HEADER_OVER_LIMIT && header.id === id && matchesHistoryCwd(header.cwd, working)) {
+			return header.cwd;
+		}
+	} catch { /* An unreadable or changed file cannot authorize startup. */ }
+	return undefined;
+}
+
+interface HistorySelection {
+	file: string;
+	cwd?: string;
+	limit: number;
+}
+
+function unverifiedHistory(id: string, file: string, cause?: unknown): Error {
+	return new Error(`Cannot verify the saved Pi session "${id}": ${file}`, { cause });
+}
+
+/** Keep and cold resume must agree on the file before keep requests a writable handle. */
+function selectHistory(
+	working: WorkingDirectory | undefined,
+	id: string,
+	sessionDir: string,
+	coldResume: boolean,
+	keeping: boolean,
+): HistorySelection | undefined {
+	const chunk = Buffer.allocUnsafe(4096);
 	const host = SessionManager as typeof SessionManager & {
 		findById?: (cwd: string, id: string, dir: string) => string | undefined;
 	};
+	let native: string | undefined;
 	try {
-		const native = host.findById?.(working.cwd, id, sessionDir);
-		if (native && path.dirname(path.resolve(native)) === sessionDir && matchingHistoryCwd(native, id, working, header)) {
-			return native;
+		if (working) native = host.findById?.(working.cwd, id, sessionDir);
+	} catch { /* Pi 0.85.1 and hosts without native discovery use the local scan. */ }
+	if (working && native && path.dirname(path.resolve(native)) === sessionDir) {
+		let header: HeaderRead;
+		let regular = false;
+		try {
+			regular = fs.lstatSync(native).isFile();
+			if (regular) header = readFileHistoryHeader(native, chunk, DISCOVERY_HEADER_LIMIT);
+		} catch (error) {
+			if (keeping) throw unverifiedHistory(id, native, error);
 		}
-	} catch { /* Search locally if native discovery is unavailable. */ }
+		if (header && header !== HEADER_OVER_LIMIT && header.id === id) {
+			if (matchesHistoryCwd(header.cwd, working)) return { file: native, cwd: header.cwd, limit: DISCOVERY_HEADER_LIMIT };
+		} else if (keeping && regular) {
+			throw unverifiedHistory(id, native);
+		}
+	}
 
-	// Even current Pi can miss histories written through a different spelling of
-	// the same directory. Validate the first parsed entry under Pi's discovery bound.
-	const coldCandidates: string[] = [];
+	let entries: fs.Dirent[];
 	try {
-		for (const entry of fs.readdirSync(sessionDir, { withFileTypes: true })) {
-			if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
-			const file = path.join(sessionDir, entry.name);
-			if (matchingHistoryCwd(file, id, working, header)) return file;
-			if (options?.coldResume && entry.name.endsWith(`_${id}.jsonl`)) coldCandidates.push(file);
+		entries = fs.readdirSync(sessionDir, { withFileTypes: true });
+	} catch (error) {
+		if (keeping) throw unverifiedHistory(id, sessionDir, error);
+		return undefined;
+	}
+
+	// Use enumeration order, not mtime. The bounded identity scan also finds
+	// aliases that Pi's native (lexical cwd) lookup misses. Only after that scan
+	// can a timestamp_ID.jsonl over the discovery bound win explicit --session.
+	// A named file whose header cannot be verified is evidence that the
+	// history may be unavailable, not proof that history is absent.
+	const namedSuffix = `_${id}.jsonl`;
+	let unverified: string | undefined;
+	const oversized: string[] = [];
+	let selected: HistorySelection | undefined;
+	const inspect = (file: string, named: boolean, limit: number): boolean => {
+		let header: HeaderRead;
+		try {
+			if (!fs.lstatSync(file).isFile()) return false;
+			header = readFileHistoryHeader(file, chunk, limit);
+		} catch {
+			if (named) unverified ??= file;
+			return false;
 		}
-	} catch { /* No accessible session directory. */ }
-	// A named continuation already has its stored Pi session ID. Only extend the
-	// scan for its timestamp_ID.jsonl candidates, never for unrelated transcripts.
-	return coldCandidates.find((file) => matchingHistoryCwd(file, id, working, header, Infinity) !== undefined);
+		if (header === HEADER_OVER_LIMIT) {
+			if (named && coldResume) oversized.push(file);
+			return false;
+		}
+		if (!header) {
+			if (named) unverified ??= file;
+			return false;
+		}
+		if (header.id !== id) return false;
+		if (working && !matchesHistoryCwd(header.cwd, working)) {
+			if (!header.cwd || !isAbsoluteCwd(header.cwd)) unverified ??= file;
+			return false;
+		}
+		// Without a live cwd identity we can still pin a unique transcript. Two
+		// copies cannot be resolved safely until the original cwd is available.
+		if (selected) throw new Error(`Cannot choose the saved Pi session "${id}" without a verified cwd: ${selected.file}, ${file}`);
+		selected = { file, cwd: header.cwd, limit };
+		return working !== undefined;
+	};
+	for (const entry of entries) {
+		if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+		if (inspect(path.join(sessionDir, entry.name), entry.name.endsWith(namedSuffix), DISCOVERY_HEADER_LIMIT)) return selected;
+	}
+	for (const file of oversized) {
+		if (inspect(file, true, Infinity)) return selected;
+	}
+	if (keeping && unverified) throw unverifiedHistory(id, unverified);
+	return selected;
 }
 
-/** Pin Pi's transcript in a leased instance directory, independently of its launch cwd. */
-export function syncKeptHistory(dir: string, id: string): boolean {
-	const header = Buffer.allocUnsafe(4096);
-	let verified = false;
-	let unverified: string | undefined;
-	for (const name of fs.readdirSync(dir)) {
-		if (!name.endsWith(".jsonl")) continue;
-		const file = path.join(dir, name);
-		let fd: number | undefined;
-		let sessionId: string | undefined;
-		try {
-			if (fs.lstatSync(file).isFile()) {
-				// Read and flush the same file. The filename is not proof of Pi's ID,
-				// and the original working directory need not exist to keep its bytes.
-				fd = fs.openSync(file, process.platform === "win32" ? "r+" : "r");
-				// Only Pi's filename for this exact session justifies an unbounded
-				// header read. Keep discovery of other JSONL files bounded as on resume.
-				const limit = name.endsWith(`_${id}.jsonl`) ? Infinity : DISCOVERY_HEADER_LIMIT;
-				const entry = readFirstSessionEntry(fd, header, limit);
-				if (entry && typeof entry === "object" && "type" in entry && entry.type === "session" &&
-					"id" in entry && typeof entry.id === "string" && entry.id) {
-					sessionId = entry.id;
-					if (sessionId === id) fs.fsyncSync(fd);
-				}
-			}
-		} catch (error) {
-			if (sessionId === id) throw error; // Do not acknowledge a failed payload flush.
-			// Track the unverified entry below, rather than treating it as absent.
-		} finally {
-			if (fd !== undefined) fs.closeSync(fd);
+export function findHistory(cwd: string, id: string, dir: string, options?: { coldResume: boolean }): string | undefined {
+	return selectHistory(identifyDirectory(cwd), id, path.resolve(dir), options?.coldResume === true, false)?.file;
+}
+
+/** Pin only the selected transcript; archival keep does not require the old cwd to exist. */
+export function syncKeptHistory(dir: string, id: string, cwd?: string): boolean {
+	let working: WorkingDirectory | undefined;
+	try {
+		if (cwd !== undefined) working = identifyDirectory(cwd);
+	} catch { /* Do not touch or recreate an unavailable launch cwd. */ }
+	const selected = selectHistory(working, id, path.resolve(dir), true, true);
+	if (!selected) return false;
+
+	const { file, limit } = selected;
+	const entry = fs.lstatSync(file, { bigint: true });
+	if (!entry.isFile()) throw unverifiedHistory(id, file);
+	const fd = fs.openSync(file, process.platform === "win32" ? "r+" : "r");
+	try {
+		// Revalidate on the descriptor we flush, not a separate read handle.
+		const opened = fs.fstatSync(fd, { bigint: true });
+		if (!opened.isFile() || entry.dev !== opened.dev || entry.ino !== opened.ino) throw unverifiedHistory(id, file);
+		const header = readHistoryHeader(fd, Buffer.allocUnsafe(4096), limit);
+		if (!header || header === HEADER_OVER_LIMIT || header.id !== id || header.cwd !== selected.cwd) {
+			throw unverifiedHistory(id, file);
 		}
-		if (sessionId === id) verified = true;
-		else if (!sessionId || name.endsWith(`_${id}.jsonl`)) unverified ??= file;
+		fs.fsyncSync(fd);
+	} finally {
+		fs.closeSync(fd);
 	}
-	if (!verified && unverified) throw new Error(`Cannot verify the saved Pi session "${id}": ${unverified}`);
-	return verified;
+	return true;
 }
 
 /** Pi's CLI treats only '*' as a wildcard; every other character is literal. */
@@ -221,7 +309,7 @@ export async function buildSpawn(
 	const sessionId = instance.meta.sessionId;
 	const header = history ? Buffer.allocUnsafe(4096) : undefined;
 	// Pi opens this selected file explicitly with --session, not via discovery.
-	const readHistoryCwd = () => history && header ? matchingHistoryCwd(history, sessionId, working, header, Infinity) : undefined;
+	const readHistoryCwd = () => history && header ? matchingHistoryCwd(history, sessionId, working, header) : undefined;
 	const historyCwd = readHistoryCwd();
 	if (history && !historyCwd) throw new Error(`Session history does not match the bound subagent cwd: "${history}".`);
 	const assertCwd = () => {

@@ -122,7 +122,7 @@ export default function (pi: ExtensionAPI): void {
 			pool?.retire();
 			clearSessionNotices();
 			deleteApprovals.closeAll("Main session was replaced.");
-			const next = pool = new InstancePool(key);
+			const next = pool = new InstancePool(key, stageRecoveryReminder);
 			stopObservingReleases = onRetiredLeaseRelease(key, release => {
 				if (closed || pool !== next || !ctx || sessionKey(ctx) !== key) return "retry";
 				const recovered = next.recoverReleasedInstance(release);
@@ -186,6 +186,7 @@ export default function (pi: ExtensionAPI): void {
 							// A failed write or explicit preflight rejection did not add another run.
 							// A transport or provider failure after dispatch still has an end time.
 							delivery.promptEndedAt = !followUp || (sent && !preflightRejected) ? Date.now() : previousEnd;
+							currentPool.observePromptEnd(instance, delivery);
 						},
 					}, !expectsOutput && !followUp ? (text) => {
 						// Snapshot before resolving the prompt: reload or synchronous exit can
@@ -548,6 +549,8 @@ export default function (pi: ExtensionAPI): void {
 	function resolveInstance(pool: InstancePool, ref: string): Instance | undefined {
 		const exact = pool.get(ref);
 		if (exact) return pool.recheckForeign(exact);
+		const discovered = pool.retryExactDiscovery(ref);
+		if (discovered) return discovered;
 		const matches = pool.list().filter((i) => i.meta.id.endsWith(`-${ref}`));
 		if (matches.length > 1) {
 			throw new Error(
@@ -1019,9 +1022,9 @@ export default function (pi: ExtensionAPI): void {
 		label: "List Subagents",
 		description:
 			"List the subagent instances of the current session with their status " +
-			"(running / awaiting decision / kept / recovered leftover), whether the process is alive, " +
-			"an UNREAD marker on results not yet fetched via subagent_check, and each latest task's start time " +
-			"and elapsed duration (not lifetime totals). " +
+			"(starting / running / awaiting decision / kept / recovered leftover / deleting), whether the process is alive, " +
+			"and an UNREAD marker on results not yet fetched via subagent_check. " +
+			"Timing describes the latest task (not the instance lifetime) and is omitted during startup and deletion cleanup. " +
 			"Inspect any pending child deletion requests with subagent_delete_approval({ action: \"list\" }).",
 		promptSnippet: "list the subagent instances of the current session",
 		parameters: Type.Object({}),
@@ -1038,6 +1041,8 @@ export default function (pi: ExtensionAPI): void {
 							: i.client?.alive
 								? "resident"
 								: "no process";
+						const transition = currentPool.listTransition(i);
+						if (transition) return `  ${i.meta.id} [${transition}, ${live}] agent=${i.meta.agent}`;
 						const unread = !i.foreignOwner && i.meta.unread ? " UNREAD (call subagent_check)" : "";
 						return `  ${i.meta.id} [${i.meta.status}, ${live}${unread}] agent=${i.meta.agent} ` +
 							`task="${truncate(i.meta.task, 80)}"\n    ${formatRunTiming(currentPool.metaWithRunTiming(i), now)}`;
@@ -1175,6 +1180,7 @@ export default function (pi: ExtensionAPI): void {
 		const current = pool;
 		if (closed || !current || sessionKey(context) !== current.sessionKey) return;
 		retryRetiredLeaseReleases(current.sessionKey);
+		current.retryDiscoveryForContext();
 		const actionable: Instance[] = [];
 		for (const [childSessionId, { instance, mailbox, unreadOnly }] of pendingReminders) {
 			// A tool can read, drop or replace this mailbox before the next context.

@@ -1,0 +1,142 @@
+/** On-disk mailbox schema and read views. A provisional kept-read record is not an acknowledgement. */
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { canonicalId } from "./paths.ts";
+import { recoveryMailbox } from "./retired-pools.ts";
+import type { RunTiming } from "./timing.ts";
+
+export const META_FILE = "meta.json";
+export const KEPT_READ_FILE = ".kept-read.json";
+export const SAFE_ID = /^[A-Za-z0-9_-]+$/;
+
+export type InstanceStatus = "running" | "awaiting_decision" | "kept" | "recovered";
+
+export interface InstanceMeta extends RunTiming {
+	readonly id: string;
+	agent: string;
+	/** Absolute working directory, fixed at creation; absent on older metadata. */
+	cwd?: string;
+	/** Pi session id (uuid); the session file is <dir>/<timestamp>_<sessionId>.jsonl. */
+	readonly sessionId: string;
+	task: string;
+	model?: string;
+	thinking?: string;
+	createdAt: number;
+	updatedAt: number;
+	status: InstanceStatus;
+	/** Informational only; the lease, not meta.json, authorizes writes. */
+	ownerPid?: number;
+	ownerStartId?: string;
+	/** An unread result survives restart and is spared by the settle sweep. */
+	unread?: boolean;
+	/** A checked recovery mailbox must not be projected again after reload. */
+	readMailbox?: string;
+	lastError?: string;
+	/** Warm continuations honor the spawn-time contract, not edited agent definitions. */
+	hasStructuredOutput?: boolean;
+	/** Identifies the dispatch that committed, even when wall-clock timestamps coincide. */
+	dispatchId?: string;
+	/** An abort or admitted drop may revoke delivery even if the child left output on disk. */
+	resultSuppressed?: true;
+	/** Set only after the dispatch retired or its writer was confirmed stopped. */
+	abortConfirmed?: true;
+}
+
+export interface KeptReadIntent {
+	version: 1;
+	sessionId: string;
+	mailbox: string;
+	previousReadMailbox?: string;
+	/** Older intents still protect unread, but cannot identify the exact replacement. */
+	readMetaSha256?: string;
+}
+
+interface StoredInstanceMeta {
+	meta: InstanceMeta;
+	bytes: Buffer;
+}
+
+interface DiskInstanceMeta {
+	meta: InstanceMeta;
+	pendingKeptRead: boolean;
+}
+
+function isTimestamp(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 8.64e15;
+}
+
+export function isValidMeta(value: unknown): value is InstanceMeta {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	const r = value as Record<string, unknown>;
+	return (
+		typeof r.id === "string" && r.id.length > 0 && !r.id.includes("\0") &&
+		typeof r.agent === "string" && r.agent.length > 0 &&
+		typeof r.sessionId === "string" && SAFE_ID.test(r.sessionId) &&
+		typeof r.task === "string" &&
+		(r.status === "running" || r.status === "awaiting_decision" || r.status === "kept" || r.status === "recovered") &&
+		isTimestamp(r.createdAt) && isTimestamp(r.updatedAt) && r.updatedAt >= r.createdAt &&
+		(r.runStartedAt === undefined || isTimestamp(r.runStartedAt)) &&
+		(r.runEndedAt === undefined || (isTimestamp(r.runEndedAt) && isTimestamp(r.runStartedAt) && r.runEndedAt >= r.runStartedAt)) &&
+		(r.cwd === undefined || (typeof r.cwd === "string" && path.isAbsolute(r.cwd))) &&
+		(r.ownerPid === undefined || (typeof r.ownerPid === "number" && Number.isInteger(r.ownerPid) && r.ownerPid > 0 && r.ownerPid <= 0x7fffffff)) &&
+		(r.ownerStartId === undefined || (typeof r.ownerStartId === "string" && r.ownerStartId.length > 0)) &&
+		(r.model === undefined || typeof r.model === "string") &&
+		(r.thinking === undefined || typeof r.thinking === "string") &&
+		(r.unread === undefined || typeof r.unread === "boolean") &&
+		(r.readMailbox === undefined || typeof r.readMailbox === "string") &&
+		(r.lastError === undefined || typeof r.lastError === "string") &&
+		(r.hasStructuredOutput === undefined || typeof r.hasStructuredOutput === "boolean") &&
+		(r.dispatchId === undefined || (typeof r.dispatchId === "string" && /^[a-f0-9-]{36}$/.test(r.dispatchId))) &&
+		(r.resultSuppressed === undefined || r.resultSuppressed === true) &&
+		(r.abortConfirmed === undefined || (r.abortConfirmed === true && r.resultSuppressed === true && r.status !== "running"))
+	);
+}
+
+export function readKeptReadIntent(dir: string, meta: InstanceMeta): KeptReadIntent | undefined {
+	if (meta.status !== "kept") return undefined;
+	const file = path.join(dir, KEPT_READ_FILE);
+	let intent: Partial<KeptReadIntent> | null;
+	try {
+		const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+		if (!stat) return undefined;
+		if (!stat.isFile()) throw new Error(`Invalid kept read intent: ${file}`);
+		intent = JSON.parse(fs.readFileSync(file, "utf8"));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		throw error;
+	}
+	if (!intent || intent.version !== 1 || typeof intent.sessionId !== "string" || typeof intent.mailbox !== "string" ||
+		(intent.previousReadMailbox !== undefined && typeof intent.previousReadMailbox !== "string") ||
+		(intent.readMetaSha256 !== undefined &&
+			(typeof intent.readMetaSha256 !== "string" || !/^[a-f0-9]{64}$/.test(intent.readMetaSha256)))) {
+		throw new Error(`Invalid kept read intent: ${file}`);
+	}
+	// A journal removal can roll back on power loss. An old intent must never
+	// change the read state of a later dispatch or of a replacement instance.
+	return intent.sessionId === meta.sessionId && intent.mailbox === recoveryMailbox(meta) ? intent as KeptReadIntent : undefined;
+}
+
+export function readStoredMeta(dir: string): StoredInstanceMeta | undefined {
+	if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return undefined;
+	try {
+		const bytes = fs.readFileSync(path.join(dir, META_FILE));
+		const meta: unknown = JSON.parse(bytes.toString("utf8"));
+		if (isValidMeta(meta) && canonicalId(meta.id) === path.basename(dir)) return { meta, bytes };
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+	}
+	return undefined;
+}
+
+export function readMeta(dir: string): DiskInstanceMeta | undefined {
+	const saved = readStoredMeta(dir);
+	if (!saved) return undefined;
+	const { meta } = saved;
+	const intent = readKeptReadIntent(dir, meta);
+	if (intent) {
+		// Even a visible read record is provisional until the intent is removed.
+		meta.unread = true;
+		meta.readMailbox = intent.previousReadMailbox;
+	}
+	return { meta, pendingKeptRead: intent !== undefined };
+}
