@@ -1,12 +1,13 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { RpcSubprocess } from "./client.ts";
 import type { InstanceLease } from "./lease.ts";
+import { cancelHistoricalStop } from "./legacy-retirement-latch.ts";
 import type { Instance, InstanceMeta } from "./pool.ts";
 import { finishRunTiming } from "./timing.ts";
 
 /** Only the original pool may stop its clients and release their writer leases. */
 export interface RetiredPool {
-	reapInBackground(): Promise<boolean>;
+	reapInBackground(): Promise<boolean | "quarantine">;
 	reapBeforeExit(): void;
 }
 
@@ -28,9 +29,48 @@ class RetirementQueue {
 	private readonly projected = new Map<string, Map<string, string>>();
 	// Lazily initialized so an existing v2 queue can keep its in-flight reapers.
 	private releases?: Map<string, Map<string, ReleasedRetiredLease>>;
+	// Keep isolated handles without timers or an exit callback. The field is
+	// absent on historical v2 instances, so it also marks the one-time handoff.
+	private quarantined?: Set<RetiredPool> = new Set();
+	private legacyAdapters?: WeakMap<LegacyPool, RetiredPool>;
 	private exiting = false;
 
+	upgradeV2Pending(): void {
+		if (this.quarantined) return;
+		this.quarantined = new Set();
+		if (!requiresNativePosix()) return;
+		for (const pool of [...this.pending.keys()]) {
+			if (!isLegacyPool(pool)) {
+				// An undefined timer means the old queue is already inside the adapter.
+				// Disarm its post-await commit before yielding; cancelling a timer is
+				// sufficient only when the callback has not yet entered.
+				if (this.pending.get(pool) === undefined && !cancelHistoricalStop(pool)) {
+					process.emitWarning("An unrecognized in-flight subagent retirement could not be fenced. " +
+						"Do not reuse its writer until its process tree has been independently confirmed stopped.");
+				}
+				this.quarantine(pool);
+			} else if (hasUncontainedWriter(pool)) {
+				this.removePending(pool);
+				this.adopt(pool);
+			}
+		}
+	}
+
+	adopt(pool: LegacyPool): void {
+		const adapters = this.legacyAdapters ??= new WeakMap();
+		let adapter = adapters.get(pool);
+		if (!adapter) adapters.set(pool, adapter = adaptLegacyPool(pool));
+		this.add(adapter);
+	}
+
 	add(pool: RetiredPool): void {
+		if (this.quarantined?.has(pool)) return;
+		// The old disposer can also enqueue its final active pool after the
+		// prototype swap, so inspecting only the original pending map is not enough.
+		if (isLegacyPool(pool) && hasUncontainedWriter(pool)) {
+			this.adopt(pool);
+			return;
+		}
 		if (this.exiting) {
 			pool.reapBeforeExit();
 			return;
@@ -38,15 +78,27 @@ class RetirementQueue {
 		if (!this.pending.has(pool)) this.schedule(pool, 0);
 	}
 
+	private removePending(pool: RetiredPool): void {
+		clearTimeout(this.pending.get(pool));
+		this.pending.delete(pool);
+	}
+
+	private quarantine(pool: RetiredPool): void {
+		this.removePending(pool);
+		(this.quarantined ??= new Set()).add(pool);
+	}
+
 	private schedule(pool: RetiredPool, ms: number): void {
 		this.pending.set(pool, setTimeout(() => void this.reap(pool), ms).unref());
 	}
 
 	private async reap(pool: RetiredPool): Promise<void> {
-		if (this.exiting) return;
+		if (this.exiting || !this.pending.has(pool)) return;
 		this.pending.set(pool, undefined);
 		try {
-			if (await pool.reapInBackground()) this.pending.delete(pool);
+			const result = await pool.reapInBackground();
+			if (result === "quarantine") this.quarantine(pool);
+			else if (result) this.pending.delete(pool);
 		} catch { /* Keep the actual handles for a later attempt. */ }
 		if (!this.exiting && this.pending.has(pool)) this.schedule(pool, retryDelay);
 	}
@@ -142,6 +194,7 @@ interface LegacyPool {
 	readonly leases: Map<Instance, InstanceLease>;
 	readonly guardedClients: Map<Instance, RpcSubprocess>;
 	finalizingExit?: boolean;
+	dropStorageInFlight?(instance: Instance): boolean;
 	persistMeta(instance: Instance, lease: InstanceLease, meta: InstanceMeta): InstanceMeta;
 	release(instance: Instance, lease: InstanceLease): void;
 }
@@ -172,9 +225,15 @@ const host = globalThis as typeof globalThis & {
 	[pendingReaps]?: Set<LegacyPool>;
 };
 
-// The previous installation's timers and reporters hold this object. Keep its
-// state but give them the current projection methods before handing pools off.
-if (host[slot]) Object.setPrototypeOf(host[slot], RetirementQueue.prototype);
+function upgradeV2Queue(): void {
+	const current = host[slot];
+	if (!current) return;
+	// Old timers, reporters and the registered exit hook hold this exact queue.
+	Object.setPrototypeOf(current, RetirementQueue.prototype);
+	current.upgradeV2Pending();
+}
+
+upgradeV2Queue();
 
 function queue(): RetirementQueue {
 	if (!host[slot]) {
@@ -190,62 +249,137 @@ function legacyClient(pool: LegacyPool, instance: Instance): RpcSubprocess | und
 	return pool.guardedClients.get(instance) ?? instance.client;
 }
 
+function requiresNativePosix(): boolean {
+	return process.platform === "linux" || process.platform === "darwin";
+}
+
+function isLegacyPool(pool: RetiredPool): pool is RetiredPool & LegacyPool {
+	const candidate = pool as Partial<LegacyPool>;
+	return candidate.leases instanceof Map && candidate.guardedClients instanceof Map &&
+		typeof candidate.persistMeta === "function" && typeof candidate.release === "function";
+}
+
+interface LegacyClientRuntime {
+	readonly proc?: unknown;
+	readonly startup?: AbortController;
+	readonly reaper?: LegacyUnixReaper;
+}
+
+function legacyClientRuntime(client: RpcSubprocess): LegacyClientRuntime {
+	return client as unknown as LegacyClientRuntime;
+}
+
+function isUncontainedWriter(client: RpcSubprocess): boolean {
+	const { proc, reaper } = legacyClientRuntime(client);
+	return requiresNativePosix() && !!(proc || reaper) && !reaper?.posixSupervisor;
+}
+
+function hasUncontainedWriter(pool: LegacyPool): boolean {
+	if (!requiresNativePosix()) return false;
+	for (const instance of pool.leases.keys()) {
+		const client = legacyClient(pool, instance);
+		if (client && isUncontainedWriter(client)) return true;
+	}
+	return false;
+}
+
+interface VerifiedTargets {
+	/** True only while identity-verified targets still warrant another attempt. */
+	reap(isExiting: () => boolean): Promise<boolean>;
+	force(): void;
+}
+
 interface LegacyStopPolicy {
-	readonly uncontained: boolean;
+	readonly verifiedTargets?: VerifiedTargets;
 	restoreExitForce?(): void;
 }
 
-function prepareLegacyClient(client: RpcSubprocess): LegacyStopPolicy {
-	const { startup, reaper } = client as unknown as { startup?: AbortController; reaper?: LegacyUnixReaper };
-	const uncontained = !!reaper && !reaper.posixSupervisor && (process.platform === "linux" || process.platform === "darwin");
-	if (uncontained) {
-		// An empty legacy snapshot (or a previous successful scan) cannot rule
-		// out a detached descendant. This also fences an old graceful stop
-		// already paused inside its poll loop.
+function signalKnown(reaper: LegacyUnixReaper, live: LegacyUnixProcess[]): unknown {
+	let failure: unknown;
+	for (const child of live) {
+		try { reaper.signalUnix(child, "SIGKILL"); } catch (error) { failure = error; }
+	}
+	return failure;
+}
+
+function prepareVerifiedTargets(reaper?: LegacyUnixReaper): VerifiedTargets {
+	let quarantined = false;
+	const inspect = (): LegacyUnixProcess[] => {
+		if (quarantined) return [];
+		// A failed read is not an empty snapshot: let the queue retry it rather
+		// than permanently parking a writer whose targets may still be visible.
+		const live = reaper && typeof reaper.signalUnix === "function" ? reaper.inspectUnix().live : [];
+		// This affects scheduling only. An empty scan cannot rule out detached
+		// descendants and must not clear the writer journal or the lease.
+		if (!live.length) quarantined = true;
+		return live;
+	};
+	if (reaper) {
+		const rejectConfirmation = () => { throw new Error("Retired RPC writer has no native supervision evidence"); };
+		// The older graceful poll reads these methods again after each await.
+		// An already-resolved stop is instead fenced at the pool commit boundary.
 		reaper.hasConfirmedExit = () => false;
+		reaper.stop = async () => rejectConfirmation();
+		reaper.force = rejectConfirmation;
 	}
-	const revokeStartup = () => startup?.abort(new Error("pi RPC startup was retired"));
-	if (process.platform === "win32" || !reaper || reaper.posixSupervisor || typeof reaper.inspectUnix !== "function") {
+	return {
+		async reap(isExiting) {
+			const deadline = performance.now() + 1_000;
+			while (!isExiting()) {
+				const live = inspect();
+				if (!live.length || !reaper) return false;
+				if (performance.now() >= deadline) return true;
+				signalKnown(reaper, live);
+				await delay(50);
+			}
+			return false;
+		},
+		force() {
+			if (reaper) signalKnown(reaper, inspect());
+		},
+	};
+}
+
+function prepareLegacyClient(client: RpcSubprocess): LegacyStopPolicy {
+	const { startup, reaper } = legacyClientRuntime(client);
+	const revokeStartup = () => {
+		if (typeof client.revokeStartup === "function") client.revokeStartup();
+		else startup?.abort(new Error("pi RPC startup was retired"));
+	};
+	if (isUncontainedWriter(client)) {
+		const verifiedTargets = prepareVerifiedTargets(reaper);
 		revokeStartup();
-		return { uncontained };
+		return { verifiedTargets };
 	}
+	revokeStartup();
+	if (process.platform === "win32" || !reaper || reaper.posixSupervisor || typeof reaper.inspectUnix !== "function") return {};
+
+	// Non-native Unix platforms keep the original scan-based retirement policy.
 	const force = reaper.force;
-	const signalKnown = (live: LegacyUnixProcess[]): unknown => {
-		let failure: unknown;
-		for (const child of live) {
-			try { reaper.signalUnix(child, "SIGKILL"); } catch (error) { failure = error; }
-		}
-		return failure;
-	};
-	const unconfirmed = (cause?: unknown) => new Error("Cannot confirm exit of the retired Unix RPC process tree", { cause });
-	reaper.force = () => {
-		// Even at host exit, signal only identity-verified processes; never
-		// restore the old scan-based confirmation on a native POSIX host.
-		if (uncontained) throw unconfirmed(signalKnown(reaper.inspectUnix().live));
-		throw new Error("Retired Unix RPC cleanup will retry asynchronously");
-	};
+	reaper.force = () => { throw new Error("Retired Unix RPC cleanup will retry asynchronously"); };
 	reaper.stop = async () => {
-		if (!uncontained && reaper.confirmed) return;
+		if (reaper.confirmed) return;
 		const deadline = performance.now() + 1_000;
 		let signalError: unknown;
 		for (;;) {
 			const { live, unverified } = reaper.inspectUnix();
-			if (!uncontained && !live.length && !unverified) {
+			if (!live.length && !unverified) {
 				reaper.confirmed = true;
 				return;
 			}
-			if (!live.length || performance.now() >= deadline) throw unconfirmed(signalError);
-			signalError = signalKnown(live) ?? signalError;
+			if (!live.length || performance.now() >= deadline) {
+				throw new Error("Cannot confirm exit of the retired Unix RPC process tree", { cause: signalError });
+			}
+			signalError = signalKnown(reaper, live) ?? signalError;
 			await delay(50);
 		}
 	};
-	revokeStartup();
-	return { uncontained, restoreExitForce: uncontained ? undefined : () => { reaper.force = force; } };
+	return { restoreExitForce: () => { reaper.force = force; } };
 }
 
-function adoptLegacyPool(pool: LegacyPool): void {
-	// If v1 was already awaiting stopAndConfirm, prevent it from committing
-	// that lease after the await. Its client shares the in-flight stop with us.
+function adaptLegacyPool(pool: LegacyPool): RetiredPool {
+	// A reachable old pool checks this flag after stopAndConfirm, including
+	// when the promise already resolved before handoff but has not committed.
 	pool.finalizingExit = true;
 	const policies = new WeakMap<RpcSubprocess, LegacyStopPolicy>();
 	const policyFor = (client: RpcSubprocess): LegacyStopPolicy => {
@@ -260,9 +394,6 @@ function adoptLegacyPool(pool: LegacyPool): void {
 	let exiting = false;
 	const finish = (instance: Instance, lease: InstanceLease, client?: RpcSubprocess) => {
 		if (client) {
-			// A stop already in flight can resolve using pre-adoption evidence.
-			// Neither that resolution nor a legacy killSync can authorize release.
-			if (policyFor(client).uncontained) throw new Error("Retired RPC writer has no native supervision evidence");
 			lease.recordWriterStopped();
 			instance.client = undefined;
 			pool.guardedClients.delete(instance);
@@ -277,30 +408,51 @@ function adoptLegacyPool(pool: LegacyPool): void {
 		pool.release(instance, lease);
 		if (!exiting) reportRetiredLeaseRelease(pool.sessionKey, instance.meta);
 	};
-	queue().add({
+	return {
 		async reapInBackground() {
+			let retry = false;
 			for (const [instance, lease] of pool.leases) {
 				if (exiting) return false;
 				try {
+					if (pool.dropStorageInFlight?.(instance)) {
+						retry = true;
+						continue;
+					}
 					const client = legacyClient(pool, instance);
+					const verified = client && policyFor(client).verifiedTargets;
+					if (verified) {
+						if (await verified.reap(() => exiting)) retry = true;
+						continue;
+					}
 					await client?.stopAndConfirm();
 					if (exiting) return false;
+					if (pool.leases.get(instance) !== lease) continue;
+					if (pool.dropStorageInFlight?.(instance)) {
+						retry = true;
+						continue;
+					}
 					finish(instance, lease, client);
-				} catch { /* Unconfirmed stop or release: retain the original lease. */ }
+				} catch { retry = true; /* Unconfirmed stop or release: retain the original lease. */ }
 			}
-			return !pool.leases.size;
+			return pool.leases.size ? (retry ? false : "quarantine") : true;
 		},
 		reapBeforeExit() {
 			exiting = true;
 			for (const [instance, lease] of pool.leases) {
 				try {
+					if (pool.dropStorageInFlight?.(instance)) continue;
 					const client = legacyClient(pool, instance);
-					if (client) policyFor(client).restoreExitForce?.();
+					const policy = client && policyFor(client);
+					if (policy?.verifiedTargets) {
+						policy.verifiedTargets.force();
+						continue;
+					}
+					policy?.restoreExitForce?.();
 					if (!client?.killSync()) finish(instance, lease, client);
 				} catch { /* Leave the lease for crash recovery. */ }
 			}
 		},
-	});
+	};
 }
 
 /** The old disposer closes over this Set, so empty it before calling the disposer. */
@@ -308,18 +460,21 @@ export function adoptLegacyPendingReaps(): void {
 	const legacy = host[pendingReaps];
 	if (!legacy) return;
 	for (const pool of legacy) {
-		adoptLegacyPool(pool);
+		queue().adopt(pool);
 		legacy.delete(pool);
 	}
 }
 
 /** Take v1's state only after its disposer has enqueued the final active pool. */
 export function adoptV1Retirements(): void {
+	// If the old disposer created v2 for its first retirement, take it over now,
+	// before that installation's first timer can run.
+	upgradeV2Queue();
 	const legacy = host[v1];
 	if (!legacy || legacy.exiting) return;
 	legacy.exiting = true;
 	clearTimeout(legacy.timer);
-	for (const pool of legacy.pending) adoptLegacyPool(pool);
+	for (const pool of legacy.pending) queue().adopt(pool);
 	legacy.pending.clear();
 }
 

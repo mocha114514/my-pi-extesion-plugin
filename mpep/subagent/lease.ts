@@ -4,7 +4,7 @@ import { hostname } from "node:os";
 import { dirname, join, toNamespacedPath } from "node:path";
 import { comparePosixLeaseIdentity, getPosixLeaseIdentity, type PosixLeaseIdentity } from "./posix-lease-identity.ts";
 import { recoverPosixProcessTree, syncPosixDirectory, type PosixProcessTree } from "./posix-process-supervisor.ts";
-import { getSelfStartId, readProcessStartId } from "./process-reaper.ts";
+import { getSelfStartId, processStartIdsProveReuse, readProcessStartId } from "./process-reaper.ts";
 import { getWindowsBootId, isPriorWindowsBoot, recoverWindowsProcessTree, type WindowsProcessTree } from "./windows-process-job.ts";
 
 interface ProcessIdentity {
@@ -69,10 +69,7 @@ function processProvenDead({ pid, startId }: ProcessIdentity): boolean {
 	if (pidProvenGone(pid)) return true;
 	if (!startId || (process.platform === "win32" && !/^[1-9]\d{14,18}$/.test(startId))) return false;
 	const runningStart = pid === process.pid ? getSelfStartId() : readProcessStartId(pid);
-	if (!runningStart) return false;
-	// A different OS probe format is not proof of PID reuse.
-	if (process.platform !== "win32" && runningStart.split(":", 1)[0] !== startId.split(":", 1)[0]) return false;
-	return runningStart !== startId;
+	return runningStart !== undefined && processStartIdsProveReuse(startId, runningStart);
 }
 
 function writerReceipt(slot: string, tree: WriterTree): string {

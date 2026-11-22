@@ -41,35 +41,61 @@ function shortDrop(key: string, nonce: string): string {
 	return `.drop.${keyDigest(key)}.${nonce}`;
 }
 
-/** Index the lease keys once. Neither the digest nor a directory name is deletion authority. */
-export function discoverDrops(parent: string, leaseParent: string, names: string[]): DropRecovery[] {
-	const groups = new Map<string, DropRecovery>();
-	const keys = new Map<string, string | null>();
-	let leases: fs.Dirent[];
-	try { leases = fs.readdirSync(leaseParent, { withFileTypes: true }); }
-	catch { return []; }
-	for (const lease of leases) {
+async function* directoryEntries(dir: string): AsyncGenerator<fs.Dirent> {
+	try { yield* await fs.promises.opendir(dir); }
+	catch { /* Unavailable directories are not evidence of an orphan. */ }
+}
+
+/** Stream history off the foreground list path, retaining only keys with matching candidates. */
+export async function* discoverDrops(
+	parent: string, leaseParent: string, active: () => boolean,
+): AsyncGenerator<DropRecovery> {
+	const legacy = new Map<string, Drop[]>();
+	const hashed = new Map<string, { retired: Drop[]; matches: DropRecovery[] }>();
+	for await (const entry of directoryEntries(parent)) {
+		if (!active()) return;
+		if (!entry.isDirectory()) continue;
+		const short = SHORT_DROP.exec(entry.name);
+		const match = short ?? LEGACY_DROP.exec(entry.name);
+		if (!match || !NONCE.test(match[2])) continue;
+		const [, name, nonce] = match;
+		const drop = { retired: path.join(parent, entry.name), nonce };
+		if (short) {
+			let candidates = hashed.get(name);
+			if (!candidates) hashed.set(name, candidates = { retired: [], matches: [] });
+			candidates.retired.push(drop);
+		} else {
+			let candidates = legacy.get(name);
+			if (!candidates) legacy.set(name, candidates = []);
+			candidates.push(drop);
+		}
+	}
+
+	// Old installations left drained proofs only under the individual lease key,
+	// including after the session directory itself was removed.
+	for await (const lease of directoryEntries(leaseParent)) {
+		if (!active()) return;
 		if (!lease.isDirectory() || !KEY.test(lease.name)) continue;
 		const key = lease.name;
-		const digest = keyDigest(key);
-		keys.set(digest, keys.has(digest) ? null : key);
-		const group: DropRecovery = { key, retired: [], drained: [] };
-		groups.set(key, group);
-		try {
-			for (const name of fs.readdirSync(path.join(leaseParent, key))) {
-				const match = DRAINED.exec(name);
-				if (match && NONCE.test(match[1])) group.drained.push(match[1]);
-			}
-		} catch { /* Inaccessible lease directories are not proof of an orphan. */ }
+		const group: DropRecovery = { key, retired: legacy.get(key) ?? [], drained: [] };
+		for await (const entry of directoryEntries(path.join(leaseParent, key))) {
+			if (!active()) return;
+			const match = DRAINED.exec(entry.name);
+			if (match && NONCE.test(match[1])) group.drained.push(match[1]);
+		}
+		const candidates = hashed.size ? hashed.get(keyDigest(key)) : undefined;
+		if (candidates) candidates.matches.push(group);
+		else if (group.retired.length || group.drained.length) yield group;
 	}
-	for (const name of names) {
-		const short = SHORT_DROP.exec(name);
-		const match = short ?? LEGACY_DROP.exec(name);
-		if (!match || !NONCE.test(match[2])) continue;
-		const key = short ? keys.get(match[1]) : match[1];
-		if (key) groups.get(key)?.retired.push({ retired: path.join(parent, name), nonce: match[2] });
+	for (const { retired, matches } of hashed.values()) {
+		// An ambiguous digest must not select a key. Even an unambiguous name
+		// only discovers a candidate: finishDrop still requires its hard link.
+		if (matches.length === 1) matches[0].retired = matches[0].retired.concat(retired);
+		for (const group of matches) {
+			if (!active()) return;
+			if (group.retired.length || group.drained.length) yield group;
+		}
 	}
-	return [...groups.values()].filter(group => group.retired.length || group.drained.length);
 }
 
 function entry(file: string): fs.BigIntStats | undefined {

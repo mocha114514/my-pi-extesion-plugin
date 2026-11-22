@@ -49,23 +49,44 @@ function sameInode(a: { dev: bigint; ino: bigint }, b: { dev: bigint; ino: bigin
 	return a.dev === b.dev && a.ino === b.ino;
 }
 
+function readLinuxBoot(): string | undefined {
+	if (fs.statfsSync(linuxBoot).type !== procMagic) return;
+	const boot = bootUuid(fs.readFileSync(linuxBoot, "utf8"));
+	// A misbound /proc/sys/kernel/random/uuid changes on every read.
+	if (boot && boot === bootUuid(fs.readFileSync(linuxBoot, "utf8"))) return digest("linux-boot", boot);
+}
+
+/** Clock domain of /proc/PID/stat start ticks, which use the reader's time namespace. */
+export function readLinuxStartClock(): string | undefined {
+	try {
+		const time = namespace("/proc/self/ns/time");
+		const offsets = "/proc/self/timens_offsets";
+		// The offset file describes time_for_children, not necessarily the reader.
+		if (!sameInode(time, namespace("/proc/self/ns/time_for_children")) || fs.statfsSync(offsets).type !== procMagic) return;
+		const boottime = [...fs.readFileSync(offsets, "utf8").matchAll(/^boottime[ \t]+(-?\d+)[ \t]+(\d{1,9})[ \t]*$/gm)];
+		if (boottime.length !== 1) return;
+		const boot = readLinuxBoot();
+		// Namespace inodes can be recycled; also bind the actual clock offset.
+		if (boot) return digest("linux-start-clock", boot, `${time.dev}:${time.ino}`, boottime[0]![1]!, boottime[0]![2]!);
+	} catch { /* Missing clock evidence cannot prove PID reuse. */ }
+}
+
 function readLinuxIdentity(): PosixLeaseIdentity {
 	const identity: PosixLeaseIdentity = { kind: "linux-v1" };
 	try {
 		// NSpid's first entry is relative to the procfs mount. Require the
 		// mount's PID view to match ours, not just a coincidentally equal PID.
 		const status = "/proc/self/status";
-		if (fs.statfsSync(status).type !== procMagic || fs.statfsSync(linuxBoot).type !== procMagic) return identity;
+		if (fs.statfsSync(status).type !== procMagic) return identity;
 		const nspid = /^NSpid:[ \t]*(\d+)[ \t]*$/m.exec(fs.readFileSync(status, "utf8"));
 		if (nspid?.[1] !== String(process.pid)) return identity;
-		const boot = bootUuid(fs.readFileSync(linuxBoot, "utf8"));
-		// A misbound /proc/sys/kernel/random/uuid changes on every read.
-		if (!boot || boot !== bootUuid(fs.readFileSync(linuxBoot, "utf8"))) return identity;
+		const boot = readLinuxBoot();
+		if (!boot) return identity;
 		const pid = namespace("/proc/self/ns/pid");
 		const mnt = namespace("/proc/self/ns/mnt");
 		const uts = namespace("/proc/self/ns/uts");
 		const user = namespace("/proc/self/ns/user");
-		identity.boot = digest("linux-boot", boot);
+		identity.boot = boot;
 		identity.namespace = digest("linux-namespaces", ...[pid, mnt, uts, user].map(({ dev, ino }) => `${dev}:${ino}`));
 
 		// Never compare a container or chroot across boots, even if it

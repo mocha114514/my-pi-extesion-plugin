@@ -2,6 +2,7 @@ import { type ChildProcess, execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { readLinuxStartClock } from "./posix-lease-identity.ts";
 import { type PosixProcessSupervisor } from "./posix-process-supervisor.ts";
 import { type WindowsProcessJob } from "./windows-process-job.ts";
 
@@ -12,7 +13,9 @@ const PS_BIN = ["/bin/ps", "/usr/bin/ps"].find((file) => fs.existsSync(file));
 const LINUX_PROC = process.platform === "linux" && fs.existsSync("/proc/self/stat");
 const NATIVE_POSIX = process.platform === "linux" || process.platform === "darwin";
 const POSIX_ID_PREFIX = "ps-utc:";
-const LINUX_ID_PREFIX = "proc:";
+const LINUX_ID_PREFIX = "proc:"; // Raw ticks are only for this reader's own snapshots.
+const LINUX_SCOPED_ID_PREFIX = "proc-time-v1:";
+const linuxScopedId = /^proc-time-v1:([0-9a-f]{64}):(0|[1-9]\d*)$/;
 const PROCESS_POLL_MS = 50;
 const FORCE_EXIT_MS = 1_000;
 
@@ -108,11 +111,17 @@ function parseWindowsStartId(out: string): string | undefined {
 	return /^\d+$/.test(startId) ? startId : undefined;
 }
 
-/** Query the OS for the identity of a PID, independent of the caller's locale. */
+/** Query the OS for a PID's start ID, scoped to the procfs reader's clock on Linux. */
 export function readProcessStartId(pid: number): string | undefined {
 	if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
 	try {
-		if (process.platform !== "win32") return readUnixProcess(pid)?.startId;
+		if (process.platform !== "win32") {
+			const startId = readUnixProcess(pid)?.startId;
+			if (!startId || !LINUX_PROC) return startId;
+			// Version even unscoped ticks so older readers do not treat them as raw proc IDs.
+			const clock = readLinuxStartClock() ?? "unknown";
+			return `${LINUX_SCOPED_ID_PREFIX}${clock}:${startId.slice(LINUX_ID_PREFIX.length)}`;
+		}
 		const [command, args] = windowsStartIdCommand(pid);
 		return parseWindowsStartId(execFileSync(command, args, {
 			encoding: "utf8", timeout: 2_000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
@@ -125,22 +134,32 @@ export function readProcessStartId(pid: number): string | undefined {
 let selfStartId: string | undefined;
 
 export function getSelfStartId(): string | undefined {
+	// Do not reuse Linux ticks or clock evidence from a previous read.
+	if (process.platform === "linux") return readProcessStartId(process.pid);
 	return selfStartId ??= readProcessStartId(process.pid);
+}
+
+/** A mismatch proves reuse only when both start IDs are comparable. */
+export function processStartIdsProveReuse(previous: string, current: string): boolean {
+	if (process.platform === "linux") {
+		const old = linuxScopedId.exec(previous);
+		const now = linuxScopedId.exec(current);
+		return !!old && !!now && old[1] === now[1] && old[2] !== now[2];
+	}
+	if (process.platform !== "win32" && previous.split(":", 1)[0] !== current.split(":", 1)[0]) return false;
+	return previous !== current;
 }
 
 export function isProcessInstanceAlive(pid: number, startId?: string): boolean {
 	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
 	if (pid === process.pid) return true;
 	if (!pidMayBeAlive(pid)) return false;
-	// Older owner metadata used a local-time ps string. A mismatch with the
-	// new format is not proof that a still-live owner has been replaced.
-	if (!startId || (process.platform !== "win32" && !startId.startsWith(POSIX_ID_PREFIX) && !startId.startsWith(LINUX_ID_PREFIX))) {
-		return true;
-	}
+	if (!startId) return true;
+	// Legacy Linux ticks lack reader clock evidence; legacy ps strings used local time.
+	if (process.platform === "linux" ? !linuxScopedId.test(startId) :
+		process.platform !== "win32" && !startId.startsWith(POSIX_ID_PREFIX)) return true;
 	const current = readProcessStartId(pid);
-	if (!current) return pidMayBeAlive(pid);
-	if (process.platform !== "win32" && current.split(":", 1)[0] !== startId.split(":", 1)[0]) return true;
-	return current === startId;
+	return current ? !processStartIdsProveReuse(startId, current) : pidMayBeAlive(pid);
 }
 
 const syncWait = new Int32Array(new SharedArrayBuffer(4));

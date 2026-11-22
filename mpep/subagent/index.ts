@@ -40,7 +40,7 @@ import {
 	recoveryMailbox,
 	retryRetiredLeaseReleases,
 } from "./retired-pools.ts";
-import { canonicalId, ensureSubagentDirs, mainSessionKey } from "./paths.ts";
+import { ensureSubagentDirs, mainSessionKey } from "./paths.ts";
 import { buildSpawn, findHistory, resolveWorkingDirectory } from "./spawn-policy.ts";
 import { commitDispatch } from "./dispatch.ts";
 import { finishRunTiming, formatRunTiming } from "./timing.ts";
@@ -150,29 +150,22 @@ export default function (pi: ExtensionAPI): void {
 		}
 	}
 
-	/**
-	 * Post-run structured-output handling shared by the foreground and
-	 * background paths: read output.json, nudge once when missing, then fall
-	 * back to the raw text.
-	 */
+	/** Read a structured submission, issuing at most one follow-up prompt if it is missing. */
 	async function finalizeStructuredOutput(
 		instance: Instance,
 		expectsOutput: boolean,
 		outcome: RunOutcome,
-		signal?: AbortSignal,
+		runFollowUp: (message: string) => Promise<RunOutcome>,
 	): Promise<string> {
 		let output = outcome.finalOutput;
 		if (!expectsOutput) return output;
 		let submitted = readSubmittedOutput(instance);
-		if (submitted === undefined && !signal?.aborted) {
+		if (submitted === undefined) {
 			// The child ended without submit_result: one explicit reminder
 			// round-trip, preserving earlier valid text if the nudge fails.
 			try {
-				const nudgeOutcome = await runPrompt(
-					instance,
+				const nudgeOutcome = await runFollowUp(
 					"You finished without calling submit_result. Call submit_result exactly once now, with the required fields.",
-					signal,
-					undefined,
 				);
 				submitted = readSubmittedOutput(instance);
 				if (submitted === undefined && !output.trim() && nudgeOutcome.finalOutput.trim()) {
@@ -208,10 +201,17 @@ export default function (pi: ExtensionAPI): void {
 		instance.runPromise = (async () => {
 			let output = "";
 			let problem: string | undefined;
+			let promptEndedAt: number | undefined;
+			// Capture the last actual prompt settlement, including a failed prompt. Waiting
+			// for a writable mailbox must not extend the run unless we really prompt again.
+			const timedPrompt = async (message: string): Promise<RunOutcome> => {
+				try { return await runPrompt(instance, message, undefined, undefined); }
+				finally { promptEndedAt = Date.now(); }
+			};
 			try {
-				const outcome = await runPrompt(instance, task, undefined, undefined);
+				const outcome = await timedPrompt(task);
 				const selected = await withDeliveryLease(currentPool, instance, current,
-					() => finalizeStructuredOutput(instance, expectsOutput, outcome), onDelayed);
+					() => finalizeStructuredOutput(instance, expectsOutput, outcome, timedPrompt), onDelayed);
 				if (!selected) return;
 				output = await selected.value;
 				if (!output.trim()) problem = "Run ended without producing any output (likely a provider failure).";
@@ -229,7 +229,7 @@ export default function (pi: ExtensionAPI): void {
 				unread: true,
 				lastError: problem,
 			};
-			finishRunTiming(meta);
+			finishRunTiming(meta, promptEndedAt);
 			let resultWritten = false;
 			const committed = await withDeliveryLease(currentPool, instance, current, () => {
 				if (meta.status === "awaiting_decision" && !resultWritten) {
@@ -512,24 +512,14 @@ export default function (pi: ExtensionAPI): void {
 	 * Compose the instance id as "<agent>-<name>". The name is chosen by the
 	 * main agent for readability; invalid characters are REJECTED rather than
 	 * sanitized, so the id the caller remembers always matches reality.
-	 * Uniqueness is enforced among living instances only: dead ids are
-	 * reusable (the directory is gone by then).
 	 */
-	function composeInstanceId(agentName: string, name: string | undefined, pool: InstancePool): string {
+	function composeInstanceId(agentName: string, name: string | undefined): string {
 		const trimmed = name?.trim();
 		if (!trimmed) return `${agentName}-${randomUUID().slice(0, 8)}`;
 		if (!INSTANCE_NAME_PATTERN.test(trimmed)) {
 			throw new Error(`Invalid subagent name "${trimmed}": use 1-64 characters of letters, digits, underscore or hyphen.`);
 		}
-		const id = `${agentName}-${trimmed}`;
-		// Directory identity is the real constraint: Windows filesystems are
-		// case-insensitive, so scout-Foo and scout-foo would silently share one
-		// directory (and one session file) if only the raw id were compared.
-		const idCanonical = canonicalId(id);
-		if (pool.list().some((i) => canonicalId(i.meta.id) === idCanonical)) {
-			throw new Error(`A living subagent instance "${id}" already exists; pick a different name.`);
-		}
-		return id;
+		return `${agentName}-${trimmed}`;
 	}
 
 	/**
@@ -620,7 +610,13 @@ export default function (pi: ExtensionAPI): void {
 				agent = agents.find(a => a.name === params.agent);
 				if (!agent) throw new Error(`Unknown agent "${params.agent ?? ""}". Available: ${agents.map(a => a.name).join(", ") || "(none)"}.`);
 				const cwd = resolveWorkingDirectory(params.cwd ?? context.cwd);
-				const id = composeInstanceId(agent.name, params.name, currentPool);
+				const id = composeInstanceId(agent.name, params.name);
+				// Wait only for a local temporary lease. Check again after each wait,
+				// then elect the new writer synchronously without borrowing that lease.
+				for (let pending; (pending = currentPool.pendingDropCleanup(id, signal)); ) {
+					await pending;
+					if (signal?.aborted) throw new Error("Subagent dispatch was cancelled.");
+				}
 				const now = Date.now();
 				instance = {
 					meta: {
@@ -637,9 +633,10 @@ export default function (pi: ExtensionAPI): void {
 			// in memory and on disk, until startup and mailbox retirement have succeeded.
 			const generation = bumpGeneration(instance);
 			let client = instance.client;
-			const current = () => generations.get(instance) === generation && client === instance.client && currentPool.owns(instance);
+			const sameStartup = () => generations.get(instance) === generation && client === instance.client;
 			const verify = () => {
-				if (!current()) throw new Error(`Subagent "${instance.meta.id}" startup was superseded.`);
+				if (!sameStartup()) throw new Error(`Subagent "${instance.meta.id}" startup was superseded.`);
+				currentPool.assertOwned(instance);
 				if (signal?.aborted) throw new Error("Subagent dispatch was cancelled.");
 			};
 			instance.starting = true;
@@ -673,16 +670,18 @@ export default function (pi: ExtensionAPI): void {
 				commitDispatch(currentPool, instance, next);
 				runInBackground(instance, next.hasStructuredOutput === true, task, currentPool);
 			} catch (error) {
-				if (spawned && client && current()) {
+				if (spawned && client && sameStartup()) {
 					needsReap.add(client);
 					const reapError = client.killSync();
 					if (reapError) throw new AggregateError([error, reapError], `Startup failed and could not reap the child: ${reapError.message}`);
-					currentPool.detachStoppedClient(instance, client);
-					client = undefined;
+					// Only the writer journal needs the lease. If unavailable, retain the
+					// guarded handle so the next dispatch or retirement can finish it.
+					if (currentPool.owns(instance)) currentPool.detachStoppedClient(instance, client);
 				}
 				throw error;
 			} finally {
-				if (current()) instance.starting = false;
+				// This flag belongs to the local generation, not the filesystem lease.
+				if (generations.get(instance) === generation) instance.starting = false;
 			}
 
 			return {
@@ -766,8 +765,7 @@ export default function (pi: ExtensionAPI): void {
 				throw new Error(`Subagent instance "${instance.meta.id}" is still running; wait for its completion notification or abort it first.`);
 			}
 
-			instance.meta.status = "kept";
-			currentPool.saveMeta(instance);
+			currentPool.saveMeta(instance, { ...instance.meta, status: "kept" });
 			return {
 				content: [{
 					type: "text" as const,
