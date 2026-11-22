@@ -152,9 +152,11 @@ export default function (pi: ExtensionAPI): void {
 		const client = instance.client;
 		const delivery: NonNullable<Instance["delivery"]> = { dispatchId: instance.meta.dispatchId, cancel: new AbortController() };
 		instance.delivery = delivery;
-		const sameDispatch = () => generations.get(instance) === generation && instance.delivery === delivery &&
-			instance.meta.dispatchId === delivery.dispatchId && instance.client === client;
-		const current = () => !closed && pool === currentPool && sameDispatch() &&
+		// Drop revokes publication before it stops the client. That stop can still
+		// settle this exact prompt: keep its timestamp, never its write authority.
+		const sameDispatch = () => instance.delivery === delivery && instance.meta.dispatchId === delivery.dispatchId &&
+			instance.client === client;
+		const current = () => !closed && pool === currentPool && generations.get(instance) === generation && sameDispatch() &&
 			!instance.abortInitiated && !delivery.cancel.signal.aborted;
 		let warned = false;
 		const onDelayed = () => {
@@ -185,7 +187,15 @@ export default function (pi: ExtensionAPI): void {
 							// A transport or provider failure after dispatch still has an end time.
 							delivery.promptEndedAt = !followUp || (sent && !preflightRejected) ? Date.now() : previousEnd;
 						},
-					});
+					}, !expectsOutput && !followUp ? (text) => {
+						// Snapshot before resolving the prompt: reload or synchronous exit can
+						// retire this pool before the awaiting continuation runs. Retirement
+						// cancels foreground delivery, not this dispatch's completed body.
+						if (client && generations.get(instance) === generation && sameDispatch() &&
+							!instance.abortInitiated && text.trim()) {
+							delivery.textResult = { client, output: text };
+						}
+					} : undefined);
 					if (!output.trim()) output = outcome.finalOutput;
 					return true;
 				} catch (error) {
@@ -228,14 +238,8 @@ export default function (pi: ExtensionAPI): void {
 				lastError: problem,
 			};
 			finishRunTiming(meta);
-			let resultWritten = false;
-			const committed = await withLease(() => {
-				if (meta.status === "awaiting_decision" && !resultWritten) {
-					currentPool.writeResult(instance, output);
-					resultWritten = true;
-				}
-				currentPool.finishDelivery(instance, meta, output);
-			}, true);
+			const result = meta.status === "awaiting_decision" ? delivery.textResult ?? { output } : undefined;
+			const committed = await withLease(() => currentPool.finishDelivery(instance, meta, result), true);
 			if (!committed || !current()) return;
 			const summary = problem === undefined ? "has completed" : `was interrupted: ${truncate(problem, 200)}`;
 			queueNotice(`Subagent "${instance.meta.id}" (agent: ${instance.meta.agent}) ${summary}. ` +
@@ -252,6 +256,7 @@ export default function (pi: ExtensionAPI): void {
 		signal: AbortSignal | undefined,
 		onUpdate: ((partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void) | undefined,
 		timing: { onSent(): void; onSettled(preflightRejected: boolean): void },
+		onCompleted?: (output: string) => void,
 	): Promise<RunOutcome> {
 		const client = instance.client;
 		// An already-aborted signal (e.g. Esc during startup) must not send the task.
@@ -457,7 +462,9 @@ export default function (pi: ExtensionAPI): void {
 					reject(new Error(`subagent run ended on a provider error: ${stopError}`));
 					return;
 				}
-				resolve({ finalOutput: extractFinalText(lastMessages), messages: lastMessages });
+				const finalOutput = extractFinalText(lastMessages);
+				onCompleted?.(finalOutput);
+				resolve({ finalOutput, messages: lastMessages });
 			};
 
 			const offExit = client.onExit((code) => {
@@ -743,40 +750,20 @@ export default function (pi: ExtensionAPI): void {
 			}
 
 			if (params.decision === "drop") {
-				let generation: number | undefined;
-				try {
-					const dropped = await currentPool.drop(instance.meta.id, () => {
-						// Inside the pool's synchronous admission: after lease verification
-						// but before the first asynchronous stop or storage operation.
-						generation = bumpGeneration(instance);
-						if (instance.client) needsReap.add(instance.client);
-					});
-					if (!dropped) throw new Error("Drop interrupted by session replacement.");
-				} catch (error) {
-					if (generation !== undefined && generations.get(instance) === generation && currentPool.managesClient(instance)) {
-						instance.starting = false;
-						if (instance.meta.status === "running" && !instance.abortInitiated) {
-							instance.meta = {
-								...currentPool.metaWithRunTiming(instance),
-								status: "recovered",
-								lastError: `Could not drop instance: ${String(error)}`,
-							};
-							finishRunTiming(instance.meta);
-							try { currentPool.saveMeta(instance); }
-							catch (saveError) {
-								throw new AggregateError([error, saveError], `Drop failed and its state could not be saved: ${String(error)}`);
-							}
-						}
-					}
-					throw error;
-				}
+				const dropped = await currentPool.drop(instance.meta.id, () => {
+					// Only the admitted drop may cancel delivery. The pool owns any
+					// failed terminal write while its drop barrier still holds the lease.
+					bumpGeneration(instance);
+					if (instance.client) needsReap.add(instance.client);
+				});
+				if (!dropped) throw new Error("Drop interrupted by session replacement.");
 				return {
 					content: [{ type: "text" as const, text: `Subagent instance "${instance.meta.id}" dropped and its files deleted.` }],
 					details: { instanceId: instance.meta.id, decision: "drop" },
 				};
 			}
 
-			const hasHistory = currentPool.keep(instance, context.cwd);
+			const hasHistory = currentPool.keep(instance);
 			return {
 				content: [{
 					type: "text" as const,
@@ -942,6 +929,8 @@ export default function (pi: ExtensionAPI): void {
 			const currentPool = ensurePool(context);
 			const instance = resolveInstance(currentPool, params.instance);
 			if (!instance) throw new Error(`No subagent instance "${params.instance}" in this session. Use subagent_list to inspect.`);
+			// Also verifies ownership for progress checks without consuming a running mailbox.
+			if (!instance.foreignOwner) currentPool.markRead(instance);
 			const timing = formatRunTiming(currentPool.metaWithRunTiming(instance));
 
 			if (instance.foreignOwner) {
@@ -966,7 +955,6 @@ export default function (pi: ExtensionAPI): void {
 				};
 			}
 
-			currentPool.assertOwned(instance);
 			if (instance.starting || instance.meta.status === "running") {
 				return {
 					content: [{
@@ -984,10 +972,6 @@ export default function (pi: ExtensionAPI): void {
 					},
 				};
 			}
-
-			// Reading the result consumes the unread mark: the settle sweep may
-			// reclaim this instance once the current run ends without a decision.
-			currentPool.markRead(instance);
 
 			if (instance.meta.status === "recovered") {
 				return {

@@ -23,8 +23,8 @@ export function readSubmission(instance: Instance): Submission {
 }
 
 /**
- * Keep the completed run's payload in its original closure during a storage outage.
- * Every attempt rechecks the in-memory dispatch generation and on-disk ownership.
+ * Retry foreground delivery while the current dispatch and lease still permit it.
+ * The pool handles any staged text body independently when this retry is retired.
  * Only synchronous mailbox I/O may opt into replay. A prompt goes through this
  * gate once to check ownership before sending; its outcome is never retried here.
  */

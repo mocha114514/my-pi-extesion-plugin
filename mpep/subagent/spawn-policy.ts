@@ -154,6 +154,44 @@ export function findHistory(cwd: string, id: string, dir: string, options?: { co
 	return coldCandidates.find((file) => matchingHistoryCwd(file, id, working, header, Infinity) !== undefined);
 }
 
+/** Pin Pi's transcript in a leased instance directory, independently of its launch cwd. */
+export function syncKeptHistory(dir: string, id: string): boolean {
+	const header = Buffer.allocUnsafe(4096);
+	let verified = false;
+	let unverified: string | undefined;
+	for (const name of fs.readdirSync(dir)) {
+		if (!name.endsWith(".jsonl")) continue;
+		const file = path.join(dir, name);
+		let fd: number | undefined;
+		let sessionId: string | undefined;
+		try {
+			if (fs.lstatSync(file).isFile()) {
+				// Read and flush the same file. The filename is not proof of Pi's ID,
+				// and the original working directory need not exist to keep its bytes.
+				fd = fs.openSync(file, process.platform === "win32" ? "r+" : "r");
+				// Only Pi's filename for this exact session justifies an unbounded
+				// header read. Keep discovery of other JSONL files bounded as on resume.
+				const limit = name.endsWith(`_${id}.jsonl`) ? Infinity : DISCOVERY_HEADER_LIMIT;
+				const entry = readFirstSessionEntry(fd, header, limit);
+				if (entry && typeof entry === "object" && "type" in entry && entry.type === "session" &&
+					"id" in entry && typeof entry.id === "string" && entry.id) {
+					sessionId = entry.id;
+					if (sessionId === id) fs.fsyncSync(fd);
+				}
+			}
+		} catch (error) {
+			if (sessionId === id) throw error; // Do not acknowledge a failed payload flush.
+			// Track the unverified entry below, rather than treating it as absent.
+		} finally {
+			if (fd !== undefined) fs.closeSync(fd);
+		}
+		if (sessionId === id) verified = true;
+		else if (!sessionId || name.endsWith(`_${id}.jsonl`)) unverified ??= file;
+	}
+	if (!verified && unverified) throw new Error(`Cannot verify the saved Pi session "${id}": ${unverified}`);
+	return verified;
+}
+
 /** Pi's CLI treats only '*' as a wildcard; every other character is literal. */
 function excludesSubmission(pattern: string): boolean {
 	if (!pattern.includes("*")) return false;
