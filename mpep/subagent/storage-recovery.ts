@@ -1,4 +1,4 @@
-export type WriterRecovery = "confirmed" | "blocked" | "retryable";
+export type WriterRecovery = "confirmed" | "blocked" | "retryable" | "draining";
 
 const TRANSIENT_CODES = new Set([
 	"EAGAIN", "EINTR", "EIO", "EBUSY", "EACCES", "EPERM",

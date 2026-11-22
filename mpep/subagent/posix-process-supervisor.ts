@@ -17,6 +17,9 @@ const STATE_HEADER = Buffer.from([0, 0, 0, 0, 1]);
 const READY = 82; // R
 const DRAINED = 68; // D
 const ARMED = 65; // A
+const GO = 71; // G
+const TERMINATE = 84; // T
+const KILL = 75; // K
 const POLL_MS = 30;
 const READY_MS = 5_000;
 const GRACE_MS = 2_000;
@@ -132,9 +135,14 @@ export function recoverPosixProcessTree(receipt: string, starting: boolean): Wri
 		const bytes = Buffer.alloc(STATE_HEADER.length + 1);
 		if (fs.readSync(fd, bytes, 0, bytes.length, 0) !== STATE_HEADER.length || bytes[4] !== STATE_HEADER[4]) return "blocked";
 		const [ready, command, done, armed] = bytes;
-		if ((ready !== 0 && ready !== READY) || (done !== 0 && done !== DRAINED)) return "blocked";
-		if (armed === 0) return command === 0 || command === 84 || command === 75 ? "confirmed" : "blocked"; // Blank, T, K; never G.
-		if (armed !== ARMED || ready !== READY || done !== DRAINED) return "blocked";
+		if ((ready !== 0 && ready !== READY) || (done !== 0 && done !== DRAINED) ||
+			(command !== 0 && command !== GO && command !== TERMINATE && command !== KILL)) return "blocked";
+		if (done === DRAINED && ready !== READY) return "blocked";
+		if (armed === 0) return command === GO ? "blocked" : "confirmed";
+		if (armed !== ARMED || ready !== READY) return "blocked";
+		// A valid armed gate can still publish D after owner death. Recheck it
+		// without allowing takeover, even after a transient read error clears.
+		if (done === 0) return "draining";
 		// If the supervisor died just after pwrite rather than after fsync,
 		// complete the sync here. It can only write D after containment drains.
 		fs.fsyncSync(fd);

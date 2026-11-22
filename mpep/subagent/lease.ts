@@ -109,7 +109,8 @@ function pendingWriter(slot: string): PendingWriter | undefined {
 	return {
 		...supervisor,
 		writerKind: tree.kind,
-		...(recovery === "retryable" && { writerReceiptRetry: true as const }),
+		...((recovery === "retryable" || (tree.kind === "posix-supervisor" && recovery === "draining")) &&
+			{ writerReceiptRetry: true as const }),
 	};
 }
 
@@ -248,7 +249,7 @@ export interface ForeignOwner {
 	/** A supervised writer's PID is diagnostic only; containment receipts authorize recovery. */
 	writerPid?: number;
 	writerKind?: "windows-job" | "posix-supervisor";
-	/** Only a transient read of a dead local owner's drain proof requests another probe. */
+	/** Recheck transient receipt I/O or an armed POSIX gate still missing its drain proof. */
 	writerReceiptRetry?: true;
 }
 

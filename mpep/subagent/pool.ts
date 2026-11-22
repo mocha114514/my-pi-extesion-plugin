@@ -330,6 +330,7 @@ export class InstancePool {
 		}
 		this.leases.set(instance, lease);
 		this.instances.set(key, instance);
+		this.discoveryRetry.resolved(key);
 		this.emit();
 	}
 
@@ -1289,11 +1290,24 @@ export class InstancePool {
 	recheckForeign(instance: Instance): Instance | undefined {
 		if (this.closed || this.get(instance.meta.id) !== instance) return undefined;
 		if (!instance.foreignOwner) return instance;
-		const meta = readMeta(instance.dir)?.meta;
-		const refreshed = meta && this.sameInstance(instance.meta, meta) ? this.load(instance.dir, meta, instance) : undefined;
-		if (!refreshed) this.instances.delete(canonicalId(instance.meta.id));
-		this.emit();
-		return refreshed;
+		const key = canonicalId(instance.meta.id);
+		try {
+			const meta = readMeta(instance.dir)?.meta;
+			const refreshed = meta && this.sameInstance(instance.meta, meta) ? this.load(instance.dir, meta, instance) : undefined;
+			if (!refreshed) {
+				this.instances.delete(key);
+				// This call addressed the old incarnation. Do not retarget it, but
+				// do not let a later exact lookup fall through to somebody's suffix.
+				if (meta) this.discoveryRetry.observedReplacement(key);
+				else this.discoveryRetry.resolved(key);
+			}
+			this.emit();
+			return refreshed;
+		} catch (error) {
+			// A foreground refresh can be the only observation after an owner exits.
+			this.discoveryRetry.deferIfTransient(key, error);
+			throw error;
+		}
 	}
 
 	/** A retired writer releases one exact incarnation, not the whole directory tree. */
@@ -1364,6 +1378,7 @@ export class InstancePool {
 			if (instance) recovered.push(instance);
 			else if (existing && !this.instances.has(entry.name)) changed = true;
 		}
+		this.discoveryRetry.forgetMissing(seen);
 		for (const [key, instance] of this.instances) {
 			if (instance.foreignOwner && !seen.has(key)) {
 				this.instances.delete(key);
@@ -1430,8 +1445,16 @@ export class InstancePool {
 			const same = meta && existing && this.sameInstance(existing.meta, meta);
 			// Never repurpose another child session's outstanding references.
 			if (existing && !same) this.instances.delete(key);
-			const instance = meta ? this.load(dir, meta, same ? existing : undefined) : undefined;
-			if (!instance && same) this.instances.delete(key);
+			if (!meta) return undefined;
+			// Before the lease or payload is loaded we already know this ID exists.
+			// An unclassified storage failure must not authorize a different match.
+			if (!same) this.discoveryRetry.reserveIdentity(key);
+			const instance = this.load(dir, meta, same ? existing : undefined);
+			if (!instance) {
+				// The candidate changed again between the first read and lease validation.
+				if (same) this.instances.delete(key);
+				this.discoveryRetry.observedReplacement(key);
+			}
 			return instance;
 		}, expectedId !== undefined);
 	}
@@ -1496,13 +1519,12 @@ export class InstancePool {
 		}
 		const key = canonicalId(snapshot.id);
 		this.instances.set(key, instance);
+		this.discoveryRetry.resolved(key);
 		// An exact check can be the first to see receipt I/O after a foreign owner
 		// dies. Use the same bounded context queue as a cold scan: do not poll live
 		// owners, and do not abandon a known key merely because the outage persists.
 		if (instance.foreignOwner && (instance.foreignOwner.writerReceiptRetry || hasTemporaryLeaseCleanup(leaseDir))) {
 			this.discoveryRetry.defer(key);
-		} else {
-			this.discoveryRetry.resolved(key);
 		}
 		// Discovery may first succeed on list, an exact lookup, or a handoff. Stage
 		// only an owned unread mailbox; the context projection deduplicates the notice.

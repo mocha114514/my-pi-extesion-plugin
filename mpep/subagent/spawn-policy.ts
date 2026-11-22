@@ -176,7 +176,8 @@ function isLexicalHistoryCwd(cwd: string, working: WorkingDirectory): boolean {
 }
 
 function unverifiedHistory(id: string, file: string, cause?: unknown): Error {
-	return new Error(`Cannot verify the saved Pi session "${id}": ${file}`, { cause });
+	const reason = cause instanceof Error ? ` (${cause.message})` : "";
+	return new Error(`Cannot verify the saved Pi session "${id}": ${file}${reason}`, { cause });
 }
 
 function matchingHistory(file: string, id: string, working: WorkingDirectory, chunk: Buffer, expected?: FileIdentity) {
@@ -199,33 +200,35 @@ interface HistorySelection {
 	cwd?: string;
 	limit: number;
 	identity: FileIdentity;
+	working?: WorkingDirectory;
 }
 
 /** Keep and cold resume use the same filtered enumeration before explicitly opening a transcript. */
 function selectHistory(
-	working: WorkingDirectory | undefined,
+	resolveWorking: () => WorkingDirectory | undefined,
 	id: string,
 	sessionDir: string,
 	coldResume: boolean,
 	keeping: boolean,
 ): HistorySelection | undefined {
-	const chunk = Buffer.allocUnsafe(4096);
-	const host = SessionManager as typeof SessionManager & { findById?: unknown };
-	// Pi 1.6.0 prefers lexical cwd in enumeration order, but its finder opens
-	// every .jsonl path without checking its type. Reproduce the priority here,
-	// never delegate the directory. Pi 0.85.1 has only our physical-order scan.
-	const preferLexical = !!working && typeof host.findById === "function";
-	let entries: fs.Dirent[];
+	let names: string[];
 	try {
-		entries = fs.readdirSync(sessionDir, { withFileTypes: true });
+		// Dirent enumeration can stat entries on filesystems that don't report
+		// types. Filter the names first so unrelated files need no metadata I/O.
+		names = fs.readdirSync(sessionDir);
 	} catch (error) {
-		if (keeping) throw unverifiedHistory(id, sessionDir, error);
-		return undefined;
+		throw unverifiedHistory(id, sessionDir, error);
 	}
 
+	const chunk = Buffer.allocUnsafe(4096);
+	const host = SessionManager as typeof SessionManager & { findById?: unknown };
+	// Pi 1.6.0 prefers lexical cwd in enumeration order, then we fall back to
+	// physical identity. Pi 0.85.1 has only our physical-order scan.
+	const preferLexical = typeof host.findById === "function";
 	const namedSuffix = `_${id}.jsonl`;
 	const oversized: { file: string; identity: FileIdentity }[] = [];
-	let unverified: Error | undefined;
+	let binding: { working?: WorkingDirectory } | undefined;
+	let invalid: Error | undefined;
 	let fallback: HistorySelection | Error | undefined;
 	let archived: HistorySelection | undefined;
 	const inspect = (file: string, limit: number, expected?: FileIdentity): HistorySelection | undefined => {
@@ -234,8 +237,10 @@ function selectHistory(
 		try {
 			read = withHistoryFile(file, (fd, identity) => ({ header: readHistoryHeader(fd, chunk, limit), identity }), expected);
 		} catch (error) {
-			if (named) unverified ??= unverifiedHistory(id, file, error);
-			return undefined;
+			// A basename cannot rule out this ID. An unreadable bounded entry
+			// might be the next lexical match (or first physical match on 0.85.1);
+			// an unreadable explicit entry ranks ahead of later explicit entries.
+			throw unverifiedHistory(id, file, error);
 		}
 		if (!read) return undefined;
 		const { header, identity } = read;
@@ -244,12 +249,14 @@ function selectHistory(
 			return undefined;
 		}
 		if (!header) {
-			if (named) unverified ??= unverifiedHistory(id, file);
+			if (named) invalid ??= unverifiedHistory(id, file);
 			return undefined;
 		}
 		if (header.id !== id) return undefined;
 
-		const candidate = { file, cwd: header.cwd, limit, identity };
+		// Keep need not touch the recorded cwd before finding a same-ID header.
+		const { working } = binding ??= { working: resolveWorking() };
+		const candidate = { file, cwd: header.cwd, limit, identity, working };
 		if (!working) {
 			// The old cwd is gone (or legacy metadata has none). A unique header
 			// can be pinned, but two same-ID copies cannot be safely ordered.
@@ -258,7 +265,7 @@ function selectHistory(
 			return undefined;
 		}
 		if (header.cwd === undefined || !isAbsoluteCwd(header.cwd)) {
-			unverified ??= unverifiedHistory(id, file);
+			invalid ??= unverifiedHistory(id, file);
 			return undefined;
 		}
 
@@ -269,8 +276,8 @@ function selectHistory(
 			if (!matchesHistoryCwd(header.cwd, working)) return undefined;
 			result = candidate;
 		} catch (error) {
-			// An I/O failure may hide the first physical match. Preserve its
-			// place in the scan rather than choosing a later, lower-ranked file.
+			// This cwd is known, so an unresolved alias can block lower-ranked
+			// physical matches without blocking a later verified lexical match.
 			result = unverifiedHistory(id, file, error);
 		}
 		if (deferAlias) {
@@ -280,9 +287,9 @@ function selectHistory(
 		if (result instanceof Error) throw result;
 		return result;
 	};
-	for (const entry of entries) {
-		if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
-		const selected = inspect(path.join(sessionDir, entry.name), DISCOVERY_HEADER_LIMIT);
+	for (const name of names) {
+		if (!name.endsWith(".jsonl")) continue;
+		const selected = inspect(path.join(sessionDir, name), DISCOVERY_HEADER_LIMIT);
 		if (selected) return selected;
 	}
 	if (fallback instanceof Error) throw fallback;
@@ -293,26 +300,28 @@ function selectHistory(
 		const selected = inspect(file, Infinity, identity);
 		if (selected) return selected;
 	}
-	if (keeping && unverified) throw unverified;
+	if (keeping && invalid) throw invalid;
 	return archived;
 }
 
 export function findHistory(cwd: string, id: string, dir: string, options?: { coldResume: boolean }): string | undefined {
-	return selectHistory(identifyDirectory(cwd), id, path.resolve(dir), options?.coldResume === true, false)?.file;
+	const working = identifyDirectory(cwd);
+	return selectHistory(() => working, id, path.resolve(dir), options?.coldResume === true, false)?.file;
 }
 
 /** Pin only the selected transcript; archival keep does not require the old cwd to exist. */
 export function syncKeptHistory(dir: string, id: string, cwd?: string): boolean {
-	let working: WorkingDirectory | undefined;
-	try {
-		if (cwd !== undefined) working = identifyDirectory(cwd);
-	} catch (error) {
-		if (!(error instanceof MissingWorkingDirectoryError)) throw error;
-	}
-	const selected = selectHistory(working, id, path.resolve(dir), true, true);
+	const selected = selectHistory(() => {
+		try {
+			return cwd === undefined ? undefined : identifyDirectory(cwd);
+		} catch (error) {
+			if (!(error instanceof MissingWorkingDirectoryError)) throw error;
+			return undefined;
+		}
+	}, id, path.resolve(dir), true, true);
 	if (!selected) return false;
 
-	const { file, limit, identity } = selected;
+	const { file, limit, identity, working } = selected;
 	try {
 		withHistoryFile(file, (fd) => {
 			// Check the header on the descriptor we flush, not a separate handle.

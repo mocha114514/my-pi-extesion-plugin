@@ -12,10 +12,22 @@ const windowsStorage = String.raw`
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System;
-using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 public static class AgentStorage {
+    private const int AccessDenied = 5, SharingViolation = 32, LockViolation = 33;
+    public sealed class Failure {
+        public string operation { get; private set; }
+        public int win32Errno { get; private set; }
+        public int? contentionErrno { get; private set; }
+
+        public Failure(string operation, int errno, int? contention = null) {
+            this.operation = operation;
+            win32Errno = errno;
+            contentionErrno = contention;
+        }
+    }
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern bool MoveFileExW(string from, string to, uint flags);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
@@ -23,41 +35,77 @@ public static class AgentStorage {
         uint disposition, uint flags, IntPtr template);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool FlushFileBuffers(SafeFileHandle file);
-    public static void Move(string from, string to, bool replace) {
-        // MOVEFILE_WRITE_THROUGH; never permit a cross-volume copy/delete.
-        if (!MoveFileExW(from, to, replace ? 9U : 8U)) throw new Win32Exception(Marshal.GetLastWin32Error());
+
+    private static int? ProbeDeleteSharing(string path) {
+        // Open with DELETE access and full sharing, but do not modify the entry.
+        using (var handle = CreateFileW(path, 0x10000U, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+            int errno = Marshal.GetLastWin32Error();
+            if (handle.IsInvalid && (errno == SharingViolation || errno == LockViolation)) return errno;
+            return null;
+        }
     }
-    public static void FlushDirectory(string path) {
+
+    public static Failure Move(string from, string to, bool replace) {
+        // MOVEFILE_WRITE_THROUGH; never permit a cross-volume copy/delete.
+        if (MoveFileExW(from, to, replace ? 9U : 8U)) return null;
+        int errno = Marshal.GetLastWin32Error();
+        // Replacing an open destination can return ACCESS_DENIED instead of
+        // SHARING_VIOLATION. Only retry if a separate open confirms contention.
+        int? contention = null;
+        if (errno == AccessDenied) {
+            contention = ProbeDeleteSharing(from);
+            if (!contention.HasValue && replace) contention = ProbeDeleteSharing(to);
+        }
+        return new Failure("MoveFileExW", errno, contention);
+    }
+
+    public static Failure FlushDirectory(string path) {
         // GENERIC_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS.
         // Directory flush support is filesystem dependent; errors fail closed.
         using (var dir = CreateFileW(path, 0x40000000U, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
-            if (dir.IsInvalid || !FlushFileBuffers(dir)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            int errno = Marshal.GetLastWin32Error();
+            if (dir.IsInvalid) return new Failure("CreateFileW", errno);
+            if (!FlushFileBuffers(dir)) return new Failure("FlushFileBuffers", Marshal.GetLastWin32Error());
+            return null;
         }
     }
 }
 '@
 function Invoke-Storage($op) {
-    foreach ($dir in $op.before) { [AgentStorage]::FlushDirectory($dir) }
-    if ($op.from) { [AgentStorage]::Move($op.from, $op.to, $op.replace) }
-    foreach ($dir in $op.dirs) { [AgentStorage]::FlushDirectory($dir) }
+    foreach ($dir in $op.before) {
+        $failure = [AgentStorage]::FlushDirectory($dir)
+        if ($null -ne $failure) { return $failure }
+    }
+    if ($op.from) {
+        $failure = [AgentStorage]::Move($op.from, $op.to, $op.replace)
+        if ($null -ne $failure) { return $failure }
+    }
+    foreach ($dir in $op.dirs) {
+        $failure = [AgentStorage]::FlushDirectory($dir)
+        if ($null -ne $failure) { return $failure }
+    }
 }
+function Write-StorageReceipt($line) {
+    try {
+        $failure = Invoke-Storage (ConvertFrom-Json -InputObject $line)
+        if ($null -eq $failure) { [Console]::WriteLine('null') }
+        else { [Console]::WriteLine((ConvertTo-Json -Compress -InputObject $failure)) }
+    } catch {
+        [Console]::WriteLine((ConvertTo-Json -Compress -InputObject @{ message = $_.Exception.Message }))
+    }
+}
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 `;
 
 const powershell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 function storageCommand(script: string): string[] {
 	return ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(windowsStorage + script, "utf16le").toString("base64")];
 }
-const oneShot = storageCommand("Invoke-Storage (ConvertFrom-Json -InputObject $env:MPEP_SUBAGENT_STORAGE_OP)\n");
+const oneShot = storageCommand("\nWrite-StorageReceipt $env:MPEP_SUBAGENT_STORAGE_OP\n");
 const interactive = storageCommand(String.raw`
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 while ($null -ne ($line = [Console]::ReadLine())) {
-    try {
-        Invoke-Storage (ConvertFrom-Json -InputObject $line)
-        [Console]::WriteLine('null')
-    } catch {
-        [Console]::WriteLine((ConvertTo-Json -Compress -InputObject $_.Exception.Message))
-    }
+    Write-StorageReceipt $line
 }
 `);
 
@@ -71,18 +119,60 @@ function windowsOperation(dirs: string[], move?: Move, before: string[] = []): s
 	});
 }
 
+// Map only documented native storage conditions to the errno vocabulary used by
+// discovery. ACCESS_DENIED alone is ambiguous; the helper probes delete sharing.
+const windowsStorageCodes = new Map<number, string>([
+	[4, "EMFILE"],
+	[32, "EBUSY"], [33, "EBUSY"], [170, "EBUSY"],
+	[39, "ENOSPC"], [112, "ENOSPC"],
+	[121, "ETIMEDOUT"], [1460, "ETIMEDOUT"],
+	[1117, "EIO"],
+]);
+
+/** Decode the same receipt for both helpers; diagnostics never decide retryability. */
+function readWindowsReceipt(line: string): Error | undefined {
+	const receipt: unknown = JSON.parse(line);
+	if (receipt === null) return;
+	if (typeof receipt === "object") {
+		if ("operation" in receipt && "win32Errno" in receipt && "contentionErrno" in receipt) {
+			const { operation, win32Errno, contentionErrno } = receipt;
+			if ((operation === "MoveFileExW" || operation === "CreateFileW" || operation === "FlushFileBuffers") &&
+				typeof win32Errno === "number" && Number.isInteger(win32Errno) &&
+				(contentionErrno === null || (operation === "MoveFileExW" && win32Errno === 5 &&
+					(contentionErrno === 32 || contentionErrno === 33)))) {
+				const code = windowsStorageCodes.get(contentionErrno ?? win32Errno);
+				const cause = new Error(`${operation} failed with Win32 error ${win32Errno}` +
+					(contentionErrno === null ? "." : ` (delete sharing probe: ${contentionErrno}).`));
+				return Object.assign(cause, { operation, win32Errno, contentionErrno, code });
+			}
+		}
+		if ("message" in receipt && typeof receipt.message === "string") return new Error(receipt.message);
+	}
+	throw new Error("Invalid response from the storage helper.");
+}
+
+function windowsBarrierFailure(cause: Error, diagnostic = cause.message): Error {
+	return new Error(`Windows subagent storage barrier failed: ${diagnostic}`, { cause });
+}
+
 function runWindowsStorage(dirs: string[], move?: Move): void {
+	let receipt: string;
 	try {
-		execFileSync(powershell, oneShot, {
+		receipt = execFileSync(powershell, oneShot, {
 			env: { ...process.env, MPEP_SUBAGENT_STORAGE_OP: windowsOperation(dirs, move) },
 			stdio: "pipe",
+			encoding: "utf8",
 			windowsHide: true,
 			timeout: 15_000,
 		});
 	} catch (error) {
-		const failure = error as Error & { stderr?: Buffer };
-		throw new Error(`Windows subagent storage barrier failed: ${failure.stderr?.toString().trim() || failure.message}`, { cause: error });
+		const failure = error as Error & { stderr?: string };
+		throw windowsBarrierFailure(failure, failure.stderr?.trim() || failure.message);
 	}
+	let failure: Error | undefined;
+	try { failure = readWindowsReceipt(receipt); }
+	catch (error) { throw windowsBarrierFailure(error as Error, "Invalid response from the storage helper."); }
+	if (failure) throw windowsBarrierFailure(failure);
 }
 
 function syncPosixDirectory(dir: string): void {
@@ -144,47 +234,50 @@ export function finishRecordBarrier(file: string): void {
 class WindowsDropStorage {
 	private readonly child = spawn(powershell, interactive, { windowsHide: true });
 	private readonly closed: Promise<void>;
-	private pending?: (error?: string) => void;
-	private failure?: string;
+	private pending?: (error?: Error) => void;
+	private failure?: Error;
 	private closing = false;
 
 	constructor() {
 		let stderr = "";
 		const child = this.child;
 		child.stderr.setEncoding("utf8").on("data", text => { stderr = (stderr + text).slice(-4096); });
-		child.on("error", error => { this.failure ??= error.message; });
-		child.stdin.on("error", error => this.terminate(error.message));
-		const output = createInterface({ input: child.stdout });
+		child.on("error", error => { this.failure ??= error; });
+		child.stdin.on("error", error => this.terminate(error));
+		const output = createInterface({ input: child.stdout, crlfDelay: Infinity });
 		output.on("line", line => {
 			if (this.failure) return;
 			try {
-				const result: unknown = JSON.parse(line);
-				if (!this.pending || (result !== null && typeof result !== "string")) throw new Error();
-				this.pending(result === null ? undefined : result);
-			} catch { this.terminate("Invalid response from the storage helper."); }
+				if (!this.pending) throw new Error("Unexpected storage helper receipt.");
+				this.pending(readWindowsReceipt(line));
+			} catch (error) {
+				this.terminate(new Error("Invalid response from the storage helper.", { cause: error }));
+			}
 		});
-		this.closed = new Promise(resolve => child.once("close", code => {
-			this.failure ??= stderr.trim() || `Storage helper exited (${code}).`;
+		this.closed = new Promise(resolve => child.once("close", (code, signal) => {
+			this.failure ??= new Error(stderr.trim() || `Storage helper exited (${code ?? signal}).`);
 			this.pending?.(this.failure);
 			resolve();
 		}));
 	}
 
-	private terminate(reason: string): void {
+	private terminate(reason: Error): void {
 		this.failure ??= reason;
 		// Until close, a timed-out native call could still be finishing a move.
 		this.child.kill();
 	}
 
 	run(dirs: string[], move?: Move, before?: string[]): Promise<void> {
-		if (this.failure) return Promise.reject(new Error(`Windows subagent storage barrier failed: ${this.failure}`));
+		if (this.failure) return Promise.reject(windowsBarrierFailure(this.failure));
 		if (this.pending) throw new Error("Overlapping subagent storage barriers.");
 		return new Promise((resolve, reject) => {
-			const timeout = setTimeout(() => this.terminate("Storage helper timed out."), 15_000);
+			const timeout = setTimeout(() => this.terminate(
+				Object.assign(new Error("Storage helper timed out."), { code: "ETIMEDOUT" }),
+			), 15_000);
 			this.pending = error => {
 				clearTimeout(timeout);
 				this.pending = undefined;
-				if (error !== undefined) reject(new Error(`Windows subagent storage barrier failed: ${error}`));
+				if (error) reject(windowsBarrierFailure(error));
 				else resolve();
 			};
 			this.child.stdin.write(`${windowsOperation(dirs, move, before)}\n`);
@@ -194,7 +287,9 @@ class WindowsDropStorage {
 	async close(): Promise<void> {
 		if (!this.closing) {
 			this.closing = true;
-			const timeout = setTimeout(() => this.terminate("Storage helper did not exit."), 15_000);
+			const timeout = setTimeout(() => this.terminate(
+				Object.assign(new Error("Storage helper did not exit."), { code: "ETIMEDOUT" }),
+			), 15_000);
 			void this.closed.then(() => clearTimeout(timeout));
 			this.child.stdin.end();
 		}
