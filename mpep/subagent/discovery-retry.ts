@@ -25,13 +25,27 @@ function copyIds(source?: ObservedIds): ObservedIds {
 }
 
 function sessionIds(): Map<string, ObservedIds> {
-	if (host[sessionSlot]) return host[sessionSlot];
-	const sessions = new Map<string, ObservedIds>();
-	// A live upgrade can inherit the last session the single-slot implementation knew.
+	const sessions = host[sessionSlot] ??= new Map<string, ObservedIds>();
 	const previous = host[legacySlot];
-	if (previous?.ids.size) sessions.set(previous.sessionKey, copyIds(previous.ids));
+	if (!previous) return sessions;
+
+	// A downgrade can recreate the old slot after v2 already exists. Its map
+	// contains positive observations, not proof that missing v2 names are gone.
+	// Union spellings in their own session without sharing the old pool's sets.
+	if (previous.ids.size) {
+		const ids = sessions.get(previous.sessionKey) ?? new Map<string, Set<string>>();
+		for (const [key, names] of previous.ids) {
+			const known = ids.get(key);
+			if (known) {
+				for (const name of names) known.add(name);
+			} else {
+				ids.set(key, new Set(names));
+			}
+		}
+		sessions.set(previous.sessionKey, ids);
+	}
 	delete host[legacySlot];
-	return host[sessionSlot] = sessions;
+	return sessions;
 }
 
 // Node may report a Win32 scandir error with the namespace prefix removed.
@@ -53,6 +67,9 @@ export class DiscoveryRetry {
 	// Preserve a failed generation's count across an invalid or unpublished read.
 	// A separate undefined bucket never borrows a generation from stale memory.
 	private readonly ambiguousMoves = new Map<string, Map<string | undefined, number>>();
+	// With a verified binding, a qualified overwrite failure can hide a match
+	// for that canonical key or its suffixes, not an unrelated name.
+	private readonly unresolvedMoves = new Set<string>();
 
 	// A failure can be non-retryable without making a known mailbox disappear.
 	private readonly unregistered = new Set<string>();
@@ -110,13 +127,29 @@ export class DiscoveryRetry {
 
 	get enumerated(): boolean { return this.directoryState === "complete"; }
 
-	/** The canonical key of an unpublished directory is already known. Metadata
-	 * can publish only an ID that canonicalizes to that key. It cannot hide a
-	 * match for an unrelated suffix, even if the publisher never finishes. */
+	/** Snapshot before probing: each read can change the candidate's state.
+	 * The exact canonical key was already attempted by explicit ID lookup. */
+	pendingSuffixCandidates(refKey: string): Set<string> {
+		const candidates = new Set<string>();
+		const suffix = `-${refKey}`;
+		for (const keys of [this.exactOnly, this.unpublished.keys()]) {
+			for (const key of keys) {
+				if (key.endsWith(suffix)) candidates.add(key);
+			}
+		}
+		return candidates;
+	}
+
+	/** An invalid or not-yet-published record can hide an ID only under its own
+	 * canonical key. An incomplete enumeration or unclassified I/O failure is
+	 * different: we cannot narrow those failures to a verified set of names. */
 	completeForSuffix(refKey: string): boolean {
-		if (!this.enumerated || this.unregistered.size || this.exactOnly.has(refKey)) return false;
-		for (const key of this.unpublished.keys()) {
-			if (key === refKey || key.endsWith(`-${refKey}`)) return false;
+		if (!this.enumerated || this.unregistered.size) return false;
+		const suffix = `-${refKey}`;
+		for (const keys of [this.exactOnly, this.unpublished.keys(), this.unresolvedMoves]) {
+			for (const key of keys) {
+				if (key === refKey || key.endsWith(suffix)) return false;
+			}
 		}
 		return true;
 	}
@@ -133,7 +166,7 @@ export class DiscoveryRetry {
 
 	observeId(key: string, id: string, registered = false): void {
 		this.unpublished.delete(key);
-		if (registered) this.unregistered.delete(key);
+		if (registered) this.clearUnresolved(key);
 		let ids = this.observedIds.get(key);
 		if (!ids) this.observedIds.set(key, ids = new Set());
 		ids.add(id);
@@ -146,14 +179,16 @@ export class DiscoveryRetry {
 	hasObservedKey(key: string): boolean { return this.observedIds.has(key); }
 
 	needsKey(key: string): boolean {
+		// A registered foreign row may outlive its last retry. Its canonical slot
+		// still needs a targeted read when an explicit lookup uses a new spelling.
 		return this.exactOnly.has(key) || this.keys.has(key) || this.unregistered.has(key) ||
-			this.unpublished.has(key) || !this.enumerated;
+			this.unpublished.has(key) || this.ambiguousMoves.has(key) || !this.enumerated;
 	}
 
 	/** Spend at most two follow-up probes on an empty slot. An exact lookup or
 	 * explicit list can still discover a late publication after quarantine. */
 	noteUnpublished(key: string): void {
-		this.unregistered.delete(key);
+		this.clearUnresolved(key);
 		const used = this.unpublished.get(key) ?? 0;
 		if (used < MAX_FOLLOW_UPS) {
 			this.unpublished.set(key, used + 1);
@@ -165,27 +200,44 @@ export class DiscoveryRetry {
 
 	noteInvalid(key: string): void {
 		this.resolved(key);
-		// Never forget an actual ID merely because its metadata is now invalid.
-		if (this.hasObservedKey(key)) this.reserveIdentity(key);
-		else this.exactOnly.add(key);
+		// resolved() clears scheduling, not the exact IDs previously observed.
+		// Corrupt metadata makes this particular key uncertain, not every suffix.
+		this.exactOnly.add(key);
 	}
 
-	deferRegistered(key: string, identity?: Generation): void {
-		if (!identity || !this.exhausted(key, identity)) this.keys.add(key);
+	deferRegistered(key: string, identity: Generation): void {
+		if (!this.skipExhausted(key, identity, true)) this.keys.add(key);
 	}
 
-	defer(key: string, identity?: Generation): void {
+	defer(key: string, identity: Generation): void {
+		if (this.skipExhausted(key, identity)) return;
 		this.reserveIdentity(key);
-		if (!identity || !this.exhausted(key, identity)) this.keys.add(key);
+		this.keys.add(key);
 	}
 
-	/** A positive observation can queue a new generation, but must not reopen a
-	 * quarantined generation through a stale handoff or alias lookup. */
-	exhausted(key: string, identity: Generation): boolean {
-		return (this.ambiguousMoves.get(key)?.get(generationKey(identity)) ?? 0) > MAX_FOLLOW_UPS;
+	/** The queue is keyed by path, not generation. An opportunity queued by B
+	 * must not authorize another write once the path is verified as exhausted A. */
+	skipExhausted(key: string, identity: Generation, registered = false): boolean {
+		if ((this.ambiguousMoves.get(key)?.get(generationKey(identity)) ?? 0) <= MAX_FOLLOW_UPS) return false;
+		this.keys.delete(key);
+		this.noteQualifiedMove(key, registered);
+		return true;
 	}
 
-	reserveIdentity(key: string): void { this.unregistered.add(key); }
+	private clearUnresolved(key: string): void {
+		this.unregistered.delete(key);
+		this.unresolvedMoves.delete(key);
+	}
+
+	private noteQualifiedMove(key: string, registered: boolean): void {
+		this.clearUnresolved(key);
+		if (!registered) this.unresolvedMoves.add(key);
+	}
+
+	reserveIdentity(key: string): void {
+		this.unresolvedMoves.delete(key);
+		this.unregistered.add(key);
+	}
 
 	resolved(key: string, recovered?: Generation): void {
 		this.exactOnly.delete(key);
@@ -197,7 +249,7 @@ export class DiscoveryRetry {
 			if (!moves.size) this.ambiguousMoves.delete(key);
 		}
 		this.unpublished.delete(key);
-		this.unregistered.delete(key);
+		this.clearUnresolved(key);
 		this.keys.delete(key);
 	}
 
@@ -210,27 +262,29 @@ export class DiscoveryRetry {
 	}
 
 	deferIfTransient(key: string, error: unknown, identity?: VerifiedIdentity): boolean {
-		// A verified binding already in the registry cannot hide a suffix match.
-		// Without that proof the failure is still unresolved discovery, not a lease check.
-		if (identity?.registered) this.unregistered.delete(key);
-		else this.reserveIdentity(key);
-		if (isAmbiguousWindowsReplaceError(error)) {
+		const ambiguous = isAmbiguousWindowsReplaceError(error);
+		if (ambiguous) {
 			// The handle can close between the failed move and the native probe.
 			// Retry only this qualified overwrite; an actual ACL denial must settle.
 			const generation = generationKey(identity);
 			let moves = this.ambiguousMoves.get(key);
 			if (!moves) this.ambiguousMoves.set(key, moves = new Map());
-			const failures = moves.get(generation) ?? 0;
-			if (failures <= MAX_FOLLOW_UPS) moves.set(generation, failures + 1);
-			if (failures >= MAX_FOLLOW_UPS) {
+			const count = Math.min((moves.get(generation) ?? 0) + 1, MAX_FOLLOW_UPS + 1);
+			moves.set(generation, count);
+			if (identity) this.noteQualifiedMove(key, identity.registered);
+			else this.reserveIdentity(key);
+			if (count > MAX_FOLLOW_UPS) {
 				this.keys.delete(key);
 				return false;
 			}
-		} else if (!isTransientStorageError(error)) {
-			return false;
+		} else {
+			// Even a different error cannot queue an already exhausted generation.
+			if (identity && this.skipExhausted(key, identity, identity.registered)) return false;
+			if (identity?.registered) this.clearUnresolved(key);
+			else this.reserveIdentity(key);
+			if (!isTransientStorageError(error)) return false;
 		}
-		if (identity?.registered) this.deferRegistered(key);
-		else this.defer(key);
+		this.keys.add(key);
 		return true;
 	}
 

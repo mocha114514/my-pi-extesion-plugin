@@ -136,8 +136,11 @@ export function probeMailboxIdentity(dir: string): MailboxIdentity {
 			return { state: "identified", record: { meta, bytes } };
 		}
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "unpublished" };
-		if (!(error instanceof SyntaxError)) throw error;
+		const { code } = error as NodeJS.ErrnoException;
+		if (code === "ENOENT") return { state: "unpublished" };
+		// A directory in place of meta.json is a malformed mailbox, not a
+		// transient read failure. Other I/O errors still propagate to discovery.
+		if (code !== "EISDIR" && !(error instanceof SyntaxError)) throw error;
 	}
 	return { state: "invalid" };
 }

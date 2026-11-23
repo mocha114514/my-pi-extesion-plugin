@@ -559,7 +559,7 @@ export default function (pi: ExtensionAPI): void {
 				`Ambiguous subagent instance "${ref}". Matching instances: ${matches.map((m) => m.meta.id).join(", ")}.`,
 			);
 		}
-		return matches.length === 1 ? pool.recheckForeign(matches[0]) : undefined;
+		return matches.length === 1 ? pool.recheckForeign(matches[0], "suffix") : undefined;
 	}
 
 	const decisionInstruction = (id: string) =>

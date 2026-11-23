@@ -126,7 +126,7 @@ function readHistoryHeader(fd: number, chunk: Buffer, limit: number): HeaderRead
 	return { id: entry.id, cwd: "cwd" in entry && typeof entry.cwd === "string" ? entry.cwd : undefined };
 }
 
-type FileIdentity = Pick<fs.BigIntStats, "dev" | "ino">;
+type FileIdentity = Pick<fs.BigIntStats, "dev" | "ino" | "birthtimeNs">;
 type HistoryPath = string | Buffer;
 
 function endsWithBytes(name: Buffer, suffix: Buffer): boolean {
@@ -352,8 +352,27 @@ export function findHistory(cwd: string, id: string, dir: string, options?: { co
 
 export type KeptHistory = "none" | "resumable" | "archive-only-cwd" | "archive-only-non-utf8";
 
-/** Pin only the selected transcript; archival keep does not require the old cwd to exist. */
-export function syncKeptHistory(dir: string, id: string, cwd?: string, fallbackCwd?: string): KeptHistory {
+/** The original keep pins a file (or no file), not a cwd or a continuation claim. */
+export interface KeptHistoryPin {
+	readonly selected?: Readonly<Pick<HistorySelection, "file" | "cwd" | "identity">>;
+}
+
+function sameHistoryPin(original: KeptHistoryPin["selected"], current: HistorySelection | undefined): boolean {
+	if (!original || !current) return original === current;
+	const samePath = Buffer.isBuffer(original.file)
+		? Buffer.isBuffer(current.file) && original.file.equals(current.file)
+		: original.file === current.file;
+	// Where available, birth time distinguishes replacements that reuse an inode.
+	return samePath && original.cwd === current.cwd && original.identity.ino !== 0n &&
+		sameFile(original.identity, current.identity) && original.identity.birthtimeNs === current.identity.birthtimeNs;
+}
+
+/** Re-select for the current cwd, but never let a retry flush a different transcript. */
+export function verifyKeptHistory(
+	dir: string,
+	id: string,
+	{ cwd, fallbackCwd, pin, flush }: { cwd?: string; fallbackCwd?: string; pin?: KeptHistoryPin; flush: boolean },
+): { pin: KeptHistoryPin; history: KeptHistory } {
 	const selected = selectHistory(() => {
 		try {
 			return cwd === undefined ? undefined : identifyDirectory(cwd);
@@ -362,30 +381,41 @@ export function syncKeptHistory(dir: string, id: string, cwd?: string, fallbackC
 			return undefined;
 		}
 	}, id, path.resolve(dir), true, true);
-	if (!selected) return "none";
+	if (pin && !sameHistoryPin(pin.selected, selected)) {
+		const describe = (candidate: KeptHistoryPin["selected"]) => candidate ? describeHistoryPath(candidate.file) : "none";
+		throw new Error(`Cannot confirm the original saved Pi session "${id}": history changed ` +
+			`(pinned: ${describe(pin.selected)}; currently selected: ${describe(selected)}).`);
+	}
+	if (!selected) return { pin: {}, history: "none" };
 
-	const { file, limit, identity, working } = selected;
+	const { file, limit, identity, working, cwd: headerCwd } = selected;
 	try {
-		withHistoryFile(file, (fd) => {
-			// Check the header on the descriptor we flush, not a separate handle.
+		withHistoryFile(file, (fd, opened) => {
+			// Verify the descriptor that supplies the receipt and, if needed, the flush.
+			if (opened.birthtimeNs !== identity.birthtimeNs) throw new Error("Session history file was replaced before keep.");
 			const header = readHistoryHeader(fd, Buffer.allocUnsafe(4096), limit);
-			if (!header || header === HEADER_OVER_LIMIT || header.id !== id || header.cwd !== selected.cwd ||
+			if (!header || header === HEADER_OVER_LIMIT || header.id !== id || header.cwd !== headerCwd ||
 				(working && !matchesHistoryCwd(header.cwd, working))) {
 				throw new Error("Session header or cwd changed before keep.");
 			}
-			fs.fsyncSync(fd);
-		}, identity, true);
+			if (flush) fs.fsyncSync(fd);
+		}, identity, flush);
 	} catch (error) {
 		throw unverifiedHistory(id, file, error);
 	}
-	// Classify the exact path we flushed, not its potentially lossy display name.
-	if (Buffer.isBuffer(file) && !isUtf8(file)) return "archive-only-non-utf8";
-	if (working) return "resumable";
-	// Only legacy metadata without a cwd gets the caller's cwd at dispatch.
-	// The fallback can qualify a unique archived transcript, never break a tie.
-	if (cwd === undefined && fallbackCwd !== undefined && selected.cwd !== undefined &&
-		sameDirectory(selected.cwd, fallbackCwd)) return "resumable";
-	return "archive-only-cwd";
+	// Classify the verified raw path, not its potentially lossy display name.
+	// Only legacy metadata gets the caller's cwd at dispatch; it cannot break a tie.
+	const resumesFromFallback = () => cwd === undefined && fallbackCwd !== undefined && headerCwd !== undefined &&
+		sameDirectory(headerCwd, fallbackCwd);
+	const history = Buffer.isBuffer(file) && !isUtf8(file)
+		? "archive-only-non-utf8"
+		: (working || resumesFromFallback() ? "resumable" : "archive-only-cwd");
+	return { pin: { selected: { file, cwd: headerCwd, identity } }, history };
+}
+
+/** One-shot keep for callers that do not need to retain a pin for retries. */
+export function syncKeptHistory(dir: string, id: string, cwd?: string, fallbackCwd?: string): KeptHistory {
+	return verifyKeptHistory(dir, id, { cwd, fallbackCwd, flush: true }).history;
 }
 
 /** Pi's CLI treats only '*' as a wildcard; every other character is literal. */
