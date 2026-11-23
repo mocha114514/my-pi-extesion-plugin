@@ -16,7 +16,7 @@ using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 public static class AgentStorage {
     private const int AccessDenied = 5, SharingViolation = 32, LockViolation = 33;
-    private const uint DeleteAccess = 0x10000, ShareDelete = 4, ShareAll = 7;
+    private const uint DeleteAccess = 0x10000, ShareNone = 0, ShareAll = 7;
     private const uint OpenExisting = 3, BackupSemantics = 0x02000000;
     private const uint ReadOnly = 1, Directory = 0x10, InvalidAttributes = 0xffffffff;
 
@@ -24,11 +24,13 @@ public static class AgentStorage {
         public string operation { get; private set; }
         public int win32Errno { get; private set; }
         public int? contentionErrno { get; private set; }
+        public bool? replace { get; private set; }
 
-        public Failure(string operation, int errno, int? contention = null) {
+        public Failure(string operation, int errno, int? contention = null, bool? replace = null) {
             this.operation = operation;
             win32Errno = errno;
             contentionErrno = contention;
+            this.replace = replace;
         }
     }
 
@@ -64,22 +66,24 @@ public static class AgentStorage {
         if (IsContention(destination)) return destination;
         if (source != 0 || destination != 0) return null;
 
-        // Legacy overwrite can fail even when the destination handle shares
-        // DELETE. Withhold only read/write sharing on a second open: a sharing
-        // violation now detects a data reader/writer, not just a failed rename.
-        // A read-only file or a directory cannot be overwritten regardless of sharing.
+        // Legacy overwrite can fail even if existing handles share DELETE.
+        // The compatible opens above check DELETE access first. Withhold all
+        // sharing on a second open to detect existing read, write, or DELETE
+        // access, including a DELETE-only holder that shares everything.
+        // An existing read-only file or directory is not replaceable anyway.
         uint attributes = GetFileAttributesW(to);
-        if (attributes != InvalidAttributes && (attributes & (ReadOnly | Directory)) == 0 &&
-            ProbeDeleteOpen(to, ShareDelete) == SharingViolation) return SharingViolation;
-        return null;
+        if (attributes == InvalidAttributes || (attributes & (ReadOnly | Directory)) != 0) return null;
+        int exclusive = ProbeDeleteOpen(to, ShareNone);
+        return IsContention(exclusive) ? exclusive : (int?)null;
     }
 
     public static Failure Move(string from, string to, bool replace) {
         // MOVEFILE_WRITE_THROUGH; never permit a cross-volume copy/delete.
         if (MoveFileExW(from, to, replace ? 9U : 8U)) return null;
         int errno = Marshal.GetLastWin32Error();
-        // ACCESS_DENIED alone is ambiguous. Only confirmed contention can retry.
-        return new Failure("MoveFileExW", errno, errno == AccessDenied ? ProbeMoveContention(from, to, replace) : null);
+        // ACCESS_DENIED alone is not evidence of contention. Preserve the move
+        // flags even if the holder has already disappeared when we probe.
+        return new Failure("MoveFileExW", errno, errno == AccessDenied ? ProbeMoveContention(from, to, replace) : null, replace);
     }
 
     public static Failure FlushDirectory(string path) {
@@ -157,16 +161,16 @@ function readWindowsReceipt(line: string): Error | undefined {
 	const receipt: unknown = JSON.parse(line);
 	if (receipt === null) return;
 	if (typeof receipt === "object") {
-		if ("operation" in receipt && "win32Errno" in receipt && "contentionErrno" in receipt) {
-			const { operation, win32Errno, contentionErrno } = receipt;
-			if ((operation === "MoveFileExW" || operation === "CreateFileW" || operation === "FlushFileBuffers") &&
+		if ("operation" in receipt && "win32Errno" in receipt && "contentionErrno" in receipt && "replace" in receipt) {
+			const { operation, win32Errno, contentionErrno, replace } = receipt;
+			const move = operation === "MoveFileExW";
+			if ((move ? typeof replace === "boolean" : (operation === "CreateFileW" || operation === "FlushFileBuffers") && replace === null) &&
 				typeof win32Errno === "number" && Number.isInteger(win32Errno) &&
-				(contentionErrno === null || (operation === "MoveFileExW" && win32Errno === 5 &&
-					(contentionErrno === 32 || contentionErrno === 33)))) {
+				(contentionErrno === null || (move && win32Errno === 5 && (contentionErrno === 32 || contentionErrno === 33)))) {
 				const code = windowsStorageCodes.get(contentionErrno ?? win32Errno);
 				const cause = new Error(`${operation} failed with Win32 error ${win32Errno}` +
 					(contentionErrno === null ? "." : ` (sharing probe: ${contentionErrno}).`));
-				return Object.assign(cause, { operation, win32Errno, contentionErrno, code });
+				return Object.assign(cause, { operation, win32Errno, contentionErrno, replace, code });
 			}
 		}
 		if ("message" in receipt && typeof receipt.message === "string") return new Error(receipt.message);

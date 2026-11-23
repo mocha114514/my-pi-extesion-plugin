@@ -28,6 +28,7 @@ import { discoverAgents, seedPresets, type AgentConfig } from "./agents.ts";
 import { RpcPromptUnconfirmedError, RpcSubprocess, RpcTransportError } from "./client.ts";
 import { DELETE_APPROVAL_SUPERVISOR_PROMPT, DeleteApprovalBroker, registerDeleteApprovalTool } from "./delete-approvals.ts";
 import { emptyUsage, InstancePool, type Instance, type InstanceMeta } from "./pool.ts";
+import { DiscoveryRetry } from "./discovery-retry.ts";
 import { readSubmission, withDeliveryLease } from "./result-delivery.ts";
 import {
 	adoptLegacyPendingReaps,
@@ -122,7 +123,7 @@ export default function (pi: ExtensionAPI): void {
 			pool?.retire();
 			clearSessionNotices();
 			deleteApprovals.closeAll("Main session was replaced.");
-			const next = pool = new InstancePool(key, stageRecoveryReminder);
+			const next = pool = new InstancePool(key, stageRecoveryReminder, DiscoveryRetry.forSession(key));
 			stopObservingReleases = onRetiredLeaseRelease(key, release => {
 				if (closed || pool !== next || !ctx || sessionKey(ctx) !== key) return "retry";
 				const recovered = next.recoverReleasedInstance(release);
@@ -767,16 +768,24 @@ export default function (pi: ExtensionAPI): void {
 				};
 			}
 
-			const hasHistory = currentPool.keep(instance);
+			const history = currentPool.keep(instance);
+			const client = instance.client;
+			const canContinueHot = client?.alive === true && !needsReap.has(client);
+			const continuation = history === "resumable" ? "resumable" : canContinueHot ? "hot-only" : "unavailable";
+			const historyNote = history === "archive-only-non-utf8"
+				? "Saved session history was archived, but its path contains non-UTF-8 bytes and cannot be reopened by Pi. "
+				: history === "none" ? "No saved session history exists yet. " : "";
+			const continueNote = continuation === "unavailable"
+				? "The original process is not available for continuation. "
+				: `Continue it with subagent({ instance: "${instance.meta.id}", task }). ` +
+					(continuation === "hot-only" ? "This works only while the original process remains usable. " : "");
 			return {
 				content: [{
 					type: "text" as const,
-					text: `Subagent instance "${instance.meta.id}" kept. ` +
-						(hasHistory ? `Continue it with subagent({ instance: "${instance.meta.id}", task }). `
-							: "No saved session history exists yet; continuation requires the original process to still be alive. ") +
+					text: `Subagent instance "${instance.meta.id}" kept. ` + historyNote + continueNote +
 						"After the next delivery you must decide again; it is dropped automatically if you do not.",
 				}],
-				details: { instanceId: instance.meta.id, decision: "keep" },
+				details: { instanceId: instance.meta.id, decision: "keep", history, continuation },
 			};
 		},
 	});

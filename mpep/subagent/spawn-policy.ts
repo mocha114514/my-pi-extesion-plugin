@@ -350,8 +350,10 @@ export function findHistory(cwd: string, id: string, dir: string, options?: { co
 	return file.toString("utf8");
 }
 
+export type KeptHistory = "none" | "resumable" | "archive-only-non-utf8";
+
 /** Pin only the selected transcript; archival keep does not require the old cwd to exist. */
-export function syncKeptHistory(dir: string, id: string, cwd?: string): boolean {
+export function syncKeptHistory(dir: string, id: string, cwd?: string): KeptHistory {
 	const selected = selectHistory(() => {
 		try {
 			return cwd === undefined ? undefined : identifyDirectory(cwd);
@@ -360,7 +362,7 @@ export function syncKeptHistory(dir: string, id: string, cwd?: string): boolean 
 			return undefined;
 		}
 	}, id, path.resolve(dir), true, true);
-	if (!selected) return false;
+	if (!selected) return "none";
 
 	const { file, limit, identity, working } = selected;
 	try {
@@ -376,7 +378,8 @@ export function syncKeptHistory(dir: string, id: string, cwd?: string): boolean 
 	} catch (error) {
 		throw unverifiedHistory(id, file, error);
 	}
-	return true;
+	// Classify the exact path we flushed, not its potentially lossy display name.
+	return Buffer.isBuffer(file) && !isUtf8(file) ? "archive-only-non-utf8" : "resumable";
 }
 
 /** Pi's CLI treats only '*' as a wildcard; every other character is literal. */

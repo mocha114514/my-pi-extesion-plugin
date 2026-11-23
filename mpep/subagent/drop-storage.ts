@@ -7,6 +7,7 @@ const LEGACY_DROP = /^\.drop-([a-z0-9_-]+)\.([a-f0-9-]{36})$/;
 const SHORT_DROP = /^\.drop\.([a-f0-9]{64})\.([a-f0-9-]{36})$/;
 const KEY = /^[a-z0-9_-]+$/;
 const ANCHOR = ".drop-anchor";
+const ANCHOR_BYTES = Buffer.from(ANCHOR);
 const NONCE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const DRAINED = /^\.drop-proof-([a-f0-9-]{36})\.drained$/;
 
@@ -102,8 +103,12 @@ function entry(file: string): fs.BigIntStats | undefined {
 	return fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
 }
 
-function isAnchorName(name: string): boolean {
-	return (process.platform === "win32" ? name.toLowerCase() : name) === ANCHOR;
+function payloadNames(dir: string): string[] | Buffer[] {
+	return process.platform === "win32" ? fs.readdirSync(dir) : fs.readdirSync(dir, { encoding: "buffer" });
+}
+
+function isAnchorName(name: string | Buffer): boolean {
+	return typeof name === "string" ? name.toLowerCase() === ANCHOR : name.equals(ANCHOR_BYTES);
 }
 
 function readAnchor(file: string): Witness | undefined {
@@ -231,10 +236,14 @@ export async function finishDrop(dir: string, drop: Drop, leaseDir: string, stor
 		if (!sameWitness(readAnchor(pending), proof) || !isAnchored(retired, proof)) {
 			throw new Error(`Retired subagent directory lost its anchor: ${retired}`);
 		}
-		for (const name of fs.readdirSync(retired)) {
+		const prefix = Buffer.from(`${retired}/`);
+		for (const name of payloadNames(retired)) {
 			if (isAnchorName(name)) continue;
 			if (!isAnchored(retired, proof)) throw new Error(`Retired subagent directory changed during cleanup: ${retired}`);
-			fs.rmSync(path.join(retired, name), { recursive: true, force: true });
+			// Pass the original bytes to Node's recursive removal so a raw POSIX
+			// name can never be redirected to its UTF-8 replacement-character lookalike.
+			const payload = typeof name === "string" ? path.join(retired, name) : Buffer.concat([prefix, name]);
+			fs.rmSync(payload, { recursive: true, force: true });
 		}
 		await storage.drain(retired, pending, done);
 	} else {
@@ -250,7 +259,7 @@ export async function finishDrop(dir: string, drop: Drop, leaseDir: string, stor
 			if (!identityMatches(fs.fstatSync(fd, { bigint: true }), proof.record) || !isAnchored(retired, proof)) {
 				throw new Error(`Drained subagent directory changed: ${retired}`);
 			}
-			const entries = fs.readdirSync(retired);
+			const entries = payloadNames(retired);
 			if (entries.length !== 1 || !isAnchorName(entries[0])) {
 				throw new Error(`Drained subagent directory acquired new contents: ${retired}`);
 			}
