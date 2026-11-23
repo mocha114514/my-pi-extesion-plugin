@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { DropStorage, finishRecordBarrier, renameCacheEntry } from "./durable-storage.ts";
+import { WITNESS_PROOF } from "./windows-drop-history-witness.ts";
 
 const LEGACY_DROP = /^\.drop-([a-z0-9_-]+)\.([a-f0-9-]{36})$/;
 const SHORT_DROP = /^\.drop\.([a-f0-9]{64})\.([a-f0-9-]{36})$/;
@@ -32,6 +33,8 @@ export interface DropRecovery {
 	key: string;
 	retired: Drop[];
 	drained: string[];
+	/** A fixed proof name was observed; the lease owner must verify it. */
+	witness?: true;
 }
 
 function keyDigest(key: string): string {
@@ -78,15 +81,17 @@ export async function* discoverDrops(
 		if (!active()) return;
 		if (!lease.isDirectory() || !KEY.test(lease.name)) continue;
 		const key = lease.name;
+		const leaseDir = path.join(leaseParent, key);
 		const group: DropRecovery = { key, retired: legacy.get(key) ?? [], drained: [] };
-		for await (const entry of directoryEntries(path.join(leaseParent, key))) {
+		for await (const entry of directoryEntries(leaseDir)) {
 			if (!active()) return;
+			if (process.platform === "win32" && entry.name.toLowerCase() === WITNESS_PROOF) group.witness = true;
 			const match = DRAINED.exec(entry.name);
 			if (match && NONCE.test(match[1])) group.drained.push(match[1]);
 		}
 		const candidates = hashed.size ? hashed.get(keyDigest(key)) : undefined;
 		if (candidates) candidates.matches.push(group);
-		else if (group.retired.length || group.drained.length) yield group;
+		else if (group.retired.length || group.drained.length || group.witness) yield group;
 	}
 	for (const { retired, matches } of hashed.values()) {
 		// An ambiguous digest must not select a key. Even an unambiguous name
@@ -94,7 +99,7 @@ export async function* discoverDrops(
 		if (matches.length === 1) matches[0].retired = matches[0].retired.concat(retired);
 		for (const group of matches) {
 			if (!active()) return;
-			if (group.retired.length || group.drained.length) yield group;
+			if (group.retired.length || group.drained.length || group.witness) yield group;
 		}
 	}
 }

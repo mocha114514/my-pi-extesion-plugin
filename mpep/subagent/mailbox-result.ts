@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { observeDispatch } from "./dispatch.ts";
 import type { InstanceMeta } from "./mailbox-meta.ts";
 
 export const RESULT_FILE = "result.md";
@@ -49,26 +50,45 @@ export function readResult(dir: string, meta: InstanceMeta): string | undefined 
 	}
 }
 
-/** A foreign writer can advance between any two reads. commitDispatch retires
- * the old result files before assigning a fresh dispatch ID. Bracket the body
- * with the complete, effective metadata (including read and abort journals):
- * comparing timestamps alone would miss two dispatches in the same clock tick.
- * Retry one transition; never take a lease or answer with cached output here. */
+type ForeignResult =
+	| { state: "readable"; meta: InstanceMeta; result: string | undefined }
+	| { state: "unavailable"; meta: InstanceMeta | undefined };
+
+/** Bracket the body with effective metadata and the dispatch fence. A staging
+ * writer can move a result without touching metadata, and a rollback can put
+ * the result back without leaving a journal. Never use a prior check's body. */
 export function readForeignResult(
 	dir: string,
-	readMeta: () => { meta: InstanceMeta } | undefined,
-): { meta: InstanceMeta; result: string | undefined } | undefined {
-	const observe = (): InstanceMeta | undefined => {
-		const meta = readMeta()?.meta;
-		if (meta) recoverAbortedRun(dir, meta, false);
-		return meta;
+	readMeta: () => { meta: InstanceMeta; pendingKeptRead: boolean } | undefined,
+): ForeignResult {
+	const observe = () => {
+		const saved = readMeta();
+		if (!saved) return undefined;
+		recoverAbortedRun(dir, saved.meta, false);
+		return { ...saved, ...observeDispatch(dir, saved.meta) };
 	};
 	let before = observe();
-	for (let attempt = 0; before && attempt < 2; attempt++) {
-		const result = readResult(dir, before);
+	// An inconclusive metadata read may already spend an empty-slot retry.
+	// Leave the next discovery opportunity to the pool, not this body check.
+	if (!before) return { state: "unavailable", meta: undefined };
+	let missingBody: typeof before | undefined;
+	for (let attempt = 0; attempt < 2; attempt++) {
+		// A child may have written output.json, or the owner may have staged
+		// result.md, before publishing the terminal metadata for this run.
+		const bodyMeta = !before.pending && before.meta.status !== "running" && !resultSuppressed(before.meta)
+			? before.meta : undefined;
+		const result = bodyMeta && readResult(dir, bodyMeta);
 		const after = observe();
-		if (after && isDeepStrictEqual(before, after)) return { meta: after, result };
+		if (!after) return { state: "unavailable", meta: before.meta };
+		if (!before.pending && isDeepStrictEqual(before, after)) {
+			// A legacy writer (including a downgrade) may not advance the
+			// fence. Confirm apparent absence in a second observation.
+			if (!bodyMeta || result !== undefined || isDeepStrictEqual(missingBody, after)) {
+				return { state: "readable", meta: after.meta, result };
+			}
+			missingBody = after;
+		}
 		before = after;
 	}
-	return undefined;
+	return { state: "unavailable", meta: before.meta };
 }

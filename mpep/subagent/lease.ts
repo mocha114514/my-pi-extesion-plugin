@@ -153,17 +153,33 @@ function mark(file: string): void {
 	try { fs.closeSync(fd); } catch { /* Do not report a published release as retryable. */ }
 }
 
+type WitnessRootIdentity = Pick<fs.BigIntStats, "dev" | "ino" | "birthtimeNs">;
+
 /** A verified ownership mismatch, as distinct from inability to read the evidence. */
 export class LeaseLostError extends Error {}
 
 export class InstanceLease {
 	private readonly slot: string;
 	private readonly owner: Owner;
+	private readonly witnessRoot?: WitnessRootIdentity;
 	private writerTree?: WriterTree;
 
-	constructor(slot: string, owner: Owner) {
+	constructor(slot: string, owner: Owner, witnessRoot?: WitnessRootIdentity) {
 		this.slot = slot;
 		this.owner = owner;
+		this.witnessRoot = witnessRoot;
+	}
+
+	/** Authorize native witness work on the opened physical root of this election. */
+	assertDropHistoryDirectory(fd: number): string {
+		this.assertHeld();
+		const current = fs.fstatSync(fd, { bigint: true });
+		const root = this.witnessRoot;
+		if (!root || !current.isDirectory() || current.ino === 0n || current.dev !== root.dev ||
+			current.ino !== root.ino || current.birthtimeNs !== root.birthtimeNs) {
+			throw new LeaseLostError("The drop history witness directory does not belong to this lease.");
+		}
+		return this.owner.token;
 	}
 
 	/** Bind this CAS winner to the actual instance directory before any metadata writes. */
@@ -292,11 +308,14 @@ export function claimInstanceLease(dir: string): LeaseClaim {
 		if (!("foreignOwner" in boundary) || boundary.foreignOwner.host !== SEALED_LEGACY_HOST) return boundary;
 		fs.mkdirSync(rolling, { recursive: true });
 	}
-	return elect(rolling, false);
+	// A junction is allowed if it names this same physical directory. Capture
+	// the root before election; a later pathname substitution cannot authorize it.
+	const witnessRoot = process.platform === "win32" ? fs.statSync(dir, { bigint: true }) : undefined;
+	return elect(rolling, false, witnessRoot);
 }
 
 /** Publish complete, non-replaceable election slots; the floor fences delayed contenders. */
-function elect(dir: string, sealLegacy: boolean): LeaseClaim {
+function elect(dir: string, sealLegacy: boolean, witnessRoot?: WitnessRootIdentity): LeaseClaim {
 	const floorFile = join(dir, ".floor");
 	let posixIdentity: PosixLeaseIdentity | undefined;
 	for (;;) {
@@ -370,6 +389,6 @@ function elect(dir: string, sealLegacy: boolean): LeaseClaim {
 		}
 		if (sealLegacy) return { foreignOwner: { pid: candidate.pid, host } };
 		try { compactGenerations(dir, floorFile, generation); } catch { /* Safe to retry at the next election. */ }
-		return { lease: new InstanceLease(slot, candidate) };
+		return { lease: new InstanceLease(slot, candidate, witnessRoot) };
 	}
 }

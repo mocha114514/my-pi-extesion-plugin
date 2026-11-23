@@ -20,7 +20,8 @@ import {
 	pendingTemporaryLeaseCleanup,
 	releaseUnregisteredLease,
 } from "./drop-cleanup.ts";
-import { clearDropHistoryAlias, detachDropHistoryWitness, hasDropHistoryAlias } from "./drop-history-witness.ts";
+import { clearDropHistoryAlias, detachDropHistoryWitness, recoverDropHistoryWitness } from "./drop-history-witness.ts";
+import { acknowledgeKeepHandoff, handOffKeep, recoverKeepHandoff, restoreKeepReader, type PendingKeep } from "./keep-handoff.ts";
 import { DropStorage, finishRecordBarrier, publishDurable, syncCacheDirectories, syncFile } from "./durable-storage.ts";
 import { discoverDrops, finishDrop, prepareDrop, reapOrphanDrop, resolveDropMove, retireDrop, type Drop, type DropRecovery } from "./drop-storage.ts";
 import { claimInstanceLease, LeaseLostError, type ForeignOwner, type InstanceLease } from "./lease.ts";
@@ -61,6 +62,8 @@ export interface Instance {
 	starting?: boolean;
 	/** Read-only until a recheck wins ownership. An unconfirmed reap can outlive the PID. */
 	foreignOwner?: ForeignOwner;
+	/** The identity is known, but the foreign body failed snapshot validation. */
+	foreignResultUnavailable?: true;
 	displayItems: DisplayItem[];
 	usage: UsageStats;
 	finalOutput: string;
@@ -111,12 +114,6 @@ type PendingAbort =
 	| { phase: "stop"; client: RpcSubprocess; mailbox: string }
 	| { phase: "startup"; client: RpcSubprocess; stopped: boolean }
 	| { phase: "final"; stoppedClient?: RpcSubprocess; meta: InstanceMeta };
-
-interface PendingKeep {
-	readonly meta: InstanceMeta;
-	readonly text: string;
-	readonly historyPin: KeptHistoryPin;
-}
 
 function errorCode(error: unknown): string | undefined {
 	return (error as NodeJS.ErrnoException).code;
@@ -245,10 +242,11 @@ export class InstancePool {
 		return [...this.instances.values()].sort((a, b) => a.meta.createdAt - b.meta.createdAt);
 	}
 
-	/** List-only states: neither a startup reservation nor a proven move rewrites meta.json. */
-	listTransition(instance: Instance): "starting" | "deleting" | undefined {
+	/** List-only states do not rewrite meta.json. */
+	listTransition(instance: Instance): "starting" | "deleting" | "mailbox temporarily unreadable" | undefined {
 		if (this.deleting.has(instance)) return "deleting";
 		if (instance.starting) return "starting";
+		if (instance.foreignResultUnavailable) return "mailbox temporarily unreadable";
 	}
 
 	/** Only an independent cleanup lease delays a fresh election, not a foreign writer. */
@@ -277,6 +275,7 @@ export class InstancePool {
 		const { lease } = claim;
 		let created = false;
 		try {
+			recoverDropHistoryWitness(leaseDir, lease);
 			const parent = path.dirname(instance.dir);
 			for (let attempt = 0; ; attempt++) {
 				fs.mkdirSync(parent, { recursive: true });
@@ -466,14 +465,24 @@ export class InstancePool {
 				// An interrupted explicit drop may owe native cleanup. Do it before
 				// verifying the history that this retry will acknowledge.
 				clearDropHistoryAlias(pending.historyPin);
+				restoreKeepReader(dir, pending);
 				const { cwd, sessionId } = pending.meta;
-				verifyKeptHistory(dir, sessionId, { cwd, fallbackCwd, pin: pending.historyPin, flush: true });
+				const transaction = pending;
+				verifyKeptHistory(dir, sessionId, {
+					cwd, fallbackCwd, pin: pending.historyPin, flush: true,
+					onClaim: () => handOffKeep(dir, transaction),
+				});
 			} else {
 				recoverDispatch(dir, instance.meta);
 				const meta = instance.meta.status === "kept" ? instance.meta : this.stampMeta({ ...instance.meta, status: "kept" });
 				const text = `${JSON.stringify(meta, null, 2)}\n`;
 				pending = { meta, text, historyPin: syncKeepFiles(instance, fallbackCwd) };
+				// A crash immediately after publishing `kept` must still leave an
+				// on-disk gate, not a misleading completed continuation receipt.
+				this.assertLiveMailbox(instance, lease, meta);
+				handOffKeep(dir, pending);
 			}
+			const transaction = pending;
 			const { cwd, sessionId } = pending.meta;
 			const pin = pending.historyPin;
 			for (;;) {
@@ -481,16 +490,42 @@ export class InstancePool {
 				// Do not issue a receipt from the pre-barrier history or cwd.
 				this.assertLiveMailbox(instance, lease, pending.meta);
 				const alreadyPinned = !!pin.held;
-				history = verifyKeptHistory(dir, sessionId, { cwd, fallbackCwd, pin, flush: false });
+				history = verifyKeptHistory(dir, sessionId, {
+					cwd, fallbackCwd, pin, flush: false,
+					onClaim: () => handOffKeep(dir, transaction),
+				});
 				if (alreadyPinned || !pin.held) break;
 				// A late claim flushed new bytes after the barrier. Seal its name
 				// with the same metadata, then verify that exact pin once more.
 			}
+			acknowledgeKeepHandoff(dir, pending);
 			this.completeKeep(instance);
 		} catch (error) {
+			// A proven pre-publication failure is not a keep decision. Remove the
+			// preparatory intent under its original lease; if its rollback cannot
+			// be confirmed, retain the pin rather than handing an uncertain slot to sweep.
+			if (pending?.handedOff && !this.pendingKeeps.has(instance)) {
+				try {
+					this.assertLiveMailbox(instance, lease, pending.meta);
+					acknowledgeKeepHandoff(instance.dir, pending);
+				} catch (rollbackError) {
+					this.pendingKeeps.set(instance, pending);
+					error = new AggregateError([error, rollbackError], `Keep intent rollback unconfirmed: ${String(error)}; ${String(rollbackError)}`);
+				}
+			}
 			const unresolved = this.pendingKeeps.has(instance);
-			if (unresolved) this.emit();
-			else if (pending) releaseKeptHistoryPin(pending.historyPin);
+			if (unresolved && pending) {
+				// Do not wait for a graceful reload to record a lost receipt. A live
+				// pin remains authoritative if storage itself is still unavailable;
+				// the retiring pool must retry before it can release the lease.
+				try {
+					this.assertLiveMailbox(instance, lease, pending.meta);
+					handOffKeep(instance.dir, pending);
+				} catch (handoffError) {
+					error = new AggregateError([error, handoffError], `${String(error)}; keep handoff is not yet sealed: ${String(handoffError)}`);
+				}
+				this.emit();
+			} else if (pending) releaseKeptHistoryPin(pending.historyPin);
 			throw new Error(unresolved
 				? `Keep for "${instance.meta.id}" may have been published, but its storage barrier or receipt was not confirmed; retry keep. ${String(error)}`
 				: `Keep for "${instance.meta.id}" failed before publication; its previous decision is unchanged. ${String(error)}`,
@@ -520,9 +555,13 @@ export class InstancePool {
 	}
 
 	private sealRetiredKeep(instance: Instance, lease: InstanceLease, pending: PendingKeep): void {
-		// Retirement owes the original storage barrier, not a continuation receipt.
-		this.publishKeep(instance, lease, pending);
+		// Publish a recoverable fence before releasing the original reader, even
+		// if B already occupies the path. The successor can re-flush A, or let
+		// the supervisor abandon the mailbox without ever authenticating B.
+		this.assertLiveMailbox(instance, lease, pending.meta);
 		clearDropHistoryAlias(pending.historyPin);
+		handOffKeep(instance.dir, pending);
+		this.publishKeep(instance, lease, pending);
 		this.completeKeep(instance);
 	}
 
@@ -1046,7 +1085,15 @@ export class InstancePool {
 			lease.assertDirectory(instance.dir);
 			if (keep) {
 				this.assertKeepAbandonment(instance, attempt);
-				detachDropHistoryWitness(keep.historyPin, leaseDir);
+				detachDropHistoryWitness(keep.historyPin, leaseDir, lease, () => {
+					// NT cannot link a delete-pending file. The final open may itself
+					// keep its descendant name alive. Transfer A's proof to durable
+					// storage before releasing it, so a failed move still rejects B.
+					this.assertKeepAbandonment(instance, attempt);
+					handOffKeep(instance.dir, keep);
+					releaseKeptHistoryPin(keep.historyPin);
+					keep.historyPin.held = undefined;
+				});
 				// The native handover can block. Verify the lease and dispatch again
 				// before authorizing the live-name move, independently of the pin.
 				this.assertKeepAbandonment(instance, attempt);
@@ -1099,6 +1146,11 @@ export class InstancePool {
 		const work = async (lease: InstanceLease) => {
 			const storage = new DropStorage();
 			try {
+				if (group.witness) {
+					// This witness and each retired mailbox carry independent proofs.
+					// An unavailable witness remains discoverable on the next scan.
+					try { recoverDropHistoryWitness(leaseDir, lease); } catch { /* Continue with unrelated retired names. */ }
+				}
 				for (const drop of retired) {
 					try {
 						lease.assertHeld();
@@ -1114,7 +1166,7 @@ export class InstancePool {
 				this.removeEmptySessionDir(path.dirname(dir));
 			} finally { await storage.close(); }
 		};
-		if (retired.length || drained.length) {
+		if (retired.length || drained.length || group.witness) {
 			if (!borrowed) return cleanWithTemporaryDropLease(this.sessionKey, leaseDir, work);
 			const pending = Promise.resolve().then(() => work(borrowed)).catch(() => { /* Recovery is best effort. */ });
 			this.recoveringDrops.set(key, pending);
@@ -1198,10 +1250,7 @@ export class InstancePool {
 		this.discoveryRetry.retireEvidence();
 		this.instances.clear();
 		for (const instance of this.leases.keys()) {
-			// A retired pool cannot issue a receipt. Retain the pin only if it
-			// still authenticates an interrupted handover's cleanup under the lease.
-			const keep = this.pendingKeeps.get(instance);
-			if (keep && !hasDropHistoryAlias(keep.historyPin)) releaseKeptHistoryPin(keep.historyPin);
+			// The reaper owns unfinished keep readers until their durable handoff.
 			instance.delivery?.cancel.abort();
 			const client = this.guardedClients.get(instance) ?? instance.client;
 			client?.revokeStartup();
@@ -1351,12 +1400,18 @@ export class InstancePool {
 		}
 	}
 
+	private invalidateForeignResult(instance: Instance): void {
+		instance.finalOutput = "";
+		instance.foreignResultUnavailable = true;
+	}
+
 	/** Refresh a read-only view and try takeover. Never retarget an old view to a new child session. */
 	recheckForeign(instance: Instance): Instance | undefined {
 		if (this.closed || this.get(instance.meta.id) !== instance) return undefined;
 		if (!instance.foreignOwner) return instance;
 		const key = canonicalId(instance.meta.id);
 		const attempt = this.discoveryAttempt(key);
+		this.invalidateForeignResult(instance);
 		try {
 			const meta = attempt.read(instance.dir);
 			let refreshed: Instance | undefined;
@@ -1364,6 +1419,9 @@ export class InstancePool {
 				refreshed = this.load(instance.dir, meta, attempt.read, instance);
 			} else if (meta) {
 				this.discoveryRetry.defer(key, meta); // Never retarget an old reference.
+			} else if (this.instances.get(key) === instance) {
+				// An unpublished or invalid record is not proof of absence.
+				refreshed = instance;
 			}
 			if (!refreshed && this.instances.get(key) === instance) this.instances.delete(key);
 			this.emit();
@@ -1371,6 +1429,7 @@ export class InstancePool {
 		} catch (error) {
 			// A foreground refresh can be the only observation after an owner exits.
 			this.discoveryRetry.deferIfTransient(key, error, attempt.verified());
+			this.emit();
 			throw error;
 		}
 	}
@@ -1613,14 +1672,19 @@ export class InstancePool {
 			const existing = this.instances.get(key);
 			if (existing && !existing.foreignOwner) return matches(existing.meta) ? existing : undefined;
 			const dir = this.directoryFor(key);
+			if (existing && matches(existing.meta)) this.invalidateForeignResult(existing);
 			const meta = attempt.read(dir);
+			if (!meta) {
+				// probeIdentity already removes a proven absent row. An inconclusive
+				// read preserves the known identity, not its last verified body.
+				return existing && matches(existing.meta) && this.instances.get(key) === existing ? existing : undefined;
+			}
 			// An alias or replacement may share the path. Record what was seen, but
 			// do not read its auxiliary state, schedule work or acquire its lease.
-			if (meta && !matches(meta)) return undefined;
+			if (!matches(meta)) return undefined;
 			// Never repurpose another child session's outstanding references.
-			const same = meta && existing && this.sameInstance(existing.meta, meta);
+			const same = existing && this.sameInstance(existing.meta, meta);
 			if (existing && !same) this.instances.delete(key);
-			if (!meta) return undefined;
 			// Only an exact lookup or list can retry an exhausted generation.
 			if ((source === "automatic" || source === "suffix") && this.discoveryRetry.skipExhausted(key, meta, same === true)) {
 				return undefined;
@@ -1650,22 +1714,33 @@ export class InstancePool {
 		existing?: Instance,
 	): Instance | undefined {
 		const key = canonicalId(snapshot.id);
+		if (existing) this.invalidateForeignResult(existing);
 		// Fail on a broken auxiliary journal before electing a writer. The raw
 		// identity is already registered or reserved independently of that journal.
 		if (readKeptReadIntent(dir, snapshot, "probe") === null) {
 			this.discoveryRetry.noteInvalidKeptRead(key);
-			return undefined;
+			return existing;
 		}
+		let bindingLost = false;
+		let identityReady = false;
 		const revalidate = () => {
+			if (bindingLost) return undefined;
+			identityReady = false;
 			const current = readIdentity(dir);
-			if (!current) return undefined;
+			if (!current) {
+				bindingLost = !this.discoveryRetry.hasObservedId(key, snapshot.id);
+				return undefined;
+			}
 			if (!this.sameInstance(current, snapshot)) {
+				bindingLost = true;
 				// Do not reconcile the replacement under the snapshot's opportunity.
 				// Its own generation decides whether it can rejoin the queue.
 				this.discoveryRetry.defer(key, current);
 				return undefined;
 			}
-			return this.reconcileDiscoveredReadIntent(key, dir, current);
+			const saved = this.reconcileDiscoveredReadIntent(key, dir, current);
+			identityReady = saved !== undefined;
+			return saved;
 		};
 		const leaseDir = instanceLeaseDir(this.sessionKey, snapshot.id);
 		// Keep existing sessions visible without electing across a pending local release.
@@ -1680,21 +1755,27 @@ export class InstancePool {
 			finalOutput: "",
 		};
 		if ("foreignOwner" in claim) {
-			const verified = readForeignResult(dir, revalidate);
-			if (!verified) return undefined;
-			const { meta, result } = verified;
-			instance.meta = meta;
+			const observed = readForeignResult(dir, revalidate);
+			if (bindingLost) return undefined;
+			instance.meta = observed.meta ?? snapshot;
 			instance.foreignOwner = claim.foreignOwner;
-			instance.finalOutput = result ?? "";
+			if (observed.state === "unavailable") {
+				this.invalidateForeignResult(instance);
+			} else {
+				instance.foreignResultUnavailable = undefined;
+				instance.finalOutput = observed.result ?? "";
+			}
 		} else {
 			const { lease } = claim;
 			let loaded = false;
 			try {
 				// The observed owner may have updated or deleted this incarnation before releasing.
 				const saved = revalidate();
-				if (!saved) return undefined;
+				if (!saved) return bindingLost ? undefined : existing;
 				const { meta } = saved;
 				lease.bindDirectory(dir);
+				recoverDropHistoryWitness(leaseDir, lease);
+				const keep = recoverKeepHandoff(dir, meta);
 				recoverDispatch(dir, meta);
 				recoverAbortedRun(dir, meta, true);
 				const result = readResult(dir, meta);
@@ -1712,6 +1793,8 @@ export class InstancePool {
 				instance.meta = meta.status === "kept" ? meta : this.persistMeta(instance, lease, meta);
 				instance.finalOutput = result ?? "";
 				instance.foreignOwner = undefined;
+				instance.foreignResultUnavailable = undefined;
+				if (keep) this.pendingKeeps.set(instance, keep);
 				if (saved.pendingKeptRead) this.pendingKeptReads.add(instance);
 				this.leases.set(instance, lease);
 				loaded = true;
@@ -1720,11 +1803,15 @@ export class InstancePool {
 			}
 		}
 		this.instances.set(key, instance);
-		this.discoveryRetry.resolved(key, instance.foreignOwner ? undefined : instance.meta);
-		// Receipt or cleanup retries keep this registered identity visible without
-		// blocking suffix discovery. Do not poll foreign owners without pending work.
-		if (instance.foreignOwner && (instance.foreignOwner.writerReceiptRetry || hasTemporaryLeaseCleanup(leaseDir))) {
-			this.discoveryRetry.deferRegistered(key, instance.meta);
+		// An unreadable snapshot can preserve visibility without clearing an
+		// unfinished publication's retry budget or auxiliary journal blocker.
+		if (identityReady && !instance.foreignResultUnavailable) {
+			this.discoveryRetry.resolved(key, instance.foreignOwner ? undefined : instance.meta);
+			// Receipt or cleanup retries do not block suffix discovery. Do not poll
+			// foreign owners without pending work.
+			if (instance.foreignOwner && (instance.foreignOwner.writerReceiptRetry || hasTemporaryLeaseCleanup(leaseDir))) {
+				this.discoveryRetry.deferRegistered(key, instance.meta);
+			}
 		}
 		// Discovery may first succeed on list, an exact lookup, or a handoff. Stage
 		// only an owned unread mailbox; the context projection deduplicates the notice.

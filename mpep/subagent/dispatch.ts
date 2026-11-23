@@ -5,23 +5,48 @@ import type { Instance, InstanceMeta, InstancePool } from "./pool.ts";
 import { startRunTiming } from "./timing.ts";
 
 const JOURNAL = ".dispatch";
+const EPOCH = ".dispatch-epoch";
 const MAILBOXES = ["output.json", "result.md"] as const;
+
+/** Undefined means no journal; null means it was invalid or moved during the observation. */
+function readDispatchId(journal: string, sessionId: string): string | null | undefined {
+	const stat = fs.lstatSync(journal, { throwIfNoEntry: false });
+	if (!stat) return undefined;
+	if (!stat.isDirectory()) return null;
+	try {
+		const record = JSON.parse(fs.readFileSync(path.join(journal, "run.json"), "utf8")) as {
+			sessionId?: string;
+			dispatchId?: string;
+		} | null;
+		return record?.sessionId === sessionId && typeof record.dispatchId === "string" &&
+			/^[a-f0-9-]{36}$/.test(record.dispatchId) ? record.dispatchId : null;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "EISDIR" || error instanceof SyntaxError) return null;
+		throw error;
+	}
+}
+
+/** Read the epoch before the journal. Once the new epoch is visible, the journal
+ * is already published (or fully recovered), so a rollback cannot hide a move. */
+export function observeDispatch(dir: string, meta: InstanceMeta): { epoch: string | undefined; pending: boolean } {
+	let epoch: string | undefined;
+	try {
+		epoch = fs.readFileSync(path.join(dir, EPOCH), "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+	}
+	const dispatchId = readDispatchId(path.join(dir, JOURNAL), meta.sessionId);
+	return { epoch, pending: dispatchId !== undefined && dispatchId !== meta.dispatchId };
+}
 
 /** Resolve an interrupted transaction before reading mailboxes or staging another run. */
 export function recoverDispatch(dir: string, meta: InstanceMeta): void {
 	const journal = path.join(dir, JOURNAL);
-	const stat = fs.lstatSync(journal, { throwIfNoEntry: false });
-	if (!stat) return;
-	if (!stat.isDirectory()) throw new Error(`Invalid dispatch journal: ${journal}`);
-	const record = JSON.parse(fs.readFileSync(path.join(journal, "run.json"), "utf8")) as {
-		sessionId?: string;
-		dispatchId?: string;
-	} | null;
-	if (!record || record.sessionId !== meta.sessionId || typeof record.dispatchId !== "string" ||
-		!/^[a-f0-9-]{36}$/.test(record.dispatchId)) {
-		throw new Error(`Invalid dispatch journal: ${journal}`);
-	}
-	if (meta.dispatchId !== record.dispatchId) {
+	const dispatchId = readDispatchId(journal, meta.sessionId);
+	if (dispatchId === undefined) return;
+	if (dispatchId === null) throw new Error(`Invalid dispatch journal: ${journal}`);
+	if (meta.dispatchId !== dispatchId) {
 		// Metadata still names the previous run. Restore only entries actually moved;
 		// recovery can be retried if interrupted between these renames.
 		for (const name of MAILBOXES) {
@@ -53,16 +78,18 @@ export function commitDispatch(pool: InstancePool, instance: Instance, next: Ins
 	const staging = path.join(instance.dir, `.dispatch-stage-${dispatchId}`);
 	fs.mkdirSync(staging);
 	try {
-		fs.writeFileSync(path.join(staging, "run.json"), JSON.stringify({ sessionId: next.sessionId, dispatchId }), {
-			flag: "wx",
-			mode: 0o600,
-		});
+		const options = { flag: "wx", mode: 0o600 };
+		fs.writeFileSync(path.join(staging, "run.json"), JSON.stringify({ sessionId: next.sessionId, dispatchId }), options);
+		fs.writeFileSync(path.join(staging, EPOCH), dispatchId, options);
 		fs.renameSync(staging, journal);
 	} finally {
 		try { fs.rmSync(staging, { recursive: true, force: true }); } catch { /* Only our private staging path. */ }
 	}
 
 	try {
+		// Unlike the journal, this fence survives rollback. A read bracketed by
+		// two absent journals can still detect a move-and-restore in between.
+		fs.renameSync(path.join(journal, EPOCH), path.join(instance.dir, EPOCH));
 		for (const name of MAILBOXES) {
 			const original = path.join(instance.dir, name);
 			const stat = fs.lstatSync(original, { throwIfNoEntry: false });

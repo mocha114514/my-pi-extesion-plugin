@@ -778,6 +778,7 @@ export default function (pi: ExtensionAPI): void {
 				none: "No saved session history exists yet. ",
 				"archive-only-cwd": "Saved session history was archived, but there is no verified working directory for cold restart. ",
 				"archive-only-non-utf8": "Saved session history was archived, but its path contains non-UTF-8 bytes and cannot be reopened by Pi. ",
+				"archive-only-header": "Saved session history was archived, but its oversized header could not be verified for cold restart from this filename. ",
 			}[history];
 			const continueNote = continuation === "unavailable"
 				? "The original process is not available for continuation."
@@ -951,19 +952,26 @@ export default function (pi: ExtensionAPI): void {
 			const timing = formatRunTiming(currentPool.metaWithRunTiming(instance));
 
 			if (instance.foreignOwner) {
-				const output = instance.finalOutput
-					|| (instance.meta.lastError ? `Last error: ${instance.meta.lastError}` : "(no local result recorded)");
+				const unavailable = instance.foreignResultUnavailable === true;
+				const message = `The result for "${instance.meta.id}" is temporarily unreadable. Retry subagent_check.`;
+				const output = unavailable ? "" : instance.finalOutput || (
+					instance.meta.lastError ? `Last error: ${instance.meta.lastError}` :
+					instance.meta.status === "running" ? "The run is still in progress; there is no result to read yet." :
+					"(no local result recorded)"
+				);
 				return {
 					content: [{
 						type: "text" as const,
-						text: `${timing}\n[${currentPool.foreignMessage(instance.meta.id, instance.foreignOwner)}]\n${output}`,
+						text: `${timing}\n[${currentPool.foreignMessage(instance.meta.id, instance.foreignOwner)}]\n${unavailable ? message : output}`,
 					}],
+					...(unavailable ? { isError: true } : {}),
 					details: {
 						instanceId: instance.meta.id,
 						agent: instance.meta.agent,
 						displayItems: instance.displayItems,
 						finalOutput: output,
 						usage: instance.usage,
+						...(unavailable ? { isError: true, errorMessage: message, status: "temporarily_unreadable" } : {}),
 						foreignOwnerPid: instance.foreignOwner.pid,
 						writerPid: instance.foreignOwner.writerPid,
 						writerKind: instance.foreignOwner.writerKind,
