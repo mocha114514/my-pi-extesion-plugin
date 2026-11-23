@@ -92,24 +92,41 @@ export function isValidMeta(value: unknown): value is InstanceMeta {
 	);
 }
 
-export function readKeptReadIntent(dir: string, meta: InstanceMeta): KeptReadIntent | undefined {
+/** Probe mode returns null only for a malformed journal; undefined means no applicable intent. */
+export function readKeptReadIntent(dir: string, meta: InstanceMeta): KeptReadIntent | undefined;
+export function readKeptReadIntent(dir: string, meta: InstanceMeta, mode: "probe"): KeptReadIntent | undefined | null;
+export function readKeptReadIntent(dir: string, meta: InstanceMeta, mode?: "probe"): KeptReadIntent | undefined | null {
 	if (meta.status !== "kept") return undefined;
 	const file = path.join(dir, KEPT_READ_FILE);
-	let intent: Partial<KeptReadIntent> | null;
+	// Discovery can isolate a malformed journal after establishing the raw ID.
+	// An I/O failure is not corruption and must still reach the retry policy.
+	const invalid = (cause?: unknown) => {
+		if (mode === "probe") return null;
+		throw new Error(`Invalid kept read intent: ${file}`, { cause });
+	};
+	let text: string;
 	try {
 		const stat = fs.lstatSync(file, { throwIfNoEntry: false });
 		if (!stat) return undefined;
-		if (!stat.isFile()) throw new Error(`Invalid kept read intent: ${file}`);
-		intent = JSON.parse(fs.readFileSync(file, "utf8"));
+		if (!stat.isFile()) return invalid();
+		text = fs.readFileSync(file, "utf8");
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		const { code } = error as NodeJS.ErrnoException;
+		if (code === "ENOENT") return undefined;
+		if (code === "EISDIR") return invalid(error);
 		throw error;
+	}
+	let intent: Partial<KeptReadIntent> | null;
+	try { intent = JSON.parse(text); }
+	catch (error) {
+		if (!(error instanceof SyntaxError)) throw error;
+		return invalid(error);
 	}
 	if (!intent || intent.version !== 1 || typeof intent.sessionId !== "string" || typeof intent.mailbox !== "string" ||
 		(intent.previousReadMailbox !== undefined && typeof intent.previousReadMailbox !== "string") ||
 		(intent.readMetaSha256 !== undefined &&
 			(typeof intent.readMetaSha256 !== "string" || !/^[a-f0-9]{64}$/.test(intent.readMetaSha256)))) {
-		throw new Error(`Invalid kept read intent: ${file}`);
+		return invalid();
 	}
 	// A journal removal can roll back on power loss. An old intent must never
 	// change the read state of a later dispatch or of a replacement instance.
@@ -156,8 +173,11 @@ export function readMeta(dir: string): DiskInstanceMeta | undefined {
 }
 
 /** Apply the auxiliary read journal only after its base identity has been accepted. */
-export function reconcileReadIntent(dir: string, meta: InstanceMeta): DiskInstanceMeta {
-	const intent = readKeptReadIntent(dir, meta);
+export function reconcileReadIntent(dir: string, meta: InstanceMeta): DiskInstanceMeta;
+export function reconcileReadIntent(dir: string, meta: InstanceMeta, mode: "probe"): DiskInstanceMeta | undefined;
+export function reconcileReadIntent(dir: string, meta: InstanceMeta, mode?: "probe"): DiskInstanceMeta | undefined {
+	const intent = mode ? readKeptReadIntent(dir, meta, mode) : readKeptReadIntent(dir, meta);
+	if (intent === null) return undefined;
 	if (intent) {
 		// Even a visible read record is provisional until the intent is removed.
 		meta.unread = true;

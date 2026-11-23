@@ -32,7 +32,9 @@ function sessionIds(): Map<string, ObservedIds> {
 	// A downgrade can recreate the old slot after v2 already exists. Its map
 	// contains positive observations, not proof that missing v2 names are gone.
 	// Union spellings in their own session without sharing the old pool's sets.
-	if (previous.ids.size) {
+	// A live v2 pool also exposes its evidence through the v1 read slot. Only
+	// a distinct map can contain observations contributed by another generation.
+	if (previous.ids.size && previous.ids !== sessions.get(previous.sessionKey)) {
 		const ids = sessions.get(previous.sessionKey) ?? new Map<string, Set<string>>();
 		for (const [key, names] of previous.ids) {
 			const known = ids.get(key);
@@ -44,7 +46,6 @@ function sessionIds(): Map<string, ObservedIds> {
 		}
 		sessions.set(previous.sessionKey, ids);
 	}
-	delete host[legacySlot];
 	return sessions;
 }
 
@@ -86,17 +87,22 @@ export class DiscoveryRetry {
 		const sessions = sessionIds();
 		const ids = copyIds(sessions.get(sessionKey));
 		sessions.set(sessionKey, ids);
+		// v1 snapshots the active slot before opening its pool. Publish this
+		// session's live evidence so both new observations and proven absences
+		// survive a downgrade. No instance, retry state or lease is exported.
+		host[legacySlot] = { sessionKey, ids };
 		return new DiscoveryRetry(ids, sessionKey);
 	}
 
 	retireEvidence(): void {
 		if (this.sessionKey === undefined) return;
-		const sessions = sessionIds();
-		if (!this.observedIds.size && sessions.get(this.sessionKey) === this.observedIds) {
+		const sessions = host[sessionSlot];
+		if (!this.observedIds.size && sessions?.get(this.sessionKey) === this.observedIds) {
 			sessions.delete(this.sessionKey);
 		}
-		// The registry keeps the final evidence; late work in this retired pool
-		// must not change what a subsequent switch/resume will see.
+		// Leave the last active slot intact for v1. Never republish a retiring
+		// pool: a newer session or an older plugin may already own that slot.
+		// Late work in this pool must no longer mutate either registry's map.
 		this.observedIds = new Map();
 	}
 
@@ -127,28 +133,24 @@ export class DiscoveryRetry {
 
 	get enumerated(): boolean { return this.directoryState === "complete"; }
 
-	/** Snapshot before probing: each read can change the candidate's state.
-	 * The exact canonical key was already attempted by explicit ID lookup. */
-	pendingSuffixCandidates(refKey: string): Set<string> {
-		const candidates = new Set<string>();
+	/** A perfectly healthy foreign row can change spelling without entering the
+	 * retry queue. Include observed keys, but never enumerate for a suffix. */
+	pendingSuffixCandidates(refKey: string): string[] {
 		const suffix = `-${refKey}`;
-		for (const keys of [this.exactOnly, this.unpublished.keys()]) {
-			for (const key of keys) {
-				if (key.endsWith(suffix)) candidates.add(key);
-			}
-		}
-		return candidates;
+		return [...this.trackedKeys()].filter(key => key === refKey || key.endsWith(suffix));
 	}
 
-	/** An invalid or not-yet-published record can hide an ID only under its own
-	 * canonical key. An incomplete enumeration or unclassified I/O failure is
-	 * different: we cannot narrow those failures to a verified set of names. */
-	completeForSuffix(refKey: string): boolean {
-		if (!this.enumerated || this.unregistered.size) return false;
+	/** Raw identity is enough to rule out a competing spelling, even when its
+	 * payload cannot load. Other unresolved failures retain their existing scope. */
+	completeForSuffix(refKey: string, verified: ReadonlySet<string>): boolean {
+		if (!this.enumerated) return false;
+		for (const key of this.unregistered) {
+			if (!verified.has(key)) return false;
+		}
 		const suffix = `-${refKey}`;
 		for (const keys of [this.exactOnly, this.unpublished.keys(), this.unresolvedMoves]) {
 			for (const key of keys) {
-				if (key === refKey || key.endsWith(suffix)) return false;
+				if (!verified.has(key) && (key === refKey || key.endsWith(suffix))) return false;
 			}
 		}
 		return true;
@@ -165,6 +167,7 @@ export class DiscoveryRetry {
 	}
 
 	observeId(key: string, id: string, registered = false): void {
+		this.exactOnly.delete(key);
 		this.unpublished.delete(key);
 		if (registered) this.clearUnresolved(key);
 		let ids = this.observedIds.get(key);
@@ -181,7 +184,7 @@ export class DiscoveryRetry {
 	needsKey(key: string): boolean {
 		// A registered foreign row may outlive its last retry. Its canonical slot
 		// still needs a targeted read when an explicit lookup uses a new spelling.
-		return this.exactOnly.has(key) || this.keys.has(key) || this.unregistered.has(key) ||
+		return this.hasObservedKey(key) || this.exactOnly.has(key) || this.keys.has(key) || this.unregistered.has(key) ||
 			this.unpublished.has(key) || this.ambiguousMoves.has(key) || !this.enumerated;
 	}
 
@@ -203,6 +206,13 @@ export class DiscoveryRetry {
 		// resolved() clears scheduling, not the exact IDs previously observed.
 		// Corrupt metadata makes this particular key uncertain, not every suffix.
 		this.exactOnly.add(key);
+	}
+
+	/** A broken auxiliary journal does not invalidate the independently observed
+	 * ID. Quarantine this key without making unrelated suffixes unsafe. */
+	noteInvalidKeptRead(key: string): void {
+		this.noteQualifiedMove(key, false);
+		this.keys.delete(key);
 	}
 
 	deferRegistered(key: string, identity: Generation): void {
@@ -289,10 +299,13 @@ export class DiscoveryRetry {
 	}
 
 	probe<T>(key: string, read: () => T, explicit: boolean, verified?: () => VerifiedIdentity | undefined): T | undefined {
-		this.keys.delete(key);
+		// A foreground probe may only rule out a spelling. It must not spend
+		// an already scheduled opportunity unless it actually loads the mailbox.
+		if (!explicit) this.keys.delete(key);
 		try { return read(); }
 		catch (error) {
 			// A failed key rejoins at the tail, behind the rest of this batch.
+			this.keys.delete(key);
 			if (this.deferIfTransient(key, error, verified?.()) && explicit) {
 				throw new Error(`Cannot read subagent mailbox "${key}" yet; retry the lookup.`, { cause: error });
 			}

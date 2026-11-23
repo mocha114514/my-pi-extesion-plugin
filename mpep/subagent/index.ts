@@ -552,14 +552,7 @@ export default function (pi: ExtensionAPI): void {
 		if (exact) return pool.recheckForeign(exact);
 		const discovered = pool.retryExactDiscovery(ref);
 		if (discovered) return discovered;
-		pool.assertSuffixDiscoveryComplete(ref);
-		const matches = pool.list().filter((i) => i.meta.id.endsWith(`-${ref}`));
-		if (matches.length > 1) {
-			throw new Error(
-				`Ambiguous subagent instance "${ref}". Matching instances: ${matches.map((m) => m.meta.id).join(", ")}.`,
-			);
-		}
-		return matches.length === 1 ? pool.recheckForeign(matches[0], "suffix") : undefined;
+		return pool.resolveSuffixDiscovery(ref);
 	}
 
 	const decisionInstruction = (id: string) =>
@@ -755,7 +748,7 @@ export default function (pi: ExtensionAPI): void {
 			}
 
 			if (params.decision === "drop") {
-				const dropped = await currentPool.drop(instance.meta.id, () => {
+				const dropped = await currentPool.dropExplicitly(instance.meta.id, () => {
 					// Only the admitted drop may cancel delivery. The pool owns any
 					// failed terminal write while its drop barrier still holds the lease.
 					bumpGeneration(instance);
