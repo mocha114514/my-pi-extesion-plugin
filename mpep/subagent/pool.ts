@@ -29,7 +29,7 @@ import { syncKeptHistory } from "./spawn-policy.ts";
 import { finishRunTiming } from "./timing.ts";
 import {
 	KEPT_READ_FILE, META_FILE, SAFE_ID,
-	isValidMeta, readKeptReadIntent, readMeta, readStoredMeta,
+	isValidMeta, probeMailboxIdentity, readKeptReadIntent, readMeta, readStoredMeta, reconcileReadIntent,
 	type InstanceMeta, type KeptReadIntent,
 } from "./mailbox-meta.ts";
 
@@ -330,6 +330,7 @@ export class InstancePool {
 		}
 		this.leases.set(instance, lease);
 		this.instances.set(key, instance);
+		this.discoveryRetry.observeId(key, id);
 		this.discoveryRetry.resolved(key);
 		this.emit();
 	}
@@ -1011,7 +1012,9 @@ export class InstancePool {
 		await finishDrop(instance.dir, drop, leaseDir, storage);
 		await storage.close();
 		this.release(instance, lease, true);
-		this.instances.delete(canonicalId(id));
+		const key = canonicalId(id);
+		this.instances.delete(key);
+		this.discoveryRetry.absent(key); // The live name was retired under this lease.
 		this.removeEmptySessionDir(path.dirname(instance.dir));
 		this.emit();
 		return true;
@@ -1292,15 +1295,11 @@ export class InstancePool {
 		if (!instance.foreignOwner) return instance;
 		const key = canonicalId(instance.meta.id);
 		try {
-			const meta = readMeta(instance.dir)?.meta;
-			const refreshed = meta && this.sameInstance(instance.meta, meta) ? this.load(instance.dir, meta, instance) : undefined;
-			if (!refreshed) {
-				this.instances.delete(key);
-				// This call addressed the old incarnation. Do not retarget it, but
-				// do not let a later exact lookup fall through to somebody's suffix.
-				if (meta) this.discoveryRetry.observedReplacement(key);
-				else this.discoveryRetry.resolved(key);
-			}
+			const meta = this.probeIdentity(key, instance.dir);
+			let refreshed: Instance | undefined;
+			if (meta && this.sameInstance(instance.meta, meta)) refreshed = this.load(instance.dir, meta, instance);
+			else if (meta) this.discoveryRetry.defer(key); // Never retarget an old reference.
+			if (!refreshed) this.instances.delete(key);
 			this.emit();
 			return refreshed;
 		} catch (error) {
@@ -1325,15 +1324,22 @@ export class InstancePool {
 			if (ownership === "retry") return { state: "retry" };
 			return ownership === "owned" ? { state: "owned", instance } : { state: "done" };
 		};
-		const existing = this.instances.get(canonicalId(id));
+		const key = canonicalId(id);
+		const existing = this.instances.get(key);
 		if (existing && !matches(existing.meta)) return { state: "done" };
 		// A check/list may have acquired the lease before this notification.
 		if (existing && !existing.foreignOwner) return result(existing);
 		const leaseDir = instanceLeaseDir(this.sessionKey, id);
 		try {
 			const dir = this.directoryFor(id);
-			const meta = readMeta(dir)?.meta;
-			if (!meta || !matches(meta) || (mailbox !== undefined && recoveryMailbox(meta) !== mailbox)) {
+			const identity = this.probeIdentity(key, dir);
+			if (!identity) return { state: "done" };
+			// This notification may be stale. Let ordinary discovery resolve a
+			// newly observed name; the handoff still applies only to its own mailbox.
+			if (!existing || !this.sameInstance(existing.meta, identity)) this.discoveryRetry.defer(key);
+			if (!matches(identity)) return { state: "done" };
+			const { meta } = reconcileReadIntent(dir, identity);
+			if (mailbox !== undefined && recoveryMailbox(meta) !== mailbox) {
 				return { state: "done" };
 			}
 			if (meta.readMailbox === recoveryMailbox(meta) || (!meta.unread && meta.status !== "running")) {
@@ -1369,8 +1375,8 @@ export class InstancePool {
 		const seen = new Set<string>();
 		let changed = false;
 		for (const entry of entries) {
-			if (!entry.isDirectory()) continue;
 			if (!SAFE_ID.test(entry.name) || entry.name !== canonicalId(entry.name)) continue;
+			if (!entry.isDirectory() && !this.discoveryRetry.hasObservedKey(entry.name)) continue;
 			seen.add(entry.name);
 			const existing = this.instances.get(entry.name);
 			if (existing && !existing.foreignOwner) continue;
@@ -1407,7 +1413,10 @@ export class InstancePool {
 
 	/** A suffix is a convenience, not an identity: never pick the only *visible*
 	 * match if discovery could still be hiding another instance. */
-	assertSuffixDiscoveryComplete(): void {
+	assertSuffixDiscoveryComplete(ref: string): void {
+		if (this.discoveryRetry.hasObservedId(canonicalId(ref), ref)) {
+			throw new Error(`The exact subagent instance "${ref}" is unavailable. Retry the full ID or subagent_list; it is not a suffix.`);
+		}
 		if (!this.discoveryRetry.complete) {
 			throw new Error("Subagent discovery is incomplete. Use the full instance ID, or retry subagent_list before using a suffix.");
 		}
@@ -1428,6 +1437,25 @@ export class InstancePool {
 		if (changed) this.emit();
 	}
 
+	/** Remember the binding before any journal, payload or lease access can fail.
+	 * Absence is the only observation that releases previous exact spellings. */
+	private probeIdentity(key: string, dir: string): InstanceMeta | undefined {
+		const identity = probeMailboxIdentity(dir);
+		switch (identity.state) {
+			case "absent": this.discoveryRetry.absent(key); break;
+			case "unpublished": this.discoveryRetry.defer(key); break;
+			case "invalid":
+				if (this.discoveryRetry.hasObservedKey(key)) this.discoveryRetry.reserveIdentity(key);
+				break;
+			case "identified": {
+				const { meta } = identity.record;
+				this.discoveryRetry.observeId(key, meta.id);
+				return meta;
+			}
+		}
+		return undefined;
+	}
+
 	private discoverKey(key: string, expectedId?: string): Instance | undefined {
 		return this.discoveryRetry.probe(key, () => {
 			const existing = this.instances.get(key);
@@ -1435,7 +1463,7 @@ export class InstancePool {
 				return expectedId === undefined || existing.meta.id === expectedId ? existing : undefined;
 			}
 			const dir = this.directoryFor(key);
-			const meta = readMeta(dir)?.meta;
+			const meta = this.probeIdentity(key, dir);
 			if (expectedId !== undefined && meta && meta.id !== expectedId) {
 				// A differently spelled lookup may share this path. Leave its actual
 				// occupant discoverable without touching the registry or acquiring its lease.
@@ -1450,11 +1478,7 @@ export class InstancePool {
 			// An unclassified storage failure must not authorize a different match.
 			if (!same) this.discoveryRetry.reserveIdentity(key);
 			const instance = this.load(dir, meta, same ? existing : undefined);
-			if (!instance) {
-				// The candidate changed again between the first read and lease validation.
-				if (same) this.instances.delete(key);
-				this.discoveryRetry.observedReplacement(key);
-			}
+			if (!instance && same) this.instances.delete(key);
 			return instance;
 		}, expectedId !== undefined);
 	}
@@ -1464,6 +1488,19 @@ export class InstancePool {
 	}
 
 	private load(dir: string, snapshot: InstanceMeta, existing?: Instance): Instance | undefined {
+		const key = canonicalId(snapshot.id);
+		// Fail on a broken auxiliary journal before electing a writer. The raw
+		// identity is already registered or reserved independently of that journal.
+		readKeptReadIntent(dir, snapshot);
+		const revalidate = () => {
+			const current = this.probeIdentity(key, dir);
+			if (!current) return undefined;
+			if (!this.sameInstance(current, snapshot)) {
+				this.discoveryRetry.defer(key);
+				return undefined;
+			}
+			return reconcileReadIntent(dir, current);
+		};
 		const leaseDir = instanceLeaseDir(this.sessionKey, snapshot.id);
 		// Keep existing sessions visible without electing across a pending local release.
 		const claim = hasTemporaryLeaseCleanup(leaseDir)
@@ -1477,8 +1514,9 @@ export class InstancePool {
 			finalOutput: "",
 		};
 		if ("foreignOwner" in claim) {
-			const meta = readMeta(dir)?.meta;
-			if (!meta || !this.sameInstance(meta, snapshot)) return undefined;
+			const verified = revalidate();
+			if (!verified) return undefined;
+			const { meta } = verified;
 			recoverAbortedRun(dir, meta, false);
 			const result = readResult(dir, meta);
 			instance.meta = meta;
@@ -1489,8 +1527,8 @@ export class InstancePool {
 			let loaded = false;
 			try {
 				// The observed owner may have updated or deleted this incarnation before releasing.
-				const saved = readMeta(dir);
-				if (!saved || !this.sameInstance(saved.meta, snapshot)) return undefined;
+				const saved = revalidate();
+				if (!saved) return undefined;
 				const { meta } = saved;
 				lease.bindDirectory(dir);
 				recoverDispatch(dir, meta);
@@ -1517,14 +1555,12 @@ export class InstancePool {
 				if (!loaded) releaseUnregisteredLease(this.sessionKey, leaseDir, lease);
 			}
 		}
-		const key = canonicalId(snapshot.id);
 		this.instances.set(key, instance);
 		this.discoveryRetry.resolved(key);
-		// An exact check can be the first to see receipt I/O after a foreign owner
-		// dies. Use the same bounded context queue as a cold scan: do not poll live
-		// owners, and do not abandon a known key merely because the outage persists.
+		// Receipt or cleanup retries keep this registered identity visible without
+		// blocking suffix discovery. Do not poll foreign owners without pending work.
 		if (instance.foreignOwner && (instance.foreignOwner.writerReceiptRetry || hasTemporaryLeaseCleanup(leaseDir))) {
-			this.discoveryRetry.defer(key);
+			this.discoveryRetry.deferRegistered(key);
 		}
 		// Discovery may first succeed on list, an exact lookup, or a handoff. Stage
 		// only an owned unread mailbox; the context projection deduplicates the notice.

@@ -16,6 +16,10 @@ using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 public static class AgentStorage {
     private const int AccessDenied = 5, SharingViolation = 32, LockViolation = 33;
+    private const uint DeleteAccess = 0x10000, ShareDelete = 4, ShareAll = 7;
+    private const uint OpenExisting = 3, BackupSemantics = 0x02000000;
+    private const uint ReadOnly = 1, Directory = 0x10, InvalidAttributes = 0xffffffff;
+
     public sealed class Failure {
         public string operation { get; private set; }
         public int win32Errno { get; private set; }
@@ -33,30 +37,49 @@ public static class AgentStorage {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr attributes,
         uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern uint GetFileAttributesW(string path);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool FlushFileBuffers(SafeFileHandle file);
 
-    private static int? ProbeDeleteSharing(string path) {
-        // Open with DELETE access and full sharing, but do not modify the entry.
-        using (var handle = CreateFileW(path, 0x10000U, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+    private static int ProbeDeleteOpen(string path, uint share) {
+        // Request DELETE access to trigger the sharing check, without deleting
+        // or modifying the entry. Close even a successful probe immediately.
+        using (var handle = CreateFileW(path, DeleteAccess, share, IntPtr.Zero, OpenExisting, BackupSemantics, IntPtr.Zero)) {
             int errno = Marshal.GetLastWin32Error();
-            if (handle.IsInvalid && (errno == SharingViolation || errno == LockViolation)) return errno;
-            return null;
+            return handle.IsInvalid ? errno : 0;
         }
+    }
+
+    private static bool IsContention(int errno) {
+        return errno == SharingViolation || errno == LockViolation;
+    }
+
+    private static int? ProbeMoveContention(string from, string to, bool replace) {
+        int source = ProbeDeleteOpen(from, ShareAll);
+        if (IsContention(source)) return source;
+        if (!replace) return null;
+
+        int destination = ProbeDeleteOpen(to, ShareAll);
+        if (IsContention(destination)) return destination;
+        if (source != 0 || destination != 0) return null;
+
+        // Legacy overwrite can fail even when the destination handle shares
+        // DELETE. Withhold only read/write sharing on a second open: a sharing
+        // violation now detects a data reader/writer, not just a failed rename.
+        // A read-only file or a directory cannot be overwritten regardless of sharing.
+        uint attributes = GetFileAttributesW(to);
+        if (attributes != InvalidAttributes && (attributes & (ReadOnly | Directory)) == 0 &&
+            ProbeDeleteOpen(to, ShareDelete) == SharingViolation) return SharingViolation;
+        return null;
     }
 
     public static Failure Move(string from, string to, bool replace) {
         // MOVEFILE_WRITE_THROUGH; never permit a cross-volume copy/delete.
         if (MoveFileExW(from, to, replace ? 9U : 8U)) return null;
         int errno = Marshal.GetLastWin32Error();
-        // Replacing an open destination can return ACCESS_DENIED instead of
-        // SHARING_VIOLATION. Only retry if a separate open confirms contention.
-        int? contention = null;
-        if (errno == AccessDenied) {
-            contention = ProbeDeleteSharing(from);
-            if (!contention.HasValue && replace) contention = ProbeDeleteSharing(to);
-        }
-        return new Failure("MoveFileExW", errno, contention);
+        // ACCESS_DENIED alone is ambiguous. Only confirmed contention can retry.
+        return new Failure("MoveFileExW", errno, errno == AccessDenied ? ProbeMoveContention(from, to, replace) : null);
     }
 
     public static Failure FlushDirectory(string path) {
@@ -120,7 +143,7 @@ function windowsOperation(dirs: string[], move?: Move, before: string[] = []): s
 }
 
 // Map only documented native storage conditions to the errno vocabulary used by
-// discovery. ACCESS_DENIED alone is ambiguous; the helper probes delete sharing.
+// discovery. ACCESS_DENIED alone is ambiguous; the helper probes sharing.
 const windowsStorageCodes = new Map<number, string>([
 	[4, "EMFILE"],
 	[32, "EBUSY"], [33, "EBUSY"], [170, "EBUSY"],
@@ -129,7 +152,7 @@ const windowsStorageCodes = new Map<number, string>([
 	[1117, "EIO"],
 ]);
 
-/** Decode the same receipt for both helpers; diagnostics never decide retryability. */
+/** Decode the same receipt for both helpers; only validated native codes drive retries. */
 function readWindowsReceipt(line: string): Error | undefined {
 	const receipt: unknown = JSON.parse(line);
 	if (receipt === null) return;
@@ -142,7 +165,7 @@ function readWindowsReceipt(line: string): Error | undefined {
 					(contentionErrno === 32 || contentionErrno === 33)))) {
 				const code = windowsStorageCodes.get(contentionErrno ?? win32Errno);
 				const cause = new Error(`${operation} failed with Win32 error ${win32Errno}` +
-					(contentionErrno === null ? "." : ` (delete sharing probe: ${contentionErrno}).`));
+					(contentionErrno === null ? "." : ` (sharing probe: ${contentionErrno}).`));
 				return Object.assign(cause, { operation, win32Errno, contentionErrno, code });
 			}
 		}

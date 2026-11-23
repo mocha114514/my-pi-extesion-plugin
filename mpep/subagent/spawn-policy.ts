@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -126,6 +127,18 @@ function readHistoryHeader(fd: number, chunk: Buffer, limit: number): HeaderRead
 }
 
 type FileIdentity = Pick<fs.BigIntStats, "dev" | "ino">;
+type HistoryPath = string | Buffer;
+
+function endsWithBytes(name: Buffer, suffix: Buffer): boolean {
+	return name.subarray(-suffix.length).equals(suffix);
+}
+
+function describeHistoryPath(file: HistoryPath): string {
+	if (typeof file === "string") return file;
+	const decoded = file.toString("utf8");
+	// Diagnostics must distinguish a raw filename from a literal U+FFFD lookalike.
+	return isUtf8(file) ? decoded : `${decoded} (path bytes: ${file.toString("hex")})`;
+}
 
 function sameFile(a: FileIdentity, b: FileIdentity): boolean {
 	return a.dev === b.dev && a.ino === b.ino;
@@ -133,7 +146,7 @@ function sameFile(a: FileIdentity, b: FileIdentity): boolean {
 
 /** Never read or flush a descriptor until it is verified as the expected regular file. */
 function withHistoryFile<T>(
-	file: string,
+	file: HistoryPath,
 	use: (fd: number, identity: FileIdentity) => T,
 	expected?: FileIdentity,
 	flushing = false,
@@ -141,7 +154,7 @@ function withHistoryFile<T>(
 	const entry = fs.lstatSync(file, { bigint: true });
 	const regular = entry.isFile();
 	if (!regular && !expected) return undefined;
-	const changed = () => new Error(`Session history changed while opening: ${file}`);
+	const changed = () => new Error(`Session history changed while opening: ${describeHistoryPath(file)}`);
 	if (!regular || (expected && !sameFile(entry, expected))) throw changed();
 
 	const { O_RDONLY, O_RDWR, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
@@ -175,9 +188,9 @@ function isLexicalHistoryCwd(cwd: string, working: WorkingDirectory): boolean {
 	return process.platform === "win32" ? normalized.toLowerCase() === working.cwd.toLowerCase() : normalized === working.cwd;
 }
 
-function unverifiedHistory(id: string, file: string, cause?: unknown): Error {
+function unverifiedHistory(id: string, file: HistoryPath, cause?: unknown): Error {
 	const reason = cause instanceof Error ? ` (${cause.message})` : "";
-	return new Error(`Cannot verify the saved Pi session "${id}": ${file}${reason}`, { cause });
+	return new Error(`Cannot verify the saved Pi session "${id}": ${describeHistoryPath(file)}${reason}`, { cause });
 }
 
 function matchingHistory(file: string, id: string, working: WorkingDirectory, chunk: Buffer, expected?: FileIdentity) {
@@ -196,7 +209,7 @@ function matchingHistory(file: string, id: string, working: WorkingDirectory, ch
 }
 
 interface HistorySelection {
-	file: string;
+	file: HistoryPath;
 	cwd?: string;
 	limit: number;
 	identity: FileIdentity;
@@ -211,11 +224,13 @@ function selectHistory(
 	coldResume: boolean,
 	keeping: boolean,
 ): HistorySelection | undefined {
-	let names: string[];
+	let names: string[] | Buffer[];
 	try {
 		// Dirent enumeration can stat entries on filesystems that don't report
-		// types. Filter the names first so unrelated files need no metadata I/O.
-		names = fs.readdirSync(sessionDir);
+		// types. Filter names before metadata I/O, and preserve raw POSIX names.
+		names = process.platform === "win32"
+			? fs.readdirSync(sessionDir)
+			: fs.readdirSync(sessionDir, { encoding: "buffer" });
 	} catch (error) {
 		throw unverifiedHistory(id, sessionDir, error);
 	}
@@ -226,13 +241,17 @@ function selectHistory(
 	// physical identity. Pi 0.85.1 has only our physical-order scan.
 	const preferLexical = typeof host.findById === "function";
 	const namedSuffix = `_${id}.jsonl`;
-	const oversized: { file: string; identity: FileIdentity }[] = [];
+	const jsonlBytes = Buffer.from(".jsonl");
+	const encodedSuffix = Buffer.from(namedSuffix);
+	// A lone surrogate in an ID cannot name a POSIX file without substitution.
+	const namedBytes = encodedSuffix.toString("utf8") === namedSuffix ? encodedSuffix : undefined;
+	const dirBytes = Buffer.from(sessionDir.endsWith("/") ? sessionDir : `${sessionDir}/`);
+	const oversized: { file: HistoryPath; identity: FileIdentity }[] = [];
 	let binding: { working?: WorkingDirectory } | undefined;
 	let invalid: Error | undefined;
 	let fallback: HistorySelection | Error | undefined;
 	let archived: HistorySelection | undefined;
-	const inspect = (file: string, limit: number, expected?: FileIdentity): HistorySelection | undefined => {
-		const named = file.endsWith(namedSuffix);
+	const inspect = (file: HistoryPath, named: boolean, limit: number, expected?: FileIdentity): HistorySelection | undefined => {
 		let read: { header: HeaderRead; identity: FileIdentity } | undefined;
 		try {
 			read = withHistoryFile(file, (fd, identity) => ({ header: readHistoryHeader(fd, chunk, limit), identity }), expected);
@@ -260,7 +279,11 @@ function selectHistory(
 		if (!working) {
 			// The old cwd is gone (or legacy metadata has none). A unique header
 			// can be pinned, but two same-ID copies cannot be safely ordered.
-			if (archived) throw new Error(`Cannot choose the saved Pi session "${id}" without a verified cwd: ${archived.file}, ${file}`);
+			if (archived) {
+				throw new Error(
+					`Cannot choose the saved Pi session "${id}" without a verified cwd: ${describeHistoryPath(archived.file)}, ${describeHistoryPath(file)}`,
+				);
+			}
 			archived = candidate;
 			return undefined;
 		}
@@ -288,8 +311,17 @@ function selectHistory(
 		return result;
 	};
 	for (const name of names) {
-		if (!name.endsWith(".jsonl")) continue;
-		const selected = inspect(path.join(sessionDir, name), DISCOVERY_HEADER_LIMIT);
+		let selected: HistorySelection | undefined;
+		if (typeof name === "string") {
+			if (!name.endsWith(".jsonl")) continue;
+			const file = path.join(sessionDir, name);
+			selected = inspect(file, file.endsWith(namedSuffix), DISCOVERY_HEADER_LIMIT);
+		} else {
+			if (!endsWithBytes(name, jsonlBytes)) continue;
+			const file = Buffer.concat([dirBytes, name]);
+			const named = namedBytes !== undefined && endsWithBytes(name, namedBytes);
+			selected = inspect(file, named, DISCOVERY_HEADER_LIMIT);
+		}
 		if (selected) return selected;
 	}
 	if (fallback instanceof Error) throw fallback;
@@ -297,7 +329,7 @@ function selectHistory(
 	// Only a named, over-limit file may fall back to the explicit full read,
 	// after bounded discovery has exhausted both lexical and physical matches.
 	for (const { file, identity } of oversized) {
-		const selected = inspect(file, Infinity, identity);
+		const selected = inspect(file, true, Infinity, identity);
 		if (selected) return selected;
 	}
 	if (keeping && invalid) throw invalid;
@@ -306,7 +338,16 @@ function selectHistory(
 
 export function findHistory(cwd: string, id: string, dir: string, options?: { coldResume: boolean }): string | undefined {
 	const working = identifyDirectory(cwd);
-	return selectHistory(() => working, id, path.resolve(dir), options?.coldResume === true, false)?.file;
+	const file = selectHistory(() => working, id, path.resolve(dir), options?.coldResume === true, false)?.file;
+	if (!Buffer.isBuffer(file)) return file;
+	// Keep can fsync raw paths, but Pi's --session takes a JS string. Decoding
+	// an invalid path would select a different name containing literal U+FFFD.
+	if (!isUtf8(file)) {
+		throw new Error(
+			`Cannot resume the saved Pi session "${id}" with --session: the selected history path contains non-UTF-8 bytes: ${describeHistoryPath(file)}`,
+		);
+	}
+	return file.toString("utf8");
 }
 
 /** Pin only the selected transcript; archival keep does not require the old cwd to exist. */

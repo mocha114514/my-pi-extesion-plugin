@@ -116,22 +116,44 @@ export function readKeptReadIntent(dir: string, meta: InstanceMeta): KeptReadInt
 	return intent.sessionId === meta.sessionId && intent.mailbox === recoveryMailbox(meta) ? intent as KeptReadIntent : undefined;
 }
 
-export function readStoredMeta(dir: string): StoredInstanceMeta | undefined {
-	if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return undefined;
+type MailboxIdentity =
+	| { state: "absent" | "unpublished" | "invalid" }
+	| { state: "identified"; record: StoredInstanceMeta };
+
+/** Directory existence, metadata publication, and kept-read reconciliation are
+ * distinct observations. Only an ENOENT for the directory itself proves absence. */
+export function probeMailboxIdentity(dir: string): MailboxIdentity {
+	try {
+		if (!fs.lstatSync(dir).isDirectory()) return { state: "invalid" };
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "absent" };
+		throw error;
+	}
 	try {
 		const bytes = fs.readFileSync(path.join(dir, META_FILE));
 		const meta: unknown = JSON.parse(bytes.toString("utf8"));
-		if (isValidMeta(meta) && canonicalId(meta.id) === path.basename(dir)) return { meta, bytes };
+		if (isValidMeta(meta) && canonicalId(meta.id) === path.basename(dir)) {
+			return { state: "identified", record: { meta, bytes } };
+		}
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "unpublished" };
+		if (!(error instanceof SyntaxError)) throw error;
 	}
-	return undefined;
+	return { state: "invalid" };
+}
+
+export function readStoredMeta(dir: string): StoredInstanceMeta | undefined {
+	const identity = probeMailboxIdentity(dir);
+	return identity.state === "identified" ? identity.record : undefined;
 }
 
 export function readMeta(dir: string): DiskInstanceMeta | undefined {
 	const saved = readStoredMeta(dir);
-	if (!saved) return undefined;
-	const { meta } = saved;
+	return saved ? reconcileReadIntent(dir, saved.meta) : undefined;
+}
+
+/** Apply the auxiliary read journal only after its base identity has been accepted. */
+export function reconcileReadIntent(dir: string, meta: InstanceMeta): DiskInstanceMeta {
 	const intent = readKeptReadIntent(dir, meta);
 	if (intent) {
 		// Even a visible read record is provisional until the intent is removed.
