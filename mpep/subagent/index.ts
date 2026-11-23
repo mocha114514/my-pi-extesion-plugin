@@ -115,7 +115,9 @@ export default function (pi: ExtensionAPI): void {
 		return mainSessionKey(manager.getSessionFile(), context.cwd, manager.getSessionId());
 	}
 
-	function ensurePool(context: ExtensionContext): InstancePool {
+	function ensurePool(context: ExtensionContext, instanceRef?: string): InstancePool {
+		// Validate before lookup, but keep the original spelling for legacy IDs.
+		if (instanceRef !== undefined && !instanceRef.trim()) throw new Error("Invalid subagent instance reference: provide a non-blank ID or suffix.");
 		if (closed || disposed) throw new Error("Main session has shut down.");
 		const key = sessionKey(context);
 		if (!pool || pool.sessionKey !== key) {
@@ -601,12 +603,12 @@ export default function (pi: ExtensionAPI): void {
 		}),
 
 		async execute(_toolCallId, params, signal, _onUpdate, context) {
-			const currentPool = ensurePool(context);
+			const currentPool = ensurePool(context, params.instance);
 			const task = params.task;
 			let instance: Instance;
 			let agent: AgentConfig | undefined;
 			if (signal?.aborted) throw new Error("Subagent dispatch was cancelled.");
-			if (params.instance) {
+			if (params.instance !== undefined) {
 				if (params.cwd !== undefined) throw new Error("Omit cwd when continuing an existing instance.");
 				const existing = resolveInstance(currentPool, params.instance);
 				if (!existing) throw new Error(`No subagent instance "${params.instance}" in this session.`);
@@ -682,7 +684,13 @@ export default function (pi: ExtensionAPI): void {
 					spawned = true;
 					await client.start(signal);
 					verify();
-					Object.assign(next, { cwd: plan.cwd, model: plan.model, thinking: plan.thinking, hasStructuredOutput: agent.output !== undefined });
+					Object.assign(next, {
+						cwd: plan.cwd,
+						startupDirectory: plan.startupDirectory,
+						model: plan.model,
+						thinking: plan.thinking,
+						hasStructuredOutput: agent.output !== undefined,
+					});
 				} else {
 					next.hasStructuredOutput ??= agent?.output !== undefined;
 				}
@@ -738,7 +746,7 @@ export default function (pi: ExtensionAPI): void {
 		}),
 
 		async execute(_toolCallId, params, _signal, _onUpdate, context) {
-			const currentPool = ensurePool(context);
+			const currentPool = ensurePool(context, params.instance);
 			const instance = resolveInstance(currentPool, params.instance);
 			if (!instance) throw new Error(`No subagent instance "${params.instance}" in this session.`);
 			if (instance.foreignOwner) {
@@ -801,7 +809,7 @@ export default function (pi: ExtensionAPI): void {
 		}),
 
 		async execute(_toolCallId, params, _signal, _onUpdate, context) {
-			const currentPool = ensurePool(context);
+			const currentPool = ensurePool(context, params.instance);
 			const instance = resolveInstance(currentPool, params.instance);
 			if (!instance) throw new Error(`No subagent instance "${params.instance}" in this session.`);
 			if (instance.foreignOwner) {
@@ -935,7 +943,7 @@ export default function (pi: ExtensionAPI): void {
 		}),
 
 		async execute(_toolCallId, params, _signal, _onUpdate, context) {
-			const currentPool = ensurePool(context);
+			const currentPool = ensurePool(context, params.instance);
 			const instance = resolveInstance(currentPool, params.instance);
 			if (!instance) throw new Error(`No subagent instance "${params.instance}" in this session. Use subagent_list to inspect.`);
 			// Also verifies ownership for progress checks without consuming a running mailbox.

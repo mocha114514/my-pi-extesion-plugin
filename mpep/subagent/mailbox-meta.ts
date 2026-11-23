@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { canonicalId } from "./paths.ts";
 import { recoveryMailbox } from "./retired-pools.ts";
+import { isStartupDirectoryStamp, type StartupDirectoryStamp } from "./startup-directory.ts";
 import type { RunTiming } from "./timing.ts";
 
 export const META_FILE = "meta.json";
@@ -16,6 +17,8 @@ export interface InstanceMeta extends RunTiming {
 	agent: string;
 	/** Absolute working directory, fixed at creation; absent on older metadata. */
 	cwd?: string;
+	/** Physical cwd from the verified spawn, available on new mailbox records. */
+	startupDirectory?: StartupDirectoryStamp;
 	/** Pi session id (uuid); the session file is <dir>/<timestamp>_<sessionId>.jsonl. */
 	readonly sessionId: string;
 	task: string;
@@ -78,6 +81,7 @@ export function isValidMeta(value: unknown): value is InstanceMeta {
 		(r.runStartedAt === undefined || isTimestamp(r.runStartedAt)) &&
 		(r.runEndedAt === undefined || (isTimestamp(r.runEndedAt) && isTimestamp(r.runStartedAt) && r.runEndedAt >= r.runStartedAt)) &&
 		(r.cwd === undefined || (typeof r.cwd === "string" && path.isAbsolute(r.cwd))) &&
+		(r.startupDirectory === undefined || (r.cwd !== undefined && isStartupDirectoryStamp(r.startupDirectory))) &&
 		(r.ownerPid === undefined || (typeof r.ownerPid === "number" && Number.isInteger(r.ownerPid) && r.ownerPid > 0 && r.ownerPid <= 0x7fffffff)) &&
 		(r.ownerStartId === undefined || (typeof r.ownerStartId === "string" && r.ownerStartId.length > 0)) &&
 		(r.model === undefined || typeof r.model === "string") &&

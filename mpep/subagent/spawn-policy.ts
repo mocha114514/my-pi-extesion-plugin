@@ -3,13 +3,14 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
-import { SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { CURRENT_SESSION_VERSION, SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 import { normalizeCliToolList, type AgentConfig } from "./agents.ts";
 import { resolveAgentExtension, resolveSpawnExtensions } from "./extensions.ts";
 import { MCP_SERVERS_ENV, mcpToolNames } from "./mcp.ts";
 import type { Instance } from "./pool.ts";
 import { describeSchema } from "./schema.ts";
+import { matchesStartupDirectory, stampStartupDirectory, type StartupDirectoryStamp } from "./startup-directory.ts";
 
 /** Absolute path of the child-side companion extension (this plugin ships it). */
 const childExtensionPath = fileURLToPath(new URL("./child-output.ts", import.meta.url));
@@ -115,6 +116,9 @@ function readFirstSessionEntry(fd: number, chunk: Buffer, limit: number): unknow
 interface HistoryHeader {
 	id: string;
 	cwd?: string;
+	version?: unknown;
+	timestamp?: unknown;
+	parentSession?: unknown;
 }
 
 type HeaderRead = HistoryHeader | typeof HEADER_OVER_LIMIT | undefined;
@@ -124,7 +128,13 @@ function readHistoryHeader(fd: number, chunk: Buffer, limit: number): HeaderRead
 	if (entry === HEADER_OVER_LIMIT) return entry;
 	if (!entry || typeof entry !== "object" || !("type" in entry) || entry.type !== "session" ||
 		!("id" in entry) || typeof entry.id !== "string" || !entry.id) return undefined;
-	return { id: entry.id, cwd: "cwd" in entry && typeof entry.cwd === "string" ? entry.cwd : undefined };
+	return {
+		id: entry.id,
+		cwd: "cwd" in entry && typeof entry.cwd === "string" ? entry.cwd : undefined,
+		version: "version" in entry ? entry.version : undefined,
+		timestamp: "timestamp" in entry ? entry.timestamp : undefined,
+		parentSession: "parentSession" in entry ? entry.parentSession : undefined,
+	};
 }
 
 type FileIdentity = Pick<fs.BigIntStats, "dev" | "ino" | "birthtimeNs">;
@@ -145,12 +155,24 @@ function sameFile(a: FileIdentity, b: FileIdentity): boolean {
 	return a.dev === b.dev && a.ino === b.ino;
 }
 
+/** These descriptors never write. Durability comes from fsync, not close. */
+export function releaseKeepReader(fd: number): void {
+	try { fs.closeSync(fd); }
+	catch (error) {
+		// The OS may already have closed and reused the descriptor. Report the
+		// diagnostic without retrying it or invalidating a proven storage receipt.
+		try { process.emitWarning(`Could not confirm history reader close: ${String(error)}`, { code: "MPEP_HISTORY_CLOSE" }); }
+		catch { /* A diagnostic hook must not interrupt pool retirement either. */ }
+	}
+}
+
 /** Never read or flush a descriptor until it is verified as the expected regular file. */
 function withHistoryFile<T>(
 	file: HistoryPath,
-	use: (fd: number, identity: FileIdentity, retain: () => void) => T,
+	use: (fd: number, identity: FileIdentity, retain: () => void, entry: FileIdentity) => T,
 	expected?: FileIdentity,
 	flushing = false,
+	close: (fd: number) => void = fs.closeSync,
 ): T | undefined {
 	const entry = fs.lstatSync(file, { bigint: true });
 	const regular = entry.isFile();
@@ -167,9 +189,9 @@ function withHistoryFile<T>(
 	try {
 		const opened = fs.fstatSync(fd, { bigint: true });
 		if (!opened.isFile() || !sameFile(entry, opened)) throw changed();
-		return use(fd, opened, () => { retained = true; });
+		return use(fd, opened, () => { retained = true; }, entry);
 	} finally {
-		if (!retained) fs.closeSync(fd);
+		if (!retained) close(fd);
 	}
 }
 
@@ -215,18 +237,9 @@ interface HistorySelection {
 	cwd?: string;
 	limit: number;
 	identity: FileIdentity;
-	working?: WorkingDirectory;
 }
 
-/** Keep and cold resume use the same filtered enumeration before explicitly opening a transcript. */
-function selectHistory(
-	resolveWorking: () => WorkingDirectory | undefined,
-	id: string,
-	sessionDir: string,
-	coldResume: boolean,
-	keeping: boolean,
-	hold?: (candidate: HistorySelection, fd: number, retain: () => void) => void,
-): HistorySelection | undefined {
+function* historyEntries(sessionDir: string, id: string): Generator<{ file: HistoryPath; name: string; named: boolean }> {
 	let names: string[] | Buffer[];
 	try {
 		// Dirent enumeration can stat entries on filesystems that don't report
@@ -238,54 +251,43 @@ function selectHistory(
 		throw unverifiedHistory(id, sessionDir, error);
 	}
 
-	const chunk = Buffer.allocUnsafe(4096);
-	const host = SessionManager as typeof SessionManager & { findById?: unknown };
-	// Pi 1.6.0 prefers lexical cwd in enumeration order, then we fall back to
-	// physical identity. Pi 0.85.1 has only our physical-order scan.
-	const preferLexical = typeof host.findById === "function";
 	const namedSuffix = `_${id}.jsonl`;
 	const jsonlBytes = Buffer.from(".jsonl");
 	const encodedSuffix = Buffer.from(namedSuffix);
 	// A lone surrogate in an ID cannot name a POSIX file without substitution.
 	const namedBytes = encodedSuffix.toString("utf8") === namedSuffix ? encodedSuffix : undefined;
 	const dirBytes = Buffer.from(sessionDir.endsWith("/") ? sessionDir : `${sessionDir}/`);
+	for (const name of names) {
+		if (typeof name === "string") {
+			if (!name.endsWith(".jsonl")) continue;
+			yield { file: path.join(sessionDir, name), name, named: name.endsWith(namedSuffix) };
+		} else {
+			if (!endsWithBytes(name, jsonlBytes)) continue;
+			yield {
+				file: Buffer.concat([dirBytes, name]),
+				name: name.toString("utf8"),
+				named: namedBytes !== undefined && endsWithBytes(name, namedBytes),
+			};
+		}
+	}
+}
+
+/** Cold resume intentionally follows Pi's preferred match, unlike keep. */
+function selectHistory(working: WorkingDirectory, id: string, sessionDir: string, coldResume: boolean): HistorySelection | undefined {
+	const chunk = Buffer.allocUnsafe(4096);
+	const host = SessionManager as typeof SessionManager & { findById?: unknown };
+	// Pi 1.6.0 prefers lexical cwd in enumeration order, then we fall back to
+	// physical identity. Pi 0.85.1 has only our physical-order scan.
+	const preferLexical = typeof host.findById === "function";
 	const oversized: { file: HistoryPath; identity: FileIdentity }[] = [];
-	let binding: { working?: WorkingDirectory } | undefined;
-	let invalid: Error | undefined;
 	let fallback: HistorySelection | Error | undefined;
-	let archived: HistorySelection | undefined;
-	const rank = (
-		file: HistoryPath, named: boolean, limit: number, header: HeaderRead, identity: FileIdentity,
-		accept: (candidate: HistorySelection) => HistorySelection,
-	): HistorySelection | undefined => {
+	const rank = (file: HistoryPath, named: boolean, limit: number, header: HeaderRead, identity: FileIdentity) => {
 		if (header === HEADER_OVER_LIMIT) {
 			if (named && coldResume) oversized.push({ file, identity });
 			return undefined;
 		}
-		if (!header) {
-			if (named) invalid ??= unverifiedHistory(id, file);
-			return undefined;
-		}
-		if (header.id !== id) return undefined;
-
-		// Keep need not touch the recorded cwd before finding a same-ID header.
-		const { working } = binding ??= { working: resolveWorking() };
-		const candidate = { file, cwd: header.cwd, limit, identity, working };
-		if (!working) {
-			// The old cwd is gone (or legacy metadata has none). A unique header
-			// can be pinned, but two same-ID copies cannot be safely ordered.
-			if (archived) {
-				throw new Error(
-					`Cannot choose the saved Pi session "${id}" without a verified cwd: ${describeHistoryPath(archived.file)}, ${describeHistoryPath(file)}`,
-				);
-			}
-			archived = accept(candidate);
-			return undefined;
-		}
-		if (header.cwd === undefined || !isAbsoluteCwd(header.cwd)) {
-			invalid ??= unverifiedHistory(id, file);
-			return undefined;
-		}
+		if (!header || header.id !== id || header.cwd === undefined || !isAbsoluteCwd(header.cwd)) return undefined;
+		const candidate = { file, cwd: header.cwd, limit, identity };
 
 		const deferAlias = preferLexical && limit === DISCOVERY_HEADER_LIMIT && !isLexicalHistoryCwd(header.cwd, working);
 		if (deferAlias && fallback) return undefined;
@@ -299,22 +301,19 @@ function selectHistory(
 			result = unverifiedHistory(id, file, error);
 		}
 		if (deferAlias) {
-			fallback = result instanceof Error ? result : accept(result);
+			fallback = result;
 			return undefined;
 		}
 		if (result instanceof Error) throw result;
-		return accept(result);
+		return result;
 	};
 	const inspect = (file: HistoryPath, named: boolean, limit: number, expected?: FileIdentity) => {
 		let ranking = false;
 		try {
-			return withHistoryFile(file, (fd, identity, retain) => {
+			return withHistoryFile(file, (fd, identity) => {
 				const header = readHistoryHeader(fd, chunk, limit);
 				ranking = true;
-				return rank(file, named, limit, header, identity, candidate => {
-					hold?.(candidate, fd, retain);
-					return candidate;
-				});
+				return rank(file, named, limit, header, identity);
 			}, expected);
 		} catch (error) {
 			if (ranking) throw error;
@@ -324,18 +323,8 @@ function selectHistory(
 			throw unverifiedHistory(id, file, error);
 		}
 	};
-	for (const name of names) {
-		let selected: HistorySelection | undefined;
-		if (typeof name === "string") {
-			if (!name.endsWith(".jsonl")) continue;
-			const file = path.join(sessionDir, name);
-			selected = inspect(file, file.endsWith(namedSuffix), DISCOVERY_HEADER_LIMIT);
-		} else {
-			if (!endsWithBytes(name, jsonlBytes)) continue;
-			const file = Buffer.concat([dirBytes, name]);
-			const named = namedBytes !== undefined && endsWithBytes(name, namedBytes);
-			selected = inspect(file, named, DISCOVERY_HEADER_LIMIT);
-		}
+	for (const { file, named } of historyEntries(sessionDir, id)) {
+		const selected = inspect(file, named, DISCOVERY_HEADER_LIMIT);
 		if (selected) return selected;
 	}
 	if (fallback instanceof Error) throw fallback;
@@ -346,13 +335,12 @@ function selectHistory(
 		const selected = inspect(file, true, Infinity, identity);
 		if (selected) return selected;
 	}
-	if (keeping && invalid) throw invalid;
-	return archived;
+	return undefined;
 }
 
 export function findHistory(cwd: string, id: string, dir: string, options?: { coldResume: boolean }): string | undefined {
 	const working = identifyDirectory(cwd);
-	const file = selectHistory(() => working, id, path.resolve(dir), options?.coldResume === true, false)?.file;
+	const file = selectHistory(working, id, path.resolve(dir), options?.coldResume === true)?.file;
 	if (!Buffer.isBuffer(file)) return file;
 	// Keep can fsync raw paths, but Pi's --session takes a JS string. Decoding
 	// an invalid path would select a different name containing literal U+FFFD.
@@ -366,144 +354,234 @@ export function findHistory(cwd: string, id: string, dir: string, options?: { co
 
 export type KeptHistory = "none" | "resumable" | "archive-only-cwd" | "archive-only-non-utf8";
 
+interface KeptHistorySelection extends HistorySelection {
+	readonly header: HistoryHeader;
+}
+
 interface HeldHistory {
-	readonly selection: HistorySelection;
+	readonly selection: KeptHistorySelection;
 	fd?: number;
 }
 
-/** Retain the original transcript across the metadata barrier and any live retries. */
+/** Retain the original transcript (or its launch cwd evidence) across live retries. */
 export interface KeptHistoryPin {
-	readonly held?: HeldHistory;
+	held?: HeldHistory;
 	readonly working?: WorkingDirectory;
+	readonly startupCwd?: string;
+	readonly startupDirectory?: StartupDirectoryStamp;
 }
 
-export function closeKeptHistoryPin(pin: KeptHistoryPin): void {
-	const held = pin.held;
-	if (held?.fd === undefined) return;
+function detachHistoryReader(held?: HeldHistory): number | undefined {
+	if (!held) return undefined;
 	const fd = held.fd;
 	held.fd = undefined;
-	fs.closeSync(fd);
+	return fd;
 }
 
-/** Only lstat of the exact pinned entry can establish the explicit-drop exception. */
-export function assertKeptHistoryAbsent(pin: KeptHistoryPin): void {
-	if (!pin.held) throw new Error("The unresolved keep did not pin a session history path.");
-	const { file } = pin.held.selection;
+/** Disposing a pin is not part of confirming or retiring the transaction. */
+export function releaseKeptHistoryPin(pin: KeptHistoryPin): void {
+	const fd = detachHistoryReader(pin.held);
+	if (fd !== undefined) releaseKeepReader(fd);
+}
+
+const PI_HISTORY_NAME = /^(?:\d{4}|[+-]\d{6})-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_(.*)\.jsonl$/;
+// This is the identifier grammar used by Pi's --session-id, not a UUID-only check.
+const PI_SESSION_ID = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
+
+function validLateHeader(header: HistoryHeader): boolean {
+	const { id, cwd, version, timestamp, parentSession } = header;
+	if (!PI_SESSION_ID.test(id) || !cwd || cwd.includes("\0") || !isAbsoluteCwd(cwd) ||
+		typeof version !== "number" || !Number.isInteger(version) || version < 1 || version > CURRENT_SESSION_VERSION ||
+		typeof timestamp !== "string" || (parentSession !== undefined && typeof parentSession !== "string")) return false;
+	const time = Date.parse(timestamp);
+	return Number.isFinite(time) && new Date(time).toISOString() === timestamp;
+}
+
+/** Enumerate every candidate: Pi's resume ranking is not evidence of uniqueness. */
+function selectKeptHistory(dir: string, id: string, capture: boolean): HeldHistory | undefined {
+	const chunk = Buffer.allocUnsafe(4096);
+	let selected: HeldHistory | undefined;
 	try {
-		fs.lstatSync(file);
+		for (const { file, name, named } of historyEntries(path.resolve(dir), id)) {
+			// A canonical Pi filename names the full ID, even if it contains underscores.
+			const piName = PI_HISTORY_NAME.exec(name);
+			const claimsId = piName ? piName[1] === id : named;
+			const limit = claimsId ? Infinity : DISCOVERY_HEADER_LIMIT;
+			let inspected = false;
+			try {
+				withHistoryFile(file, (fd, identity, retain, entry) => {
+					inspected = true;
+					const header = readHistoryHeader(fd, chunk, limit);
+					if (header === HEADER_OVER_LIMIT) throw new Error("Cannot rule out this entry within the session header limit.");
+					if (!header || header.id !== id) {
+						if (claimsId) throw new Error("The named history has a missing, malformed, or conflicting session header.");
+						return;
+					}
+					if (selected) throw new Error(`Conflicts with same-ID history at ${describeHistoryPath(selected.selection.file)}.`);
+					if (!sameKeptFile(entry, identity)) throw new Error("The history file has no reliable identity or changed while opening.");
+					selected = { selection: { file, cwd: header.cwd, identity, limit, header }, fd: capture ? fd : undefined };
+					if (capture) retain();
+				}, undefined, false, releaseKeepReader);
+				if (!inspected && claimsId) throw new Error("The named history is not a regular file.");
+			} catch (error) {
+				throw unverifiedHistory(id, file, error);
+			}
+		}
+		return selected;
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		if (selected) releaseKeptHistoryPin({ held: selected });
 		throw error;
 	}
-	throw new Error(`The original keep path is not absent: ${describeHistoryPath(file)}.`);
-}
-
-function selectKeptHistory(dir: string, id: string, cwd?: string, hold?: Parameters<typeof selectHistory>[5]) {
-	return selectHistory(() => {
-		try {
-			return cwd === undefined ? undefined : identifyDirectory(cwd);
-		} catch (error) {
-			if (!(error instanceof MissingWorkingDirectoryError)) throw error;
-			return undefined;
-		}
-	}, id, path.resolve(dir), true, true, hold);
 }
 
 function sameKeptFile(a: FileIdentity, b: FileIdentity): boolean {
 	// The open descriptor prevents POSIX inode reuse even without birth time.
 	// Windows file indices have filesystem-specific semantics; also require a
 	// usable creation time there rather than authorizing on an index alone.
-	return a.ino > 0n && sameFile(a, b) && (process.platform !== "win32" ||
+	return a.ino !== 0n && sameFile(a, b) && (process.platform !== "win32" ||
 		(typeof a.birthtimeNs === "bigint" && a.birthtimeNs > 0n && a.birthtimeNs === b.birthtimeNs));
 }
 
 function sameKeptDirectory(a: WorkingDirectory, b: WorkingDirectory): boolean {
-	// Use the same verified directory identity as dispatch. Birth time, when
-	// available on both observations, additionally detects directory replacement.
-	return sameIdentity(a, b) && (!(a.birthtimeNs > 0n && b.birthtimeNs > 0n) || a.birthtimeNs === b.birthtimeNs);
+	// Birth time also catches reuse of an unheld POSIX directory inode, where supported.
+	return sameKeptFile(a, b) && (!(a.birthtimeNs > 0n && b.birthtimeNs > 0n) || a.birthtimeNs === b.birthtimeNs);
 }
 
-function keptWorkingDirectory(selected: HistorySelection, cwd?: string, fallbackCwd?: string): WorkingDirectory | undefined {
-	const expected = cwd ?? fallbackCwd;
-	if (expected === undefined || (cwd !== undefined && !selected.working) ||
-		selected.cwd === undefined || !isAbsoluteCwd(selected.cwd)) return undefined;
-	try {
-		const working = identifyDirectory(expected);
-		if ((!selected.working || sameKeptDirectory(working, selected.working)) &&
-			sameKeptDirectory(working, identifyDirectory(selected.cwd))) return working;
-	} catch (error) {
-		if (cwd !== undefined && !(error instanceof MissingWorkingDirectoryError)) throw error;
+function observeKeepCwd(cwd?: string, fallback = false): WorkingDirectory | undefined {
+	if (cwd === undefined) return undefined;
+	try { return identifyDirectory(cwd); }
+	catch (error) {
+		if (!fallback && !(error instanceof MissingWorkingDirectoryError)) throw error;
+		return undefined;
 	}
-	return undefined;
 }
 
-function checkPinnedHistory(held: HeldHistory, id: string, flush: boolean, selected?: HistorySelection): HistorySelection {
+function historyUsesCwd(cwd: string | undefined, working: WorkingDirectory, fallback = false): boolean {
+	if (!cwd || cwd.includes("\0") || !isAbsoluteCwd(cwd)) return false;
+	const observed = observeKeepCwd(cwd, fallback);
+	return observed !== undefined && sameKeptDirectory(working, observed);
+}
+
+function continuableHistory(selected: KeptHistorySelection, pin: KeptHistoryPin, fallbackCwd?: string): KeptHistory {
+	if (Buffer.isBuffer(selected.file) && !isUtf8(selected.file)) return "archive-only-non-utf8";
+	const legacy = pin.startupCwd === undefined;
+	const working = observeKeepCwd(pin.startupCwd ?? fallbackCwd, legacy);
+	return working && (!pin.startupDirectory || matchesStartupDirectory(pin.startupDirectory, working)) &&
+		(!pin.working || sameKeptDirectory(pin.working, working)) && historyUsesCwd(selected.cwd, working, legacy)
+		? "resumable" : "archive-only-cwd";
+}
+
+function pinnedHistoryChanged(cause?: unknown): Error {
+	const reason = cause instanceof Error ? ` ${cause.message}` : "";
+	return new Error(`The pinned session history or its header changed.${reason} Restore the original, or choose explicit drop to discard the instance.`, { cause });
+}
+
+function checkPinnedHistory(
+	held: HeldHistory, id: string, flush: boolean, selected?: KeptHistorySelection, onVerified?: () => void,
+): KeptHistorySelection {
 	const original = held.selection;
 	const { file } = original;
+	const headerProof = JSON.stringify(original.header);
+	let flushing = false;
 	try {
 		const samePath = selected && (Buffer.isBuffer(file)
 			? Buffer.isBuffer(selected.file) && file.equals(selected.file)
 			: file === selected.file);
-		const changed = () => new Error("The pinned session history or its header changed.");
-		if (!samePath || !selected || original.cwd !== selected.cwd || held.fd === undefined) throw changed();
+		if (!samePath || !selected || headerProof !== JSON.stringify(selected.header) || held.fd === undefined) throw new Error();
 		const pinned = fs.fstatSync(held.fd, { bigint: true });
-		if (!pinned.isFile() || !sameKeptFile(original.identity, pinned) || !sameKeptFile(pinned, selected.identity)) throw changed();
-		withHistoryFile(file, (fd, opened) => {
-			if (!sameKeptFile(pinned, opened)) throw changed();
+		if (!pinned.isFile() || !sameKeptFile(original.identity, pinned) || !sameKeptFile(pinned, selected.identity)) throw new Error();
+		withHistoryFile(file, (fd, opened, _retain, entry) => {
+			if (!sameKeptFile(pinned, opened) || !sameKeptFile(pinned, entry)) throw new Error();
 			const header = readHistoryHeader(fd, Buffer.allocUnsafe(4096), selected.limit);
-			if (!header || header === HEADER_OVER_LIMIT || header.id !== id || header.cwd !== original.cwd) throw changed();
-			if (flush) fs.fsyncSync(fd);
-			const entry = fs.lstatSync(file, { bigint: true });
-			if (!entry.isFile() || !sameKeptFile(pinned, entry)) throw changed();
-		}, pinned, flush);
+			if (headerProof !== JSON.stringify(header)) throw new Error();
+			const assertEntry = () => {
+				const entry = fs.lstatSync(file, { bigint: true });
+				if (!entry.isFile() || !sameKeptFile(pinned, entry)) throw new Error();
+			};
+			if (onVerified) {
+				assertEntry();
+				onVerified();
+			}
+			if (flush) {
+				flushing = true;
+				fs.fsyncSync(fd);
+				flushing = false;
+			}
+			assertEntry();
+		}, pinned, flush, releaseKeepReader);
 		return selected;
 	} catch (error) {
-		throw unverifiedHistory(id, file, error);
+		// A failed fsync needs another barrier, not advice to abandon the pin.
+		throw unverifiedHistory(id, file, flushing ? error : pinnedHistoryChanged(error));
 	}
 }
 
-export function pinKeptHistory(dir: string, id: string, cwd?: string, fallbackCwd?: string): KeptHistoryPin {
-	const opened = new Map<HistorySelection, HeldHistory>();
+export function pinKeptHistory(
+	dir: string, id: string, cwd?: string, fallbackCwd?: string, startupDirectory?: StartupDirectoryStamp,
+): KeptHistoryPin {
+	// Capture the pre-barrier identity, but never let an already replaced path
+	// become the baseline when the original launch recorded stronger evidence.
+	const working = observeKeepCwd(cwd ?? fallbackCwd, cwd === undefined);
+	if (working && startupDirectory && !matchesStartupDirectory(startupDirectory, working)) {
+		throw new Error(`The original subagent working directory was replaced: "${cwd}".`);
+	}
+	const held = selectKeptHistory(dir, id, true);
+	const pin = { held, working, startupCwd: cwd, startupDirectory };
+	if (!held) return pin;
 	try {
-		const selected = selectKeptHistory(dir, id, cwd, (selection, fd, retain) => {
-			opened.set(selection, { selection, fd });
-			retain();
-		});
-		if (!selected) return {};
-		const held = opened.get(selected)!;
-		checkPinnedHistory(held, id, true, selected);
-		const working = keptWorkingDirectory(selected, cwd, fallbackCwd);
-		opened.delete(selected);
-		return { held, working };
-	} finally {
-		for (const held of opened.values()) closeKeptHistoryPin({ held });
+		const { selection } = held;
+		if (cwd !== undefined && working && !historyUsesCwd(selection.cwd, working)) {
+			throw unverifiedHistory(id, selection.file, new Error("The history cwd does not match the recorded startup cwd."));
+		}
+		checkPinnedHistory(held, id, true, selection);
+		return pin;
+	} catch (error) {
+		releaseKeptHistoryPin(pin);
+		throw error;
 	}
 }
 
-/** Re-select against current cwd, but never verify or flush a different transcript. */
+/** An empty pin may claim only a unique, legitimate late file for the original launch cwd. */
 export function verifyKeptHistory(
 	dir: string,
 	id: string,
-	{ cwd, fallbackCwd, pin, flush }: { cwd?: string; fallbackCwd?: string; pin: KeptHistoryPin; flush: boolean },
+	{ fallbackCwd, pin, flush }: { cwd?: string; fallbackCwd?: string; pin: KeptHistoryPin; flush: boolean },
 ): KeptHistory {
-	const selected = selectKeptHistory(dir, id, cwd);
-	if (!pin.held) {
-		if (selected) throw unverifiedHistory(id, selected.file, new Error("History appeared after keep began."));
-		return "none";
+	if (pin.held) {
+		let selected: KeptHistorySelection | undefined;
+		try { selected = selectKeptHistory(dir, id, false)?.selection; }
+		catch (error) { throw unverifiedHistory(id, pin.held.selection.file, pinnedHistoryChanged(error)); }
+		return continuableHistory(checkPinnedHistory(pin.held, id, flush, selected), pin, fallbackCwd);
 	}
-	const verified = checkPinnedHistory(pin.held, id, flush, selected);
-	if (Buffer.isBuffer(verified.file) && !isUtf8(verified.file)) return "archive-only-non-utf8";
-	const working = keptWorkingDirectory(verified, cwd, fallbackCwd);
-	// The transcript, not an earlier lack of cwd, is pinned. If the cwd has
-	// returned, the current selection and its header can establish continuation.
-	return working && (!pin.working || sameKeptDirectory(pin.working, working)) ? "resumable" : "archive-only-cwd";
+	const held = selectKeptHistory(dir, id, true);
+	if (!held) return "none";
+	try {
+		const { selection } = held;
+		if (!validLateHeader(selection.header)) {
+			throw unverifiedHistory(id, selection.file, new Error("The late history does not have a valid Pi session header."));
+		}
+		const { startupCwd, startupDirectory } = pin;
+		// A temporarily missing cwd can return before retry. In that case only
+		// a persisted physical launch identity can substitute for the first observation.
+		const working = pin.working ?? (startupDirectory ? observeKeepCwd(startupCwd, false) : undefined);
+		if (!startupCwd || !working || (startupDirectory && !matchesStartupDirectory(startupDirectory, working)) ||
+			!historyUsesCwd(startupCwd, working) || !historyUsesCwd(selection.cwd, working)) {
+			throw unverifiedHistory(id, selection.file, new Error("The late history cannot be bound to the original startup cwd."));
+		}
+		// Once verified, retain the original even if fsync fails. A retry may
+		// flush that file again, but must never claim a replacement.
+		checkPinnedHistory(held, id, true, selection, () => { pin.held = held; });
+		return continuableHistory(selection, pin, fallbackCwd);
+	} finally {
+		if (pin.held !== held) releaseKeptHistoryPin({ held });
+	}
 }
 
 /** One-shot keep for callers that do not need to retain a pin for retries. */
 export function syncKeptHistory(dir: string, id: string, cwd?: string, fallbackCwd?: string): KeptHistory {
 	const pin = pinKeptHistory(dir, id, cwd, fallbackCwd);
 	try { return verifyKeptHistory(dir, id, { cwd, fallbackCwd, pin, flush: false }); }
-	finally { closeKeptHistoryPin(pin); }
+	finally { releaseKeptHistoryPin(pin); }
 }
 
 /** Pi's CLI treats only '*' as a wildcard; every other character is literal. */
@@ -515,6 +593,7 @@ function excludesSubmission(pattern: string): boolean {
 
 export interface SpawnPlan {
 	cwd: string;
+	startupDirectory?: StartupDirectoryStamp;
 	/** Call synchronously immediately before spawning with the bound cwd. */
 	assertCwd(): void;
 	args: string[];
@@ -532,6 +611,10 @@ export async function buildSpawn(
 	verify?: () => void,
 ): Promise<SpawnPlan> {
 	const working = identifyDirectory(cwd);
+	const startupDirectory = instance.meta.startupDirectory ?? stampStartupDirectory(working);
+	if (startupDirectory && !matchesStartupDirectory(startupDirectory, working)) {
+		throw new Error(`The original subagent working directory was replaced: "${cwd}".`);
+	}
 	const sessionId = instance.meta.sessionId;
 	const chunk = history ? Buffer.allocUnsafe(4096) : undefined;
 	// Pi opens this selected file explicitly with --session, not via discovery.
@@ -542,7 +625,8 @@ export async function buildSpawn(
 	if (history && !boundHistory) throw new Error(`Session history does not match the bound subagent cwd: "${history}".`);
 	const assertCwd = () => {
 		const current = identifyDirectory(working.cwd);
-		if (current.cwd !== working.cwd || !sameIdentity(current, working)) {
+		if (current.cwd !== working.cwd || !sameIdentity(current, working) ||
+			(startupDirectory && !matchesStartupDirectory(startupDirectory, current))) {
 			throw new Error(`Subagent cwd changed before startup: "${working.cwd}".`);
 		}
 		if (boundHistory && readHistory(boundHistory.identity)?.cwd !== boundHistory.cwd) {
@@ -668,5 +752,5 @@ export async function buildSpawn(
 		fs.writeFileSync(promptFile, promptBody, "utf-8");
 		args.push("--append-system-prompt", promptFile);
 	}
-	return { cwd: working.cwd, assertCwd: assertSpawnInputs, args, env, model, thinking };
+	return { cwd: working.cwd, startupDirectory, assertCwd: assertSpawnInputs, args, env, model, thinking };
 }

@@ -68,14 +68,14 @@ export class DiscoveryRetry {
 	// Preserve a failed generation's count across an invalid or unpublished read.
 	// A separate undefined bucket never borrows a generation from stale memory.
 	private readonly ambiguousMoves = new Map<string, Map<string | undefined, number>>();
-	// With a verified binding, a qualified overwrite failure can hide a match
-	// for that canonical key or its suffixes, not an unrelated name.
-	private readonly unresolvedMoves = new Set<string>();
+	// Once the raw binding is known, unresolved storage can hide a match for
+	// that canonical key or its suffixes, not an unrelated name.
+	private readonly unresolvedBindings = new Set<string>();
 
 	// A failure can be non-retryable without making a known mailbox disappear.
 	private readonly unregistered = new Set<string>();
-	// Invalid metadata needs no background polling. Keep a targeted lookup hint
-	// so a repair becomes visible without waiting for the next full enumeration.
+	// Invalid metadata or an identity-only read without publication can block
+	// the relevant lookup without starting background work.
 	private readonly exactOnly = new Set<string>();
 	private directoryState: "complete" | "retry" | "unavailable" = "retry";
 
@@ -148,7 +148,7 @@ export class DiscoveryRetry {
 			if (!verified.has(key)) return false;
 		}
 		const suffix = `-${refKey}`;
-		for (const keys of [this.exactOnly, this.unpublished.keys(), this.unresolvedMoves]) {
+		for (const keys of [this.exactOnly, this.unpublished.keys(), this.unresolvedBindings]) {
 			for (const key of keys) {
 				if (!verified.has(key) && (key === refKey || key.endsWith(suffix))) return false;
 			}
@@ -170,6 +170,11 @@ export class DiscoveryRetry {
 		this.exactOnly.delete(key);
 		this.unpublished.delete(key);
 		if (registered) this.clearUnresolved(key);
+		else if (this.unregistered.has(key)) {
+			// A repaired alias proves the binding, not its payload or ownership.
+			// Narrow the old reservation without granting or consuming a retry.
+			this.noteQualifiedBinding(key, false);
+		}
 		let ids = this.observedIds.get(key);
 		if (!ids) this.observedIds.set(key, ids = new Set());
 		ids.add(id);
@@ -190,7 +195,13 @@ export class DiscoveryRetry {
 
 	/** Spend at most two follow-up probes on an empty slot. An exact lookup or
 	 * explicit list can still discover a late publication after quarantine. */
-	noteUnpublished(key: string): void {
+	noteUnpublished(key: string, probe: "discovery" | "identity-only" = "discovery"): void {
+		if (probe === "identity-only") {
+			// Suffix verification may revisit the slot just checked by exact lookup.
+			// Retain a blocker without spending its budget or touching the queue.
+			this.exactOnly.add(key);
+			return;
+		}
 		this.clearUnresolved(key);
 		const used = this.unpublished.get(key) ?? 0;
 		if (used < MAX_FOLLOW_UPS) {
@@ -211,7 +222,7 @@ export class DiscoveryRetry {
 	/** A broken auxiliary journal does not invalidate the independently observed
 	 * ID. Quarantine this key without making unrelated suffixes unsafe. */
 	noteInvalidKeptRead(key: string): void {
-		this.noteQualifiedMove(key, false);
+		this.noteQualifiedBinding(key, false);
 		this.keys.delete(key);
 	}
 
@@ -230,22 +241,22 @@ export class DiscoveryRetry {
 	skipExhausted(key: string, identity: Generation, registered = false): boolean {
 		if ((this.ambiguousMoves.get(key)?.get(generationKey(identity)) ?? 0) <= MAX_FOLLOW_UPS) return false;
 		this.keys.delete(key);
-		this.noteQualifiedMove(key, registered);
+		this.noteQualifiedBinding(key, registered);
 		return true;
 	}
 
 	private clearUnresolved(key: string): void {
 		this.unregistered.delete(key);
-		this.unresolvedMoves.delete(key);
+		this.unresolvedBindings.delete(key);
 	}
 
-	private noteQualifiedMove(key: string, registered: boolean): void {
+	private noteQualifiedBinding(key: string, registered: boolean): void {
 		this.clearUnresolved(key);
-		if (!registered) this.unresolvedMoves.add(key);
+		if (!registered) this.unresolvedBindings.add(key);
 	}
 
 	reserveIdentity(key: string): void {
-		this.unresolvedMoves.delete(key);
+		this.unresolvedBindings.delete(key);
 		this.unregistered.add(key);
 	}
 
@@ -281,7 +292,7 @@ export class DiscoveryRetry {
 			if (!moves) this.ambiguousMoves.set(key, moves = new Map());
 			const count = Math.min((moves.get(generation) ?? 0) + 1, MAX_FOLLOW_UPS + 1);
 			moves.set(generation, count);
-			if (identity) this.noteQualifiedMove(key, identity.registered);
+			if (identity) this.noteQualifiedBinding(key, identity.registered);
 			else this.reserveIdentity(key);
 			if (count > MAX_FOLLOW_UPS) {
 				this.keys.delete(key);
