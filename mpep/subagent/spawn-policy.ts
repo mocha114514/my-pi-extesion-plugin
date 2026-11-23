@@ -350,10 +350,10 @@ export function findHistory(cwd: string, id: string, dir: string, options?: { co
 	return file.toString("utf8");
 }
 
-export type KeptHistory = "none" | "resumable" | "archive-only-non-utf8";
+export type KeptHistory = "none" | "resumable" | "archive-only-cwd" | "archive-only-non-utf8";
 
 /** Pin only the selected transcript; archival keep does not require the old cwd to exist. */
-export function syncKeptHistory(dir: string, id: string, cwd?: string): KeptHistory {
+export function syncKeptHistory(dir: string, id: string, cwd?: string, fallbackCwd?: string): KeptHistory {
 	const selected = selectHistory(() => {
 		try {
 			return cwd === undefined ? undefined : identifyDirectory(cwd);
@@ -379,7 +379,13 @@ export function syncKeptHistory(dir: string, id: string, cwd?: string): KeptHist
 		throw unverifiedHistory(id, file, error);
 	}
 	// Classify the exact path we flushed, not its potentially lossy display name.
-	return Buffer.isBuffer(file) && !isUtf8(file) ? "archive-only-non-utf8" : "resumable";
+	if (Buffer.isBuffer(file) && !isUtf8(file)) return "archive-only-non-utf8";
+	if (working) return "resumable";
+	// Only legacy metadata without a cwd gets the caller's cwd at dispatch.
+	// The fallback can qualify a unique archived transcript, never break a tie.
+	if (cwd === undefined && fallbackCwd !== undefined && selected.cwd !== undefined &&
+		sameDirectory(selected.cwd, fallbackCwd)) return "resumable";
+	return "archive-only-cwd";
 }
 
 /** Pi's CLI treats only '*' as a wildcard; every other character is literal. */

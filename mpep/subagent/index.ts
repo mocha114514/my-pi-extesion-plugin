@@ -736,7 +736,7 @@ export default function (pi: ExtensionAPI): void {
 		label: "Decide Subagent Fate",
 		description:
 			"decide what happens to a subagent instance after its result has been read via subagent_check: " +
-			"\"keep\" retains the resident process and its context for follow-up exchanges; \"drop\" kills it and deletes its files. " +
+			"\"keep\" retains the resident process and archives saved history; continuation depends on what is usable. \"drop\" kills it and deletes its files. " +
 			"Mandatory after every subagent_check of a finished instance; undecided instances are dropped automatically when the run ends.",
 		promptSnippet: "keep or drop a delivered subagent instance",
 		parameters: Type.Object({
@@ -768,22 +768,25 @@ export default function (pi: ExtensionAPI): void {
 				};
 			}
 
-			const history = currentPool.keep(instance);
+			const history = currentPool.keep(instance, context.cwd);
 			const client = instance.client;
 			const canContinueHot = client?.alive === true && !needsReap.has(client);
 			const continuation = history === "resumable" ? "resumable" : canContinueHot ? "hot-only" : "unavailable";
-			const historyNote = history === "archive-only-non-utf8"
-				? "Saved session history was archived, but its path contains non-UTF-8 bytes and cannot be reopened by Pi. "
-				: history === "none" ? "No saved session history exists yet. " : "";
+			const historyNote = {
+				resumable: "",
+				none: "No saved session history exists yet. ",
+				"archive-only-cwd": "Saved session history was archived, but there is no verified working directory for cold restart. ",
+				"archive-only-non-utf8": "Saved session history was archived, but its path contains non-UTF-8 bytes and cannot be reopened by Pi. ",
+			}[history];
 			const continueNote = continuation === "unavailable"
-				? "The original process is not available for continuation. "
+				? "The original process is not available for continuation."
 				: `Continue it with subagent({ instance: "${instance.meta.id}", task }). ` +
-					(continuation === "hot-only" ? "This works only while the original process remains usable. " : "");
+					(continuation === "hot-only" ? "This works only while the original process remains usable. " : "") +
+					"After the next delivery you must decide again; it is dropped automatically if you do not.";
 			return {
 				content: [{
 					type: "text" as const,
-					text: `Subagent instance "${instance.meta.id}" kept. ` + historyNote + continueNote +
-						"After the next delivery you must decide again; it is dropped automatically if you do not.",
+					text: `Subagent instance "${instance.meta.id}" kept. ` + historyNote + continueNote,
 				}],
 				details: { instanceId: instance.meta.id, decision: "keep", history, continuation },
 			};

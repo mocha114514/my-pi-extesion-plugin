@@ -3,10 +3,36 @@ import { isAmbiguousWindowsReplaceError, isTransientStorageError } from "./stora
 
 const MAX_FOLLOW_UPS = 2;
 type ObservedIds = Map<string, Set<string>>;
-const activeIdentities = Symbol.for("mpep.subagent.active-identities.v1");
+type Generation = { readonly id: string; readonly sessionId: string };
+type VerifiedIdentity = Generation & { readonly registered: boolean };
+
+function generationKey(identity?: Generation): string | undefined {
+	return identity && JSON.stringify([identity.id, identity.sessionId]);
+}
+const legacySlot = Symbol.for("mpep.subagent.active-identities.v1");
+const sessionSlot = Symbol.for("mpep.subagent.session-identities.v2");
 const host = globalThis as typeof globalThis & {
-	[activeIdentities]?: { sessionKey: string; ids: ObservedIds };
+	[legacySlot]?: { sessionKey: string; ids: ObservedIds };
+	[sessionSlot]?: Map<string, ObservedIds>;
 };
+
+function copyIds(source?: ObservedIds): ObservedIds {
+	const copy: ObservedIds = new Map();
+	if (source) {
+		for (const [key, names] of source) copy.set(key, new Set(names));
+	}
+	return copy;
+}
+
+function sessionIds(): Map<string, ObservedIds> {
+	if (host[sessionSlot]) return host[sessionSlot];
+	const sessions = new Map<string, ObservedIds>();
+	// A live upgrade can inherit the last session the single-slot implementation knew.
+	const previous = host[legacySlot];
+	if (previous?.ids.size) sessions.set(previous.sessionKey, copyIds(previous.ids));
+	delete host[legacySlot];
+	return host[sessionSlot] = sessions;
+}
 
 // Node may report a Win32 scandir error with the namespace prefix removed.
 // Normalize only the transport spelling, never the case of a path component.
@@ -24,26 +50,38 @@ export class DiscoveryRetry {
 	// Incomplete publication and ambiguous native errors have separate budgets.
 	// Neither counter is a lease or a claim that the mailbox has disappeared.
 	private readonly unpublished = new Map<string, number>();
-	private readonly ambiguousMoves = new Map<string, number>();
+	// Preserve a failed generation's count across an invalid or unpublished read.
+	// A separate undefined bucket never borrows a generation from stale memory.
+	private readonly ambiguousMoves = new Map<string, Map<string | undefined, number>>();
 
-	constructor(private readonly observedIds: ObservedIds = new Map()) {}
-
-	/** Pi replaces the extension on /reload, not the main session. Transfer only
-	 * exact-name evidence, never pending work, instance objects or write authority.
-	 * A retired pool must not be able to edit its successor's observations. */
-	static forSession(sessionKey: string): DiscoveryRetry {
-		const previous = host[activeIdentities];
-		const ids: ObservedIds = new Map();
-		if (previous?.sessionKey === sessionKey) {
-			for (const [key, names] of previous.ids) ids.set(key, new Set(names));
-		}
-		host[activeIdentities] = { sessionKey, ids };
-		return new DiscoveryRetry(ids);
-	}
 	// A failure can be non-retryable without making a known mailbox disappear.
-	// Keep its name reserved until registration or a proven absence, without polling it.
 	private readonly unregistered = new Set<string>();
+	// Invalid metadata needs no background polling. Keep a targeted lookup hint
+	// so a repair becomes visible without waiting for the next full enumeration.
+	private readonly exactOnly = new Set<string>();
 	private directoryState: "complete" | "retry" | "unavailable" = "retry";
+
+	constructor(private observedIds: ObservedIds = new Map(), private readonly sessionKey?: string) {}
+
+	/** A reload or A -> B -> A switch restores only this main session's exact names.
+	 * No instance, lease, queue, or retry budget is shared across pool lifetimes. */
+	static forSession(sessionKey: string): DiscoveryRetry {
+		const sessions = sessionIds();
+		const ids = copyIds(sessions.get(sessionKey));
+		sessions.set(sessionKey, ids);
+		return new DiscoveryRetry(ids, sessionKey);
+	}
+
+	retireEvidence(): void {
+		if (this.sessionKey === undefined) return;
+		const sessions = sessionIds();
+		if (!this.observedIds.size && sessions.get(this.sessionKey) === this.observedIds) {
+			sessions.delete(this.sessionKey);
+		}
+		// The registry keeps the final evidence; late work in this retired pool
+		// must not change what a subsequent switch/resume will see.
+		this.observedIds = new Map();
+	}
 
 	readDirectory(parent: string): fs.Dirent[] | undefined {
 		try {
@@ -76,7 +114,7 @@ export class DiscoveryRetry {
 	 * can publish only an ID that canonicalizes to that key. It cannot hide a
 	 * match for an unrelated suffix, even if the publisher never finishes. */
 	completeForSuffix(refKey: string): boolean {
-		if (!this.enumerated || this.unregistered.size) return false;
+		if (!this.enumerated || this.unregistered.size || this.exactOnly.has(refKey)) return false;
 		for (const key of this.unpublished.keys()) {
 			if (key === refKey || key.endsWith(`-${refKey}`)) return false;
 		}
@@ -87,11 +125,15 @@ export class DiscoveryRetry {
 	 * that preserves spelling but resolves aliases. Probe tracked canonical
 	 * paths missing from the listing before discarding any identity evidence. */
 	trackedKeys(): Set<string> {
-		return new Set([...this.observedIds.keys(), ...this.keys, ...this.unregistered, ...this.unpublished.keys()]);
+		return new Set([
+			...this.observedIds.keys(), ...this.exactOnly, ...this.keys,
+			...this.unregistered, ...this.unpublished.keys(),
+		]);
 	}
 
-	observeId(key: string, id: string): void {
+	observeId(key: string, id: string, registered = false): void {
 		this.unpublished.delete(key);
+		if (registered) this.unregistered.delete(key);
 		let ids = this.observedIds.get(key);
 		if (!ids) this.observedIds.set(key, ids = new Set());
 		ids.add(id);
@@ -104,14 +146,14 @@ export class DiscoveryRetry {
 	hasObservedKey(key: string): boolean { return this.observedIds.has(key); }
 
 	needsKey(key: string): boolean {
-		return this.keys.has(key) || this.unregistered.has(key) || this.unpublished.has(key) || !this.enumerated;
+		return this.exactOnly.has(key) || this.keys.has(key) || this.unregistered.has(key) ||
+			this.unpublished.has(key) || !this.enumerated;
 	}
 
 	/** Spend at most two follow-up probes on an empty slot. An exact lookup or
 	 * explicit list can still discover a late publication after quarantine. */
 	noteUnpublished(key: string): void {
 		this.unregistered.delete(key);
-		this.ambiguousMoves.delete(key);
 		const used = this.unpublished.get(key) ?? 0;
 		if (used < MAX_FOLLOW_UPS) {
 			this.unpublished.set(key, used + 1);
@@ -125,19 +167,35 @@ export class DiscoveryRetry {
 		this.resolved(key);
 		// Never forget an actual ID merely because its metadata is now invalid.
 		if (this.hasObservedKey(key)) this.reserveIdentity(key);
+		else this.exactOnly.add(key);
 	}
 
-	deferRegistered(key: string): void { this.keys.add(key); }
+	deferRegistered(key: string, identity?: Generation): void {
+		if (!identity || !this.exhausted(key, identity)) this.keys.add(key);
+	}
 
-	defer(key: string): void {
+	defer(key: string, identity?: Generation): void {
 		this.reserveIdentity(key);
-		this.keys.add(key);
+		if (!identity || !this.exhausted(key, identity)) this.keys.add(key);
+	}
+
+	/** A positive observation can queue a new generation, but must not reopen a
+	 * quarantined generation through a stale handoff or alias lookup. */
+	exhausted(key: string, identity: Generation): boolean {
+		return (this.ambiguousMoves.get(key)?.get(generationKey(identity)) ?? 0) > MAX_FOLLOW_UPS;
 	}
 
 	reserveIdentity(key: string): void { this.unregistered.add(key); }
 
-	resolved(key: string): void {
-		this.ambiguousMoves.delete(key);
+	resolved(key: string, recovered?: Generation): void {
+		this.exactOnly.delete(key);
+		// Merely refreshing a foreign row does not resolve a failed overwrite.
+		const moves = this.ambiguousMoves.get(key);
+		if (recovered && moves) {
+			moves.delete(generationKey(recovered));
+			moves.delete(undefined);
+			if (!moves.size) this.ambiguousMoves.delete(key);
+		}
 		this.unpublished.delete(key);
 		this.unregistered.delete(key);
 		this.keys.delete(key);
@@ -147,33 +205,41 @@ export class DiscoveryRetry {
 	 * earlier exact spellings only when absence is actually established. */
 	absent(key: string): void {
 		this.resolved(key);
+		this.ambiguousMoves.delete(key);
 		this.observedIds.delete(key);
 	}
 
-	deferIfTransient(key: string, error: unknown): boolean {
+	deferIfTransient(key: string, error: unknown, identity?: VerifiedIdentity): boolean {
+		// A verified binding already in the registry cannot hide a suffix match.
+		// Without that proof the failure is still unresolved discovery, not a lease check.
+		if (identity?.registered) this.unregistered.delete(key);
+		else this.reserveIdentity(key);
 		if (isAmbiguousWindowsReplaceError(error)) {
 			// The handle can close between the failed move and the native probe.
 			// Retry only this qualified overwrite; an actual ACL denial must settle.
-			this.reserveIdentity(key);
-			const used = this.ambiguousMoves.get(key) ?? 0;
-			if (used >= MAX_FOLLOW_UPS) {
+			const generation = generationKey(identity);
+			let moves = this.ambiguousMoves.get(key);
+			if (!moves) this.ambiguousMoves.set(key, moves = new Map());
+			const failures = moves.get(generation) ?? 0;
+			if (failures <= MAX_FOLLOW_UPS) moves.set(generation, failures + 1);
+			if (failures >= MAX_FOLLOW_UPS) {
 				this.keys.delete(key);
 				return false;
 			}
-			this.ambiguousMoves.set(key, used + 1);
 		} else if (!isTransientStorageError(error)) {
 			return false;
 		}
-		this.defer(key);
+		if (identity?.registered) this.deferRegistered(key);
+		else this.defer(key);
 		return true;
 	}
 
-	probe<T>(key: string, read: () => T, explicit: boolean): T | undefined {
+	probe<T>(key: string, read: () => T, explicit: boolean, verified?: () => VerifiedIdentity | undefined): T | undefined {
 		this.keys.delete(key);
 		try { return read(); }
 		catch (error) {
 			// A failed key rejoins at the tail, behind the rest of this batch.
-			if (this.deferIfTransient(key, error) && explicit) {
+			if (this.deferIfTransient(key, error, verified?.()) && explicit) {
 				throw new Error(`Cannot read subagent mailbox "${key}" yet; retry the lookup.`, { cause: error });
 			}
 			return undefined;

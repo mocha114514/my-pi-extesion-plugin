@@ -179,7 +179,7 @@ function syncOptionalKeepFile(file: string): boolean {
 }
 
 /** Flush payload bytes before the metadata barrier seals their names and the original directory. */
-function syncKeepFiles(instance: Instance): KeptHistory {
+function syncKeepFiles(instance: Instance, fallbackCwd?: string): KeptHistory {
 	const { dir, meta } = instance;
 	if (!resultSuppressed(meta)) {
 		const savedResult = syncOptionalKeepFile(path.join(dir, RESULT_FILE));
@@ -189,7 +189,7 @@ function syncKeepFiles(instance: Instance): KeptHistory {
 		}
 	}
 
-	return syncKeptHistory(dir, meta.sessionId, meta.cwd);
+	return syncKeptHistory(dir, meta.sessionId, meta.cwd, fallbackCwd);
 }
 
 /** Never mkdir here: a late callback must not bring a deleted instance back. */
@@ -332,7 +332,10 @@ export class InstancePool {
 		} catch (error) {
 			if (created) {
 				try { fs.unlinkSync(path.join(instance.dir, "owner.lock")); } catch { /* May not have been bound. */ }
-				try { fs.rmdirSync(instance.dir); } catch { /* Preserve unexpected data. */ }
+				try {
+					fs.rmdirSync(instance.dir);
+					this.discoveryRetry.absent(key);
+				} catch { /* Keep the reservation if rollback could not remove the directory. */ }
 			}
 			releaseUnregisteredLease(this.sessionKey, leaseDir, lease);
 			throw error;
@@ -481,7 +484,7 @@ export class InstancePool {
 	}
 
 	/** Pin the already saved context and commit a keep without an await under the lease. */
-	keep(instance: Instance): KeptHistory {
+	keep(instance: Instance, fallbackCwd?: string): KeptHistory {
 		const lease = this.requireLease(instance, "keep");
 		this.assertAbortSettled(instance);
 		if (instance.starting || instance.meta.status === "running") {
@@ -492,7 +495,7 @@ export class InstancePool {
 		try {
 			if (!pending) {
 				recoverDispatch(instance.dir, instance.meta);
-				const history = syncKeepFiles(instance);
+				const history = syncKeepFiles(instance, fallbackCwd);
 				const meta = instance.meta.status === "kept" ? instance.meta : this.stampMeta({ ...instance.meta, status: "kept" });
 				pending = { meta, text: `${JSON.stringify(meta, null, 2)}\n`, history };
 			}
@@ -1147,6 +1150,7 @@ export class InstancePool {
 	retire(): void {
 		if (this.closed) return;
 		this.closed = true;
+		this.discoveryRetry.retireEvidence();
 		this.instances.clear();
 		for (const instance of this.leases.keys()) {
 			instance.delivery?.cancel.abort();
@@ -1303,17 +1307,18 @@ export class InstancePool {
 		if (this.closed || this.get(instance.meta.id) !== instance) return undefined;
 		if (!instance.foreignOwner) return instance;
 		const key = canonicalId(instance.meta.id);
+		const attempt = this.discoveryAttempt(key);
 		try {
-			const meta = this.probeIdentity(key, instance.dir);
+			const meta = attempt.read(instance.dir);
 			let refreshed: Instance | undefined;
-			if (meta && this.sameInstance(instance.meta, meta)) refreshed = this.load(instance.dir, meta, instance);
-			else if (meta) this.discoveryRetry.defer(key); // Never retarget an old reference.
-			if (!refreshed) this.instances.delete(key);
+			if (meta && this.sameInstance(instance.meta, meta)) refreshed = this.load(instance.dir, meta, attempt.read, instance);
+			else if (meta) this.discoveryRetry.defer(key, meta); // Never retarget an old reference.
+			if (!refreshed && this.instances.get(key) === instance) this.instances.delete(key);
 			this.emit();
 			return refreshed;
 		} catch (error) {
 			// A foreground refresh can be the only observation after an owner exits.
-			this.discoveryRetry.deferIfTransient(key, error);
+			this.discoveryRetry.deferIfTransient(key, error, attempt.verified());
 			throw error;
 		}
 	}
@@ -1339,17 +1344,18 @@ export class InstancePool {
 		// A check/list may have acquired the lease before this notification.
 		if (existing && !existing.foreignOwner) return result(existing);
 		const leaseDir = instanceLeaseDir(this.sessionKey, id);
+		const attempt = this.discoveryAttempt(key);
 		try {
 			const dir = this.directoryFor(id);
-			const identity = this.probeIdentity(key, dir);
+			const identity = attempt.read(dir);
 			if (!identity) {
 				if (existing && !this.instances.has(key)) this.emit();
 				return { state: "done" };
 			}
 			// This notification may be stale. Let ordinary discovery resolve a
 			// newly observed name; the handoff still applies only to its own mailbox.
-			if (!existing || !this.sameInstance(existing.meta, identity)) this.discoveryRetry.defer(key);
-			if (!matches(identity)) return { state: "done" };
+			if (!existing || !this.sameInstance(existing.meta, identity)) this.discoveryRetry.defer(key, identity);
+			if (!matches(identity) || this.discoveryRetry.exhausted(key, identity)) return { state: "done" };
 			const { meta } = reconcileReadIntent(dir, identity);
 			if (mailbox !== undefined && recoveryMailbox(meta) !== mailbox) {
 				return { state: "done" };
@@ -1360,19 +1366,21 @@ export class InstancePool {
 			// A local cleanup is not a competing writer. Keep the exact handoff
 			// pending until its independent lease (possibly from another pool) releases.
 			if (deferDropHandoff(leaseDir)) return { state: "retry" };
-			const instance = this.load(dir, meta, existing);
+			const instance = this.load(dir, meta, attempt.read, existing);
 			if (!instance) return { state: "done" };
 			this.emit();
 			return result(instance);
 		} catch (error) {
 			// A failed load can itself leave a temporary release pending.
 			deferDropHandoff(leaseDir);
+			const verified = attempt.verified();
 			if (isAmbiguousWindowsReplaceError(error)) {
 				// Ordinary discovery can deliver this unread mailbox when it obtains
 				// ownership. Do not leave a second, unbounded handoff retry loop.
-				this.discoveryRetry.deferIfTransient(key, error);
+				this.discoveryRetry.deferIfTransient(key, error, verified);
 				return { state: "done" };
 			}
+			if (!verified?.registered) this.discoveryRetry.reserveIdentity(key);
 			return { state: "retry" };
 		}
 	}
@@ -1392,8 +1400,11 @@ export class InstancePool {
 		const recovered: Instance[] = [];
 		const candidates = this.discoveryRetry.trackedKeys();
 		for (const entry of entries) {
-			if (entry.isDirectory() && SAFE_ID.test(entry.name) && entry.name === canonicalId(entry.name)) {
-				candidates.add(entry.name);
+			if (entry.isDirectory() && SAFE_ID.test(entry.name)) {
+				// Enumeration supplies a candidate, not an identity. Probe only its
+				// canonical path: a case-insensitive alias resolves there, a distinct
+				// case-sensitive sibling cannot be accidentally opened by its spelling.
+				candidates.add(canonicalId(entry.name));
 			}
 		}
 		let changed = false;
@@ -1465,14 +1476,34 @@ export class InstancePool {
 			case "invalid": this.discoveryRetry.noteInvalid(key); break;
 			case "identified": {
 				const { meta } = identity.record;
-				this.discoveryRetry.observeId(key, meta.id);
+				const registered = this.instances.get(key);
+				this.discoveryRetry.observeId(key, meta.id, registered !== undefined && this.sameInstance(registered.meta, meta));
 				return meta;
 			}
 		}
 		return undefined;
 	}
 
+	/** Each raw read replaces the evidence, including an inconclusive inner
+	 * revalidation. A remembered row alone cannot qualify a retry as registered. */
+	private discoveryAttempt(key: string) {
+		let identity: InstanceMeta | undefined;
+		return {
+			read: (dir: string) => {
+				identity = undefined;
+				return identity = this.probeIdentity(key, dir);
+			},
+			verified: () => {
+				if (!identity) return undefined;
+				const { id, sessionId } = identity;
+				const registered = this.instances.get(key);
+				return { id, sessionId, registered: registered !== undefined && this.sameInstance(registered.meta, identity) };
+			},
+		};
+	}
+
 	private discoverKey(key: string, expectedId?: string): Instance | undefined {
+		const attempt = this.discoveryAttempt(key);
 		return this.discoveryRetry.probe(key, () => {
 			const existing = this.instances.get(key);
 			if (existing && !existing.foreignOwner) {
@@ -1480,13 +1511,13 @@ export class InstancePool {
 			}
 			const dir = this.directoryFor(key);
 			if (!existing && this.discoveryRetry.hasObservedKey(key)) this.discoveryRetry.reserveIdentity(key);
-			const meta = this.probeIdentity(key, dir);
+			const meta = attempt.read(dir);
 			const same = meta && existing && this.sameInstance(existing.meta, meta);
 			if (expectedId !== undefined && meta && meta.id !== expectedId) {
 				// A differently spelled lookup may share this path. Leave its actual
 				// occupant discoverable without touching the registry or acquiring its lease.
-				if (same) this.discoveryRetry.deferRegistered(key);
-				else this.discoveryRetry.defer(key);
+				if (same) this.discoveryRetry.deferRegistered(key, meta);
+				else this.discoveryRetry.defer(key, meta);
 				return undefined;
 			}
 			// Never repurpose another child session's outstanding references.
@@ -1495,26 +1526,31 @@ export class InstancePool {
 			// Before the lease or payload is loaded we already know this ID exists.
 			// An unclassified storage failure must not authorize a different match.
 			if (!same) this.discoveryRetry.reserveIdentity(key);
-			const instance = this.load(dir, meta, same ? existing : undefined);
-			if (!instance && same) this.instances.delete(key);
+			const instance = this.load(dir, meta, attempt.read, same ? existing : undefined);
+			if (!instance && same && this.instances.get(key) === existing) this.instances.delete(key);
 			return instance;
-		}, expectedId !== undefined);
+		}, expectedId !== undefined, attempt.verified);
 	}
 
 	private sameInstance(a: InstanceMeta, b: InstanceMeta): boolean {
 		return a.id === b.id && a.sessionId === b.sessionId;
 	}
 
-	private load(dir: string, snapshot: InstanceMeta, existing?: Instance): Instance | undefined {
+	private load(
+		dir: string,
+		snapshot: InstanceMeta,
+		readIdentity: (dir: string) => InstanceMeta | undefined,
+		existing?: Instance,
+	): Instance | undefined {
 		const key = canonicalId(snapshot.id);
 		// Fail on a broken auxiliary journal before electing a writer. The raw
 		// identity is already registered or reserved independently of that journal.
 		readKeptReadIntent(dir, snapshot);
 		const revalidate = () => {
-			const current = this.probeIdentity(key, dir);
+			const current = readIdentity(dir);
 			if (!current) return undefined;
 			if (!this.sameInstance(current, snapshot)) {
-				this.discoveryRetry.defer(key);
+				this.discoveryRetry.defer(key, current);
 				return undefined;
 			}
 			return reconcileReadIntent(dir, current);
@@ -1574,7 +1610,7 @@ export class InstancePool {
 			}
 		}
 		this.instances.set(key, instance);
-		this.discoveryRetry.resolved(key);
+		this.discoveryRetry.resolved(key, instance.foreignOwner ? undefined : instance.meta);
 		// Receipt or cleanup retries keep this registered identity visible without
 		// blocking suffix discovery. Do not poll foreign owners without pending work.
 		if (instance.foreignOwner && (instance.foreignOwner.writerReceiptRetry || hasTemporaryLeaseCleanup(leaseDir))) {
