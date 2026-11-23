@@ -15,6 +15,18 @@ interface Transaction {
 
 const outstanding = new WeakMap<KeptHistoryPin, Transaction>();
 const detached = new WeakSet<KeptHistoryPin>();
+const reportedQuarantines = new Map<string, string>();
+
+function reportQuarantine(leaseDir: string, reason: string): void {
+	if (reportedQuarantines.get(leaseDir) === reason) return;
+	if (reportedQuarantines.size >= 128) reportedQuarantines.delete(reportedQuarantines.keys().next().value!);
+	reportedQuarantines.set(leaseDir, reason);
+	try {
+		process.emitWarning(`Left Windows drop history witness untouched in ${leaseDir}: ${reason}.`, {
+			code: "MPEP_DROP_HISTORY_WITNESS_QUARANTINED",
+		});
+	} catch { /* Diagnostics cannot hide a live mailbox. */ }
+}
 
 /** Discovery only: never infer deletion authority from an alias name. */
 export function hasDropHistoryRecovery(leaseDir: string): boolean {
@@ -22,13 +34,25 @@ export function hasDropHistoryRecovery(leaseDir: string): boolean {
 		fs.lstatSync(path.join(leaseDir, WITNESS_PROOF), { throwIfNoEntry: false }) !== undefined;
 }
 
-/** Resolve a previous owner's exact transaction only after winning its lease. */
-export function recoverDropHistoryWitness(leaseDir: string, lease: InstanceLease): void {
-	if (!hasDropHistoryRecovery(leaseDir)) return;
+/** An invalid proof is quarantined, never acknowledged as cleanup. Genuine I/O errors still reach the caller's retry path. */
+export function recoverDropHistoryWitness(leaseDir: string, lease: InstanceLease): "absent" | "unlinked" | "live" | "quarantined" {
+	if (!hasDropHistoryRecovery(leaseDir)) {
+		reportedQuarantines.delete(leaseDir);
+		return "absent";
+	}
 	const root = fs.openSync(leaseDir, "r");
 	try {
 		const owner = lease.assertDropHistoryDirectory(root);
-		nativeDropHistoryWitness("clean", root, undefined, undefined, owner);
+		const result = nativeDropHistoryWitness("clean", root, undefined, undefined, owner);
+		if (result === "invalid-proof" || result === "foreign") {
+			reportQuarantine(leaseDir, result === "invalid-proof" ? "invalid proof" : "unverified witness alias");
+			return "quarantined";
+		}
+		if (result === "absent" || result === "unlinked" || result === "live") {
+			reportedQuarantines.delete(leaseDir);
+			return result;
+		}
+		throw new Error("Unexpected drop history witness recovery receipt.");
 	} finally { fs.closeSync(root); }
 }
 
@@ -49,8 +73,8 @@ export function clearDropHistoryAlias(pin: KeptHistoryPin): void {
 			throw new Error("The drop history witness directory changed during cleanup.");
 		}
 		const result = nativeDropHistoryWitness("clean", root, transaction.nonce);
-		if (result === "other" && transaction.mayHaveLinked) {
-			throw new Error("The drop history witness lost its transaction proof.");
+		if (result !== "absent" && result !== "unlinked" && !(result === "other" && !transaction.mayHaveLinked)) {
+			throw new Error(`Cannot confirm cleanup of the drop history witness (${result}).`);
 		}
 		outstanding.delete(pin);
 	} finally { fs.closeSync(root); }

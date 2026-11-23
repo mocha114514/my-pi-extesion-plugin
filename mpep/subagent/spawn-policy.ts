@@ -630,12 +630,13 @@ export function pinKeptHistory(
 export function verifyKeptHistory(
 	dir: string,
 	id: string,
-	{ fallbackCwd, pin, flush, onClaim }: {
+	{ fallbackCwd, pin, flush, onClaim, allowClaim = true }: {
 		cwd?: string;
 		fallbackCwd?: string;
 		pin: KeptHistoryPin;
 		flush: boolean;
 		onClaim?: () => void;
+		allowClaim?: boolean;
 	},
 ): KeptHistory {
 	if (pin.held) {
@@ -647,6 +648,7 @@ export function verifyKeptHistory(
 	const held = selectKeptHistory(dir, id, pin, true);
 	if (!held) return "none";
 	try {
+		if (!allowClaim) throw new Error("The prior keep cannot prove this history was its original file; refusing to select a replacement. Choose explicit drop to discard it.");
 		const { selection } = held;
 		if (!isTrustedHistoryHeader(selection.header)) {
 			throw unverifiedHistory(id, selection.file, new Error("The late history does not have a valid Pi session header."));

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { hostname } from "node:os";
-import { dirname, join, toNamespacedPath } from "node:path";
+import { dirname, join, sep, toNamespacedPath } from "node:path";
 import { comparePosixLeaseIdentity, getPosixLeaseIdentity, type PosixLeaseIdentity } from "./posix-lease-identity.ts";
 import { recoverPosixProcessTree, syncPosixDirectory, type PosixProcessTree } from "./posix-process-supervisor.ts";
 import { getSelfStartId, processStartIdsProveReuse, readProcessStartId } from "./process-reaper.ts";
@@ -154,6 +154,56 @@ function mark(file: string): void {
 }
 
 type WitnessRootIdentity = Pick<fs.BigIntStats, "dev" | "ino" | "birthtimeNs">;
+const LEASE_KEY = /^[a-z0-9_-]+$/;
+
+function sameWitnessRoot(current: fs.BigIntStats | undefined, expected: WitnessRootIdentity): boolean {
+	return current?.isDirectory() === true && current.ino !== 0n && current.dev === expected.dev &&
+		current.ino === expected.ino && current.birthtimeNs === expected.birthtimeNs;
+}
+
+export interface DropRecoveryRoot {
+	readonly logical: string;
+	readonly parent: string;
+	readonly physical: string;
+	readonly identity: WitnessRootIdentity;
+	readonly parentIdentity: WitnessRootIdentity;
+}
+
+/** Resolve an existing lease key without enumerating an arbitrary junction target. */
+export function windowsDropRecoveryRoot(leaseParent: string, key: string): DropRecoveryRoot | undefined {
+	if (!LEASE_KEY.test(key)) return undefined;
+	const parent = fs.realpathSync.native(leaseParent);
+	const logical = join(leaseParent, key);
+	const physical = fs.realpathSync.native(logical);
+	// Native realpaths give the on-disk spelling. Do not case-fold this
+	// boundary: NTFS can enable distinct case-sensitive sibling directories.
+	const prefix = parent.endsWith(sep) ? parent : parent + sep;
+	if (!physical.startsWith(prefix)) return undefined;
+	const components = physical.slice(prefix.length).split(sep);
+	if (components.at(-1) !== key) return undefined;
+	// A direct canonical key has its own election. A junction can use a
+	// same-named physical root in a reserved subtree, not another key's root
+	// (or a directory inside that key's election or payload).
+	if (components.length > 1 && LEASE_KEY.test(components[0].toLowerCase())) return undefined;
+	const identity = fs.lstatSync(physical, { bigint: true, throwIfNoEntry: false });
+	const parentIdentity = fs.lstatSync(parent, { bigint: true, throwIfNoEntry: false });
+	if (!identity?.isDirectory() || identity.ino === 0n || !parentIdentity?.isDirectory() || parentIdentity.ino === 0n) return undefined;
+	const root = { logical, parent, physical, identity, parentIdentity };
+	assertDropRecoveryRoot(root);
+	return root;
+}
+
+/** Recheck the scan binding before election and before using its proofs. */
+export function assertDropRecoveryRoot(root: DropRecoveryRoot): void {
+	if (fs.realpathSync.native(dirname(root.logical)) !== root.parent ||
+		fs.realpathSync.native(root.logical) !== root.physical || fs.realpathSync.native(root.physical) !== root.physical ||
+		!sameWitnessRoot(fs.lstatSync(root.parent, { bigint: true, throwIfNoEntry: false }), root.parentIdentity) ||
+		!sameWitnessRoot(fs.lstatSync(root.physical, { bigint: true, throwIfNoEntry: false }), root.identity)) {
+		throw new LeaseLostError("The cold drop scan no longer names the verified physical lease root.");
+	}
+	const rolling = fs.lstatSync(join(root.physical, ".rolling"), { throwIfNoEntry: false });
+	if (rolling && !rolling.isDirectory()) throw new LeaseLostError("The cold drop scan found an invalid rolling lease directory.");
+}
 
 /** A verified ownership mismatch, as distinct from inability to read the evidence. */
 export class LeaseLostError extends Error {}
@@ -175,8 +225,7 @@ export class InstanceLease {
 		this.assertHeld();
 		const current = fs.fstatSync(fd, { bigint: true });
 		const root = this.witnessRoot;
-		if (!root || !current.isDirectory() || current.ino === 0n || current.dev !== root.dev ||
-			current.ino !== root.ino || current.birthtimeNs !== root.birthtimeNs) {
+		if (!root || !sameWitnessRoot(current, root)) {
 			throw new LeaseLostError("The drop history witness directory does not belong to this lease.");
 		}
 		return this.owner.token;

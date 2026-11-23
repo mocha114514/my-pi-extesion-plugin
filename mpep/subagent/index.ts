@@ -678,7 +678,10 @@ export default function (pi: ExtensionAPI): void {
 					if (params.instance && !history) throw new Error(`No matching session history for "${next.id}"; drop it and start a new instance.`);
 					const plan = await buildSpawn(agent, instance, cwd, context, history, verify);
 					verify();
-					const nextClient = new RpcSubprocess(plan.cwd, plan.args, plan.env, plan.assertCwd);
+					const nextClient = new RpcSubprocess(plan.cwd, plan.args, plan.env, () => {
+						plan.assertCwd();
+						if (history) currentPool.assertResumeSource(instance, history);
+					});
 					currentPool.attachClient(instance, nextClient);
 					client = nextClient;
 					spawned = true;
@@ -952,9 +955,10 @@ export default function (pi: ExtensionAPI): void {
 			const timing = formatRunTiming(currentPool.metaWithRunTiming(instance));
 
 			if (instance.foreignOwner) {
-				const unavailable = instance.foreignResultUnavailable === true;
-				const message = `The result for "${instance.meta.id}" is temporarily unreadable. Retry subagent_check.`;
-				const output = unavailable ? "" : instance.finalOutput || (
+				if (instance.foreignResultUnavailable) {
+					throw new Error(`The result for "${instance.meta.id}" is temporarily unreadable. Retry subagent_check.`);
+				}
+				const output = instance.finalOutput || (
 					instance.meta.lastError ? `Last error: ${instance.meta.lastError}` :
 					instance.meta.status === "running" ? "The run is still in progress; there is no result to read yet." :
 					"(no local result recorded)"
@@ -962,16 +966,14 @@ export default function (pi: ExtensionAPI): void {
 				return {
 					content: [{
 						type: "text" as const,
-						text: `${timing}\n[${currentPool.foreignMessage(instance.meta.id, instance.foreignOwner)}]\n${unavailable ? message : output}`,
+						text: `${timing}\n[${currentPool.foreignMessage(instance.meta.id, instance.foreignOwner)}]\n${output}`,
 					}],
-					...(unavailable ? { isError: true } : {}),
 					details: {
 						instanceId: instance.meta.id,
 						agent: instance.meta.agent,
 						displayItems: instance.displayItems,
 						finalOutput: output,
 						usage: instance.usage,
-						...(unavailable ? { isError: true, errorMessage: message, status: "temporarily_unreadable" } : {}),
 						foreignOwnerPid: instance.foreignOwner.pid,
 						writerPid: instance.foreignOwner.writerPid,
 						writerKind: instance.foreignOwner.writerKind,

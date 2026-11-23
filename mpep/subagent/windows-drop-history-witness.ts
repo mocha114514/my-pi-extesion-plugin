@@ -17,7 +17,7 @@ using Microsoft.Win32.SafeHandles;
 public static class DropHistoryWitness {
     private const string ProofName = "${WITNESS_PROOF}";
     private const int FileNameInformation = 9, FileRenameInformation = 10, FileLinkInformation = 11, FileStandardLinkInformation = 54;
-    private const int FileBasicInfo = 0, FileIdInfo = 18, FileAttributeTagInfo = 9, FileDispositionInfoEx = 21;
+    private const int FileBasicInfo = 0, FileStandardInfo = 1, FileIdInfo = 18, FileAttributeTagInfo = 9, FileDispositionInfoEx = 21;
     private const int NotFound = unchecked((int)0xC0000034), Collision = unchecked((int)0xC0000035);
     private const int NoSuchFile = unchecked((int)0xC000000F);
     private const uint ReadData = 1, WriteData = 2, ReadAttributes = 0x80, WriteAttributes = 0x100;
@@ -164,18 +164,28 @@ public static class DropHistoryWitness {
         Guid parsed;
         return Guid.TryParseExact(value, "D", out parsed) && parsed.ToString("D") == value;
     }
+    private static bool PrivateProof(SafeFileHandle file) {
+        return Regular(file) && BitConverter.ToUInt32(Query(file, FileStandardInfo, 24), 16) == 1;
+    }
+    private static bool FileIdentity(string value) {
+        long stamp;
+        if (value.Length < 34 || value[32] != ':' || !Int64.TryParse(value.Substring(33), out stamp) ||
+            stamp.ToString() != value.Substring(33)) return false;
+        string encoded = value.Substring(0, 32);
+        try {
+            byte[] id = Convert.FromBase64String(encoded);
+            return id.Length == 24 && Convert.ToBase64String(id) == encoded;
+        } catch (FormatException) { return false; }
+    }
     private static Proof ReadProof(SafeFileHandle root, SafeFileHandle file) {
-        if (!Regular(file)) throw new InvalidOperationException("Unexpected witness proof entry type.");
+        if (!PrivateProof(file)) return null;
         byte[] bytes = new byte[256];
         uint read;
         if (!ReadFile(file, bytes, (uint)bytes.Length, out read, IntPtr.Zero)) throw WinError();
         string[] parts = Encoding.ASCII.GetString(bytes, 0, (int)read).Split('\n');
-        long stamp;
         if (read == bytes.Length || parts.Length != 6 || (parts[0] != "0MPEP1" && parts[0] != "1MPEP1") ||
-            !Nonce(parts[1]) || !Nonce(parts[2]) || parts[3] != Identity(root) || parts[5] != "" || parts[4].Length < 34 ||
-            parts[4][32] != ':' || !Int64.TryParse(parts[4].Substring(33), out stamp) ||
-            Convert.FromBase64String(parts[4].Substring(0, 32)).Length != 24)
-            throw new InvalidOperationException("Invalid witness transaction proof.");
+            !Nonce(parts[1]) || !Nonce(parts[2]) || parts[3] != Identity(root) || parts[5] != "" || !FileIdentity(parts[4]))
+            return null;
         return new Proof { Armed = parts[0][0] == '1', Transaction = parts[1], Owner = parts[2], Source = parts[4] };
     }
 
@@ -193,11 +203,11 @@ public static class DropHistoryWitness {
         return value[0] == '\\' && value[value.Length - 1] != '\\' && value.IndexOf('\0') == -1 ? value : null;
     }
 
-    private static string ZeroAccessibleLinks(SafeFileHandle file, byte[] links) {
+    private static string UnavailableOpenedLink(SafeFileHandle file, byte[] links) {
         if (BitConverter.ToUInt32(links, 4) == 0) return "unnamed";
-        // NTFS POSIX disposition can retain a hidden link. Only classify a
-        // legacy pending link when the pin reports both DeletePending and a
-        // remaining non-metadata name, not when a name query merely fails.
+        // Accessible links can include an external hard link even when the
+        // opened name is legacy delete-pending. Classify the name on the pin,
+        // never another accessible name on the same file.
         string name = links[8] != 0 ? NtfsOpenedName(file) : null;
         if (name != null) {
             const string deleted = @"\$Extend\$Deleted\";
@@ -205,7 +215,7 @@ public static class DropHistoryWitness {
                 name.IndexOf('\\', deleted.Length) == -1) return "unnamed";
             if (!name.StartsWith(@"\$Extend\", StringComparison.OrdinalIgnoreCase)) return "legacy-pending";
         }
-        throw new InvalidOperationException("Cannot prove how the zero-link history pin left the namespace.");
+        throw new InvalidOperationException("Cannot prove how the opened history link left the namespace.");
     }
 
     private static string Prepare(SafeFileHandle root, SafeFileHandle source, string txn, string owner) {
@@ -214,8 +224,7 @@ public static class DropHistoryWitness {
         IoStatus status;
         int rc = NtQueryInformationFile(source, out status, links, (uint)links.Length, FileStandardLinkInformation);
         if (rc != 0) throw NtError("Query history pin links", rc);
-        if (BitConverter.ToUInt32(links, 0) == 0) return ZeroAccessibleLinks(source, links);
-        if (links[8] != 0) throw new InvalidOperationException("The history pin is delete-pending.");
+        if (links[8] != 0 || BitConverter.ToUInt32(links, 0) == 0) return UnavailableOpenedLink(source, links);
         string text = "0MPEP1\n" + txn + "\n" + owner + "\n" + Identity(root) + "\n" + Identity(source) + "\n";
         using (var staged = Relative(root, ProofName + "-" + txn, ReadAttributes | WriteData | Delete, 0, Create, true)) {
             bool published = false;
@@ -238,7 +247,7 @@ public static class DropHistoryWitness {
         using (var journal = Relative(root, ProofName, ReadAttributes | ReadData | WriteData | Delete, 0, Open, true)) {
             if (journal == null) throw new InvalidOperationException("Missing witness proof before link.");
             Proof proof = ReadProof(root, journal);
-            if (proof.Armed || proof.Transaction != txn || !Regular(source) || Identity(source) != proof.Source)
+            if (proof == null || proof.Armed || proof.Transaction != txn || !Regular(source) || Identity(source) != proof.Source)
                 throw new InvalidOperationException("Witness proof changed before link.");
             using (var occupied = Relative(root, proof.Alias, ReadAttributes, ShareAll)) {
                 if (occupied != null) { Unlink(journal); return "collision"; }
@@ -254,39 +263,55 @@ public static class DropHistoryWitness {
         }
     }
 
+    private static string MissingProof(SafeFileHandle root, string txn, bool handover) {
+        if (handover || String.IsNullOrEmpty(txn)) return "absent";
+        // An interrupted helper may already have consumed the proof. A live
+        // caller knows its nonce, but that only authorizes checking absence.
+        using (var alias = Relative(root, ".drop-history-" + txn, ReadAttributes, ShareAll)) {
+            if (alias != null) return "foreign";
+        }
+        FlushDirectory(root);
+        return "absent";
+    }
+
     private static string Clean(SafeFileHandle root, SafeFileHandle reader, string txn, string owner, bool handover) {
+        string journalIdentity;
+        // Classify a directory, reparse point or multi-link proof without
+        // opening it for DELETE or reading anything through the occupied name.
+        using (var observed = Relative(root, ProofName, ReadAttributes, ShareAll)) {
+            if (observed == null) return MissingProof(root, txn, handover);
+            if (!PrivateProof(observed)) return "invalid-proof";
+            journalIdentity = Identity(observed);
+        }
         using (var journal = Relative(root, ProofName, ReadAttributes | ReadData | Delete, 0)) {
-            if (journal == null) return "absent";
+            if (journal == null) return MissingProof(root, txn, handover);
+            if (!PrivateProof(journal) || Identity(journal) != journalIdentity) return "invalid-proof";
             Proof proof = ReadProof(root, journal);
+            if (proof == null) return "invalid-proof";
             if (!String.IsNullOrEmpty(txn) && proof.Transaction != txn) return "other";
             if (String.IsNullOrEmpty(txn) && proof.Owner == owner) return "live";
             string result = "absent";
-            if (proof.Armed) {
-                // Probe without DELETE first: a different identity or a reparse
-                // point is foreign even if we lack permission to remove it.
-                using (var observed = Relative(root, proof.Alias, ReadAttributes, ShareAll)) {
-                    if (observed != null) {
-                        if (!Regular(observed) || Identity(observed) != proof.Source) result = "foreign";
-                        else {
-                            bool readOnly = (Attributes(observed) & ReadOnly) != 0;
-                            using (var alias = Relative(root, proof.Alias, ReadAttributes | Delete | (readOnly ? WriteAttributes : 0), ShareAll)) {
-                                if (alias != null) {
-                                    if (!Regular(alias) || Identity(alias) != proof.Source) result = "foreign";
-                                    else {
-                                        if (handover && (!Regular(reader) || Identity(reader) != proof.Source || FinalPath(reader) != FinalPath(alias)))
-                                            throw new InvalidOperationException("Reader is not attached to the verified witness link.");
-                                        Unlink(alias, readOnly);
-                                        result = "unlinked";
-                                    }
-                                }
-                            }
+            // Probe without DELETE first. A mismatched or unarmed alias is
+            // not ours. Leave the proof as evidence, rather than silently
+            // consuming it and turning the same obstruction into 'absent'.
+            using (var observed = Relative(root, proof.Alias, ReadAttributes, ShareAll)) {
+                if (observed != null) {
+                    if (!proof.Armed || !Regular(observed) || Identity(observed) != proof.Source) return "foreign";
+                    bool readOnly = (Attributes(observed) & ReadOnly) != 0;
+                    using (var alias = Relative(root, proof.Alias, ReadAttributes | Delete | (readOnly ? WriteAttributes : 0), ShareAll)) {
+                        if (alias != null) {
+                            if (!Regular(alias) || Identity(alias) != proof.Source) return "foreign";
+                            if (handover && (!Regular(reader) || Identity(reader) != proof.Source || FinalPath(reader) != FinalPath(alias)))
+                                throw new InvalidOperationException("Reader is not attached to the verified witness link.");
+                            Unlink(alias, readOnly);
+                            result = "unlinked";
                         }
                     }
                 }
-                // Commit the observed alias state before consuming the intent;
-                // even an already absent alias may owe the previous barrier.
-                FlushDirectory(root);
             }
+            if (handover && result != "unlinked") return result;
+            // Even an already absent armed alias may owe the prior barrier.
+            if (proof.Armed) FlushDirectory(root);
             Unlink(journal);
             return result;
         }
@@ -297,7 +322,8 @@ public static class DropHistoryWitness {
         using (var reader = new SafeFileHandle(GetStdHandle(-10), false)) {
             if ((Attributes(root) & (Directory | ReparsePoint)) != Directory)
                 throw new InvalidOperationException("Invalid physical witness directory.");
-            if (op != "clean" && !Nonce(txn)) throw new InvalidOperationException("Invalid witness transaction.");
+            if ((op != "clean" || !String.IsNullOrEmpty(txn)) && !Nonce(txn))
+                throw new InvalidOperationException("Invalid witness transaction.");
             switch (op) {
                 case "prepare":
                     if (!Nonce(owner)) throw new InvalidOperationException("Invalid witness owner.");
@@ -313,6 +339,11 @@ public static class DropHistoryWitness {
 `;
 
 const powershell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+// These failures may be retried by discovery; none is a cleanup receipt.
+const transientWin32 = new Map([
+	[5, "EACCES"], [21, "EIO"], [32, "EBUSY"], [33, "EBUSY"], [112, "ENOSPC"], [121, "ETIMEDOUT"],
+	[303, "EBUSY"], [995, "EINTR"], [1117, "EIO"], [1237, "EAGAIN"], [1460, "ETIMEDOUT"],
+]);
 let command: string[] | undefined;
 
 function nativeCommand(): string[] {
@@ -360,14 +391,13 @@ export function nativeDropHistoryWitness(
 		timeout: 15_000,
 	}).trim();
 	if (reply === "unnamed" || reply === "legacy-pending" || reply === "prepared" || reply === "collision" || reply.startsWith("linked:") ||
-		reply === "absent" || reply === "other" || reply === "live" || reply === "foreign" || reply === "unlinked") return reply;
+		reply === "absent" || reply === "other" || reply === "live" || reply === "foreign" || reply === "invalid-proof" ||
+		reply === "unlinked") return reply;
 	const nativeError = /^error-win32:(\d+):([\s\S]*)$/.exec(reply);
 	if (nativeError) {
 		const [, errno, message] = nativeError;
 		const error = new Error(`Windows drop history witness (${op}): ${message} (Win32 error ${errno})`);
-		// Only sharing and lock violations authorize the existing busy retry.
-		if (errno === "32" || errno === "33") throw Object.assign(error, { code: "EBUSY" });
-		throw error;
+		throw Object.assign(error, { code: transientWin32.get(Number(errno)) });
 	}
 	throw new Error(`Windows drop history witness (${op}): ${reply.replace(/^error:/, "") || "no receipt"}`);
 }

@@ -5,11 +5,20 @@ import type { KeptHistoryPin } from "./spawn-policy.ts";
 
 type Held = NonNullable<KeptHistoryPin["held"]>;
 type Inode = Pick<fs.BigIntStats, "dev" | "ino">;
+type Phase = "building" | "sealed" | "legacy";
+type Directory = { name: string; inode: Inode; fd: number; check: () => void };
 
-const PREFIX = ".keep-posix-witness-";
+const PREFIX = {
+	building: ".keep-posix-witness-building-",
+	sealed: ".keep-posix-witness-sealed-",
+	legacy: ".keep-posix-witness-",
+};
+const SEED = "seed";
 const LINKS = ["original", "anchor"] as const;
+const WITNESS_LEAVES = [SEED, ...LINKS];
 const STAT = { bigint: true, throwIfNoEntry: false } as const;
-const DIRECTORY_FLAGS = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+const DIRECTORY_FLAGS = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY;
+const reservations = new WeakMap<Held, { proof: string; inode: Inode }>();
 
 function unverified(): Error {
 	return new Error("Cannot verify the original POSIX keep history. Restore the original and its witness, or choose explicit drop to discard the mailbox.");
@@ -23,20 +32,27 @@ function privateDirectory(entry?: fs.BigIntStats): entry is fs.BigIntStats {
 	return !!entry?.isDirectory() && entry.uid === BigInt(process.geteuid!()) && (entry.mode & 0o077n) === 0n;
 }
 
-function withDirectory<T>(dir: string, use: (root: fs.BigIntStats, fd: number, checkName: () => void) => T): T {
-	const entry = fs.lstatSync(dir, STAT);
+function checkPrivateName(name: string, inode: Inode): void {
+	const entry = fs.lstatSync(name, STAT);
+	if (!privateDirectory(entry) || !sameInode(entry, inode)) throw unverified();
+}
+
+function withPrivateDirectory<T>(name: string, use: (directory: Directory) => T): T {
+	const entry = fs.lstatSync(name, STAT);
 	if (!privateDirectory(entry)) throw unverified();
-	const fd = fs.openSync(dir, DIRECTORY_FLAGS);
+	const fd = fs.openSync(name, DIRECTORY_FLAGS | fs.constants.O_NOFOLLOW);
 	try {
-		const root = fs.fstatSync(fd, { bigint: true });
-		if (!privateDirectory(root) || !sameInode(entry, root)) throw unverified();
-		const checkName = () => {
-			const current = fs.lstatSync(dir, STAT);
-			if (!privateDirectory(current) || !sameInode(root, current)) throw unverified();
-		};
-		checkName();
-		return use(root, fd, checkName);
+		const inode = fs.fstatSync(fd, { bigint: true });
+		if (!privateDirectory(inode) || !sameInode(entry, inode)) throw unverified();
+		const check = () => checkPrivateName(name, inode);
+		check();
+		return use({ name, inode, fd, check });
 	} finally { fs.closeSync(fd); }
+}
+
+function syncMailbox(dir: string): void {
+	const fd = fs.openSync(dir, DIRECTORY_FLAGS);
+	try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 
 function leaf(held: Held): Buffer {
@@ -59,105 +75,181 @@ function assertLink(entry: fs.BigIntStats | undefined, pinned: Inode): void {
 	if (!entry?.isFile() || !sameInode(entry, pinned)) throw unverified();
 }
 
-function binding(nonce: string, root: Inode, pinned: Inode, held: Held): string {
-	// Keep the journal's existing 64-hex field: 128 bits locate the private
-	// namespace, 128 bind the original leaf and header to the witnessed inode.
-	// Neither inode nor this digest is standalone evidence. The hard link is
-	// what keeps the inode allocated through later leases. Do not hash times:
-	// on some POSIX filesystems Node reports ctime as birthtime, even for dirs.
+function binding(nonce: string, phase: Phase, root: Inode, pinned: Inode, held: Held): string {
+	// Keep the existing 64-hex journal field. The nonce locates a namespace;
+	// the digest binds its inode and the original leaf/header, but it cannot
+	// prove inode continuity. A durable private hard link provides that proof.
 	const digest = createHash("sha256").update(JSON.stringify([
-		"keep-posix-witness-v1", nonce, String(root.dev), String(root.ino),
-		String(pinned.dev), String(pinned.ino), leaf(held).toString("base64"), held.selection.header,
+		phase === "legacy" ? "keep-posix-witness-v1" : "keep-posix-witness-v2", nonce,
+		String(root.dev), String(root.ino), String(pinned.dev), String(pinned.ino),
+		leaf(held).toString("base64"), held.selection.header,
 	])).digest("hex");
 	return nonce + digest.slice(0, 32);
 }
 
-function witnessPath(dir: string, proof: string): string {
-	if (!/^[0-9a-f]{64}$/.test(proof)) throw unverified();
-	return path.join(dir, PREFIX + proof.slice(0, 32));
+function witnessName(dir: string, nonce: string, phase: Phase): string {
+	return path.join(dir, PREFIX[phase] + nonce);
 }
 
 function withWitness<T>(
 	dir: string, proof: string, held: Held,
-	use: (aliases: string[], pinned: fs.BigIntStats, fd: number, checkName: () => void) => T,
+	use: (directory: Directory, pinned: Inode, phase: Phase, nonce: string) => T,
 ): T {
-	return withDirectory(dir, (root, fd, checkName) => {
+	if (!/^[0-9a-f]{64}$/.test(proof)) throw unverified();
+	const nonce = proof.slice(0, 32);
+	const building = fs.lstatSync(witnessName(dir, nonce, "building"), STAT);
+	const sealed = fs.lstatSync(witnessName(dir, nonce, "sealed"), STAT);
+	if (building && sealed) throw unverified();
+	const phase = sealed ? "sealed" : building ? "building" : "legacy";
+	const name = witnessName(dir, nonce, phase);
+	return withPrivateDirectory(name, directory => {
 		const pinned = reader(held);
-		if (binding(proof.slice(0, 32), root, pinned, held) !== proof) throw unverified();
-		return use(LINKS.map(name => path.join(dir, name)), pinned, fd, checkName);
+		if (binding(nonce, phase, directory.inode, pinned, held) !== proof) throw unverified();
+		return use(directory, pinned, phase, nonce);
 	});
 }
 
-/** Reserve a new namespace, but do not link a file until its intent is durable. */
+function assertLinks(directory: Directory, pinned: Inode, names: readonly string[]): void {
+	for (const name of names) assertLink(fs.lstatSync(path.join(directory.name, name), STAT), pinned);
+	directory.check();
+}
+
+function ensureLink(directory: Directory, name: string, source: fs.PathLike, pinned: Inode): void {
+	const destination = path.join(directory.name, name);
+	if (fs.lstatSync(destination, STAT) === undefined) {
+		directory.check();
+		assertLink(fs.lstatSync(source, STAT), pinned);
+		// link() cannot replace a destination. If the source changes during the
+		// syscall, the result is not authority until it matches the live reader.
+		fs.linkSync(source, destination);
+	}
+	assertLink(fs.lstatSync(destination, STAT), pinned);
+	directory.check();
+}
+
+function quarantineWitness(
+	dir: string, directory: Directory, pinned: Inode, names: readonly string[], allowMissing: boolean,
+): void {
+	const quarantine = fs.mkdtempSync(path.join(dir, ".keep-posix-ack-"));
+	withPrivateDirectory(quarantine, isolated => {
+		// Rename EACH leaf into a fresh namespace before verifying and unlinking.
+		// Moving just the directory would leave its old fds able to replace a
+		// leaf between a check and unlink. A foreign moved object stays here.
+		for (const name of names) {
+			const target = path.join(isolated.name, name);
+			directory.check();
+			isolated.check();
+			try { fs.renameSync(path.join(directory.name, name), target); }
+			catch (error) {
+				if (allowMissing && (error as NodeJS.ErrnoException).code === "ENOENT") continue;
+				throw error;
+			}
+			assertLink(fs.lstatSync(target, STAT), pinned);
+			isolated.check();
+			fs.unlinkSync(target);
+		}
+		// Do not rmdir by the exposed source name either. An unexpected
+		// namespace or any leftover entry is preserved, never removed recursively.
+		const target = path.join(isolated.name, "namespace");
+		directory.check();
+		isolated.check();
+		fs.renameSync(directory.name, target);
+		checkPrivateName(target, directory.inode);
+		isolated.check();
+		fs.rmdirSync(target);
+		isolated.check();
+		fs.rmdirSync(isolated.name);
+	});
+}
+
+/** Reserve a durable inode anchor before making a nonempty proof available. */
 export function reserveKeepPosixWitness(dir: string, held: Held): string {
 	const pinned = reader(held);
 	const nonce = randomBytes(16).toString("hex");
-	const witness = path.join(dir, PREFIX + nonce);
-	fs.mkdirSync(witness, { mode: 0o700 });
-	return withDirectory(witness, root => binding(nonce, root, pinned, held));
-}
-
-/** Only the lease that reserved the intent, with the original live reader,
- * can create the link. Never complete a recovered intent from its path alone. */
-export function sealKeepPosixWitness(dir: string, proof: string, held: Held): void {
-	withWitness(witnessPath(dir, proof), proof, held, (aliases, pinned, fd, checkName) => {
+	const name = witnessName(dir, nonce, "building");
+	fs.mkdirSync(name, { mode: 0o700 });
+	return withPrivateDirectory(name, directory => {
 		const source = original(dir, held);
-		// Either private link alone prevents inode reuse if the other name is
-		// lost or substituted; verification still requires both to be intact.
-		for (const alias of aliases) {
-			const entry = fs.lstatSync(alias, STAT);
+		try {
+			ensureLink(directory, SEED, source, pinned);
+			fs.fsyncSync(held.fd!);
+			fs.fsyncSync(directory.fd);
+			syncMailbox(dir);
+			assertLinks(directory, pinned, [SEED]);
 			assertLink(fs.lstatSync(source, STAT), pinned);
-			if (entry === undefined) {
-				checkName();
-				// link() never replaces the destination. The source may change;
-				// the same live reader must still match it and the new link.
-				fs.linkSync(source, alias);
-			}
-			assertLink(fs.lstatSync(alias, STAT), pinned);
+			const proof = binding(nonce, "building", directory.inode, pinned, held);
+			reservations.set(held, { proof, inode: directory.inode });
+			return proof;
+		} catch (error) {
+			// No proof escaped. Reclaim only the objects that this attempt can
+			// still prove it owns; cleanup must not mask the publication error.
+			try {
+				quarantineWitness(dir, directory, pinned, WITNESS_LEAVES, true);
+				syncMailbox(dir);
+			} catch { /* Unsafe or unflushable debris is never proof. */ }
+			throw error;
 		}
-		const verify = () => {
-			assertLink(fs.lstatSync(source, STAT), reader(held));
-			for (const alias of aliases) assertLink(fs.lstatSync(alias, STAT), pinned);
-			checkName();
-		};
-		verify();
-		fs.fsyncSync(fd);
-		verify();
 	});
 }
 
-/** Recovery and ACK require the original name as well as the private alias.
- * A transfer of an already seated witness can preserve it while A is parked. */
+/** Complete or recover the witness while the required original leaf is present. */
+export function sealKeepPosixWitness(dir: string, proof: string, held: Held): void {
+	withWitness(dir, proof, held, (directory, pinned, phase, nonce) => {
+		const source = original(dir, held);
+		assertLink(fs.lstatSync(source, STAT), pinned);
+		if (phase !== "building") {
+			assertLinks(directory, pinned, phase === "legacy" ? LINKS : WITNESS_LEAVES);
+			// The previous process may have exited after the phase rename but
+			// before flushing the mailbox. Do not treat that as a completed barrier.
+			fs.fsyncSync(directory.fd);
+			syncMailbox(dir);
+			return;
+		}
+		assertLinks(directory, pinned, [SEED]);
+		const seed = path.join(directory.name, SEED);
+		for (const name of LINKS) ensureLink(directory, name, seed, pinned);
+		fs.fsyncSync(directory.fd);
+		assertLinks(directory, pinned, WITNESS_LEAVES);
+		assertLink(fs.lstatSync(source, STAT), pinned);
+		// The directory name is the durable phase. Losing a leaf of a sealed
+		// witness cannot turn it back into a partially constructed witness.
+		const sealed = witnessName(dir, nonce, "sealed");
+		if (fs.lstatSync(sealed, STAT)) throw unverified();
+		fs.renameSync(directory.name, sealed);
+		syncMailbox(dir);
+		checkPrivateName(sealed, directory.inode);
+	});
+	verifyKeepPosixWitness(dir, proof, held, true);
+}
+
+/** Check a completed witness only; optionally allow the original name to be parked. */
 export function verifyKeepPosixWitness(dir: string, proof: string, held: Held, requireOriginal: boolean): void {
-	withWitness(witnessPath(dir, proof), proof, held, (aliases, pinned, _fd, checkName) => {
-		for (const alias of aliases) assertLink(fs.lstatSync(alias, STAT), pinned);
+	withWitness(dir, proof, held, (directory, pinned, phase) => {
+		if (phase === "building") throw unverified();
+		assertLinks(directory, pinned, phase === "legacy" ? LINKS : WITNESS_LEAVES);
 		if (requireOriginal) assertLink(fs.lstatSync(original(dir, held), STAT), pinned);
-		checkName();
 	});
 }
 
-/** Called only once the journal removal is durable. Quarantine into a fresh
- * private directory before unlinking: a substituted name is not authority to
- * delete anything. An interrupted or unsafe cleanup can leave hidden debris;
- * it is never consulted as a receipt and explicit drop can retire it. */
-export function clearKeepPosixWitness(dir: string, proof: string, held: Held): void {
-	verifyKeepPosixWitness(dir, proof, held, false);
-	const quarantine = fs.mkdtempSync(path.join(dir, ".keep-posix-ack-"));
-	withDirectory(quarantine, (_root, _fd, checkQuarantine) => {
-		const quarantined = path.join(quarantine, "witness");
-		fs.renameSync(witnessPath(dir, proof), quarantined);
-		withWitness(quarantined, proof, held, (aliases, pinned, _fd, checkName) => {
-			for (const alias of aliases) assertLink(fs.lstatSync(alias, STAT), pinned);
-			for (const alias of aliases) {
-				checkName();
-				assertLink(fs.lstatSync(alias, STAT), pinned);
-				fs.unlinkSync(alias);
-			}
-			checkName();
-			// Never recursively remove an unrecognized entry.
-			fs.rmdirSync(quarantined);
-		});
-		checkQuarantine();
-		fs.rmdirSync(quarantine);
+/** Roll back a local reservation ONLY when its journal was never renamed. */
+export function rollbackKeepPosixWitness(dir: string, proof: string, held: Held): void {
+	const reservation = reservations.get(held);
+	if (reservation?.proof !== proof) throw unverified();
+	withWitness(dir, proof, held, (directory, pinned, phase) => {
+		if (phase === "legacy" || !sameInode(reservation.inode, directory.inode)) throw unverified();
+		quarantineWitness(dir, directory, pinned, WITNESS_LEAVES, true);
 	});
+	reservations.delete(held);
+	syncMailbox(dir);
+}
+
+/** Cleanup after the journal removal barrier; not part of acknowledging keep. */
+export function clearKeepPosixWitness(dir: string, proof: string, held: Held): void {
+	withWitness(dir, proof, held, (directory, pinned, phase) => {
+		if (phase === "building") throw unverified();
+		const names = phase === "legacy" ? LINKS : WITNESS_LEAVES;
+		assertLinks(directory, pinned, names);
+		quarantineWitness(dir, directory, pinned, names, false);
+	});
+	reservations.delete(held);
 }

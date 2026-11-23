@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { DropStorage, finishRecordBarrier, renameCacheEntry } from "./durable-storage.ts";
+import { assertDropRecoveryRoot, windowsDropRecoveryRoot, type DropRecoveryRoot } from "./lease.ts";
 import { WITNESS_PROOF } from "./windows-drop-history-witness.ts";
 
 const LEGACY_DROP = /^\.drop-([a-z0-9_-]+)\.([a-f0-9-]{36})$/;
@@ -35,6 +36,7 @@ export interface DropRecovery {
 	drained: string[];
 	/** A fixed proof name was observed; the lease owner must verify it. */
 	witness?: true;
+	root?: DropRecoveryRoot;
 }
 
 function keyDigest(key: string): string {
@@ -79,16 +81,23 @@ export async function* discoverDrops(
 	// including after the session directory itself was removed.
 	for await (const lease of directoryEntries(leaseParent)) {
 		if (!active()) return;
-		if (!lease.isDirectory() || !KEY.test(lease.name)) continue;
+		const windows = process.platform === "win32";
+		if ((!lease.isDirectory() && !(windows && lease.isSymbolicLink())) || !KEY.test(lease.name)) continue;
 		const key = lease.name;
-		const leaseDir = path.join(leaseParent, key);
 		const group: DropRecovery = { key, retired: legacy.get(key) ?? [], drained: [] };
-		for await (const entry of directoryEntries(leaseDir)) {
-			if (!active()) return;
-			if (process.platform === "win32" && entry.name.toLowerCase() === WITNESS_PROOF) group.witness = true;
-			const match = DRAINED.exec(entry.name);
-			if (match && NONCE.test(match[1])) group.drained.push(match[1]);
-		}
+		try {
+			if (windows) {
+				group.root = windowsDropRecoveryRoot(leaseParent, key);
+				if (!group.root) continue;
+			}
+			for await (const entry of directoryEntries(group.root?.physical ?? path.join(leaseParent, key))) {
+				if (!active()) return;
+				if (windows && entry.name.toLowerCase() === WITNESS_PROOF) group.witness = true;
+				const match = DRAINED.exec(entry.name);
+				if (match && NONCE.test(match[1])) group.drained.push(match[1]);
+			}
+			if (group.root) assertDropRecoveryRoot(group.root);
+		} catch { continue; /* A substituted or unreadable root grants no cleanup authority. */ }
 		const candidates = hashed.size ? hashed.get(keyDigest(key)) : undefined;
 		if (candidates) candidates.matches.push(group);
 		else if (group.retired.length || group.drained.length || group.witness) yield group;
@@ -119,12 +128,12 @@ function isAnchorName(name: string | Buffer): boolean {
 function readAnchor(file: string): Witness | undefined {
 	const stat = entry(file);
 	if (!stat) return undefined;
-	if (!stat.isFile() || stat.ino <= 0n) throw new Error(`Invalid subagent drop anchor: ${file}`);
+	if (!stat.isFile() || stat.ino === 0n) throw new Error(`Invalid subagent drop anchor: ${file}`);
 	const record: Anchor | null = JSON.parse(fs.readFileSync(file, "utf8"));
 	// V1 proofs cannot authorize deletion; their birthtime may actually be ctime.
 	if (record?.version !== 2 || typeof record.nonce !== "string" || !NONCE.test(record.nonce) ||
 		typeof record.dev !== "string" || !/^\d+$/.test(record.dev) ||
-		typeof record.ino !== "string" || !/^[1-9]\d*$/.test(record.ino)) {
+		typeof record.ino !== "string" || !/^-?[1-9]\d*$/.test(record.ino)) {
 		throw new Error(`Invalid subagent drop anchor: ${file}`);
 	}
 	return { stat, record };
@@ -154,7 +163,7 @@ function isAnchored(dir: string, proof: Witness): boolean {
 /** Establish a durable hard-link witness outside the directory before retiring it. */
 export async function prepareDrop(dir: string, leaseDir: string, storage: DropStorage): Promise<Drop> {
 	const root = entry(dir);
-	if (!root?.isDirectory() || root.ino <= 0n) throw new Error(`Cannot establish subagent drop identity: ${dir}`);
+	if (!root?.isDirectory() || root.ino === 0n) throw new Error(`Cannot establish subagent drop identity: ${dir}`);
 	const marker = path.join(dir, ANCHOR);
 	let anchor = readAnchor(marker);
 	const retry = anchor !== undefined;
