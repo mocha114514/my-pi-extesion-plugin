@@ -18,7 +18,7 @@ import type { RelayRosterRow } from "./roster-types.ts";
 import { formatLatestTurns, formatNodePage, formatTreeIndex } from "./tree.ts";
 import type { RelayUnreadPage, RelayUnreadPageOptions } from "./unread-events.ts";
 import { DEFAULT_UNREAD_LIMIT, formatUnreadPage, UNREAD_CURSOR, UNREAD_LIMIT } from "./unread-tool-page.ts";
-import type { RelayWorkerManager, WorkerSnapshot } from "./worker/index.ts";
+import type { RelayWorkerManager, WorkerLaunchOverrides, WorkerSnapshot } from "./worker/index.ts";
 import { COMPACT_COMMAND } from "./worker/manager-compact.ts";
 import { NAVIGATION_COMMAND, validateExpectedInstanceId, validateExpectedSessionId, validateNavigationRequest, type NavigationResult } from "./worker/navigation.ts";
 import { isReservedReleaseCommand } from "./worker/release-guard.ts";
@@ -28,6 +28,11 @@ import type { WorkerApprovalDelivery } from "./worker/approvals.ts";
 type ApprovalDeliverySource = { listApprovalDeliveries?(): WorkerApprovalDelivery[] };
 
 type RelayManageAction = "list" | "create" | "release" | "wake";
+
+export interface RelayLaunchOptions {
+	models: readonly string[];
+	thinkings: readonly string[];
+}
 
 export interface RelayToolsHost {
 	isActive(): boolean;
@@ -39,12 +44,20 @@ export interface RelayToolsHost {
 		requireCurrentFor?: string,
 	): Promise<T>;
 	recover(ctx: ExtensionContext, workerId: string, action: "restart" | "reset", signal?: AbortSignal): Promise<string>;
-	manage(ctx: ExtensionContext, action: RelayManageAction, workerId?: string, signal?: AbortSignal): Promise<{
+	manage(
+		ctx: ExtensionContext,
+		action: RelayManageAction,
+		workerId?: string,
+		signal?: AbortSignal,
+		launchOverrides?: WorkerLaunchOverrides,
+	): Promise<{
 		workers: RelayRosterRow[];
 		aliveCount: number;
 		limit: number;
 		workerId?: string;
 	}>;
+	/** Optional provider of configured candidate models and thinking levels from relay-mode.md. */
+	getLaunchOptions?(): RelayLaunchOptions;
 	// Scope both hooks to the foreground session and workerId, not a live process.
 	listUnreadPage?(ctx: ExtensionContext, workerId: string, options: RelayUnreadPageOptions): RelayUnreadPage | Promise<RelayUnreadPage>;
 	consumeUnread?(ctx: ExtensionContext, workerId: string, ids: readonly string[]): void | Promise<void>;
@@ -333,6 +346,91 @@ export interface RegisterRelayToolsOptions {
 	supportsToolExposure?: boolean;
 }
 
+/** Format configured candidate models and thinking levels for `relay_worker({ action: "list" })`. */
+function formatLaunchOptionsTables(options: RelayLaunchOptions): string[] {
+	const lines = [
+		'Launch options for action="create" (omit model/thinking to use defaults):',
+	];
+
+	if (options.models.length > 0) {
+		lines.push("Available models:");
+		options.models.forEach((entry, index) => {
+			lines.push(`  ${index + 1}. ${entry}${index === 0 ? " (default)" : ""}`);
+		});
+	} else {
+		lines.push("Available models: (not configured in relay-mode.md; inherits foreground model and cannot be overridden)");
+	}
+
+	if (options.thinkings.length > 0) {
+		lines.push("Available thinking levels:");
+		options.thinkings.forEach((entry, index) => {
+			lines.push(`  ${index + 1}. ${entry}${index === 0 ? " (default)" : ""}`);
+		});
+	} else {
+		lines.push("Available thinking levels: (not configured in relay-mode.md; inherits foreground thinking level and cannot be overridden)");
+	}
+
+	return lines;
+}
+
+/** Validate optional per-worker launch overrides against the lists configured in relay-mode.md. */
+function validateLaunchOverrides(
+	rawModel: unknown,
+	rawThinking: unknown,
+	options: RelayLaunchOptions,
+): WorkerLaunchOverrides | undefined {
+	let model: string | undefined;
+	if (rawModel !== undefined) {
+		const trimmed = typeof rawModel === "string" ? rawModel.trim() : "";
+		if (!trimmed) {
+			throw new Error("Parameter 'model' must be a non-empty string, or omit it to use the default launch model.");
+		}
+		if (options.models.length === 0) {
+			throw new Error(
+				"Cannot specify 'model': no models are configured in relay-mode.md (workers inherit the foreground model by default). Omit 'model' for default launch.",
+			);
+		}
+		if (!options.models.includes(trimmed)) {
+			throw new Error(
+				`Unsupported model '${trimmed}'. Allowed models: ${options.models.join(", ")}. Call relay_worker({ action: "list" }) to inspect available launch options.`,
+			);
+		}
+		model = trimmed;
+	}
+
+	let thinking: string | undefined;
+	if (rawThinking !== undefined) {
+		const trimmed = typeof rawThinking === "string" ? rawThinking.trim() : "";
+		if (!trimmed) {
+			throw new Error("Parameter 'thinking' must be a non-empty string, or omit it to use the default launch thinking level.");
+		}
+		if (options.thinkings.length === 0) {
+			throw new Error(
+				"Cannot specify 'thinking': no thinking levels are configured in relay-mode.md (workers inherit the foreground thinking level by default). Omit 'thinking' for default launch.",
+			);
+		}
+		if (!options.thinkings.includes(trimmed)) {
+			throw new Error(
+				`Unsupported thinking level '${trimmed}'. Allowed thinking levels: ${options.thinkings.join(", ")}. Call relay_worker({ action: "list" }) to inspect available launch options.`,
+			);
+		}
+		thinking = trimmed;
+	}
+
+	if (!model && !thinking) return undefined;
+	return {
+		...(model ? { model } : {}),
+		...(thinking ? { thinking } : {}),
+	};
+}
+
+function formatCreatePreview(model: unknown, thinking: unknown): string {
+	const parts: string[] = [];
+	if (typeof model === "string" && model.trim()) parts.push(`model=${model.trim()}`);
+	if (typeof thinking === "string" && thinking.trim()) parts.push(`thinking=${thinking.trim()}`);
+	return parts.join(" ");
+}
+
 export function registerRelayTools(
 	pi: ExtensionAPI,
 	host: RelayToolsHost,
@@ -373,12 +471,13 @@ export function registerRelayTools(
 		name: "relay_worker",
 		label: "Relay Worker",
 		description:
-			"List relay workers, their statuses, and the live count versus the process limit. Create a worker with a fresh session, " +
+			"List relay workers, their statuses, the live count versus the process limit, and configured launch options. Create a worker with a fresh session " +
+			"(omit model/thinking for default launch; pass values from the configured lists shown by action='list' only when the user requests custom settings), " +
 			"release an idle worker to stop its process and archive its saved session, or wake an archived worker with the same workerId and saved history. " +
 			"Release requires at least one live worker to remain and is blocked by pending approvals or unsettled approval submissions. " +
 			"Release is not deletion; wake does not replay interrupted work. Release and wake require an exact workerId. " +
 			"For a crashed worker use relay_control with action='restart'; wake is for released workers.",
-		promptSnippet: "list relay workers and their IDs, create a worker, or release and wake an archived worker",
+		promptSnippet: "list relay workers/launch options, create a worker, or release and wake an archived worker",
 		parameters: Type.Object({
 			action: Type.Union([
 				Type.Literal("list"),
@@ -388,6 +487,14 @@ export function registerRelayTools(
 			]),
 			workerId: Type.Optional(Type.String({
 				description: "Exact workerId from the roster; required for release/wake and omitted for list/create.",
+				minLength: 1,
+			})),
+			model: Type.Optional(Type.String({
+				description: "Optional model override for action='create' only; omit for default launch. Must be one of the models shown by action='list'.",
+				minLength: 1,
+			})),
+			thinking: Type.Optional(Type.String({
+				description: "Optional thinking level override for action='create' only; omit for default launch. Must be one of the thinking levels shown by action='list'.",
 				minLength: 1,
 			})),
 		}, { additionalProperties: false }),
@@ -400,12 +507,39 @@ export function registerRelayTools(
 			} else if (params.workerId !== undefined) {
 				throw new Error(`Action '${action}' does not accept workerId.`);
 			}
+
+			let launchOverrides: WorkerLaunchOverrides | undefined;
+			if (params.model !== undefined || params.thinking !== undefined) {
+				if (action !== "create") {
+					throw new Error(`Action '${action}' does not accept model or thinking.`);
+				}
+				const options = host.getLaunchOptions?.() ?? { models: [], thinkings: [] };
+				launchOverrides = validateLaunchOverrides(params.model, params.thinking, options);
+			}
+
 			if (signal?.aborted) throw new Error("Operation aborted before dispatch.");
 
-			const result = await host.manage(context, action, target, signal);
+			const result = launchOverrides
+				? await host.manage(context, action, target, signal, launchOverrides)
+				: await host.manage(context, action, target, signal);
 			const workers = result.workers.map(compactRosterRow);
 			const capacity = `Live workers: ${result.aliveCount}/${result.limit} (process limit).`;
-			const details = { action, workers, aliveCount: result.aliveCount, limit: result.limit };
+			const launchOptions = action === "list" && host.getLaunchOptions
+				? host.getLaunchOptions()
+				: undefined;
+			const details = {
+				action,
+				workers,
+				aliveCount: result.aliveCount,
+				limit: result.limit,
+				...(launchOptions ? {
+					launchOptions: {
+						models: [...launchOptions.models],
+						thinkings: [...launchOptions.thinkings],
+					},
+				} : {}),
+				...(launchOverrides ? { launchOverrides } : {}),
+			};
 			const workerId = action === "list" ? undefined : result.workerId ?? target;
 			if (!workerId) {
 				const lines = [capacity];
@@ -417,18 +551,33 @@ export function registerRelayTools(
 						return `${worker.workerId}: ${formatRosterState(worker)}${guidance ? `. ${guidance}` : ""}`;
 					})
 					: ["No workers in the roster."]));
+				if (launchOptions) {
+					lines.push("", ...formatLaunchOptionsTables(launchOptions));
+				}
 				return { content: [{ type: "text" as const, text: lines.join("\n") }], details };
 			}
 
 			const row = result.workers.find((worker) => worker.workerId === workerId);
 			const lines = [`Action: ${action}`, `Roster state: ${row ? formatRosterState(compactRosterRow(row)) : "not reported"}`, capacity];
+			if (launchOverrides) {
+				const parts: string[] = [];
+				if (launchOverrides.model) parts.push(`model=${launchOverrides.model}`);
+				if (launchOverrides.thinking) parts.push(`thinking=${launchOverrides.thinking}`);
+				lines.push(`Launch overrides: ${parts.join(", ")}`);
+			}
 			const guidance = row && rosterGuidance(row);
 			if (guidance) lines.push(guidance);
 			return workerResult(workerId, lines.join("\n"), details);
 		},
 
 		renderCall(args, theme) {
-			return renderRelayCall("relay_worker", args.action ?? "action", args.workerId, theme);
+			return renderRelayCall(
+				"relay_worker",
+				args.action ?? "action",
+				args.workerId,
+				theme,
+				args.action === "create" ? formatCreatePreview(args.model, args.thinking) : "",
+			);
 		},
 	});
 

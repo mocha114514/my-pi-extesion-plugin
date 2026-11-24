@@ -433,3 +433,39 @@ test("retirement immediately rejects queued work, suppresses callbacks, and reta
 	assert.equal(observed.length, notifications);
 	assert.deepEqual(roster.managers(), [manager]);
 });
+
+test("create forwards per-worker launch overrides to the factory and rejects overrides on other actions", async () => {
+	const ids = ["w1"];
+	let sequence = 1;
+	const seen: Array<{ id: string; overrides?: { model?: string; thinking?: string } }> = [];
+	const roster = new RelayRoster(
+		{
+			ids: () => [...ids],
+			allocate: () => {
+				const id = `w${++sequence}`;
+				ids.push(id);
+				return id;
+			},
+		},
+		(id, overrides) => {
+			seen.push({ id, overrides });
+			return new FakeManager(id) as unknown as RelayWorkerManager;
+		},
+		() => {},
+	);
+
+	await roster.restore();
+	await roster.manage("create", undefined, undefined, { model: "provider/custom", thinking: "low" });
+	assert.deepEqual(seen, [
+		{ id: "w1", overrides: undefined },
+		{ id: "w2", overrides: { model: "provider/custom", thinking: "low" } },
+	]);
+	await assert.rejects(
+		roster.manage("wake", "w1", undefined, { model: "provider/custom" }),
+		/Action 'wake' does not accept launch overrides/,
+	);
+	await assert.rejects(
+		roster.manage("list", undefined, undefined, { thinking: "low" }),
+		/Action 'list' does not accept launch overrides/,
+	);
+});

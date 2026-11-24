@@ -50,18 +50,19 @@ export function loadWorkerMeta(options: SlotMetaOptions): { meta: WorkerMeta; re
 			const savedCwd = typeof parsed.cwd === "string" ? parsed.cwd : options.cwd;
 			// Follow foreground cwd if Pi resumed into a replacement directory after the old one vanished.
 			const effectiveCwd = savedCwd !== options.cwd ? options.cwd : savedCwd;
+			const launchDefaults = readLaunchDefaults(parsed.launchDefaults, {
+				...(parsed.model ? { model: parsed.model } : options.creationDefaults),
+				thinking: parsed.thinking ?? options.creationDefaults.thinking,
+			});
 			const meta: WorkerMeta = {
 				sessionId: parsed.sessionId,
-				launchDefaults: readLaunchDefaults(parsed.launchDefaults, {
-					...(parsed.model ? { model: parsed.model } : options.creationDefaults),
-					thinking: parsed.thinking ?? options.creationDefaults.thinking,
-				}),
+				launchDefaults,
 				sessionFile: savedFile,
 				pinFormat: parsed.pinFormat,
 				cwd: effectiveCwd,
 				mainSessionFile: parsedMainFile ?? options.mainSessionFile,
-				model: options.config.model ?? parsed.model ?? options.inheritModel,
-				thinking: options.config.thinking ?? parsed.thinking ?? options.inheritThinking,
+				model: launchDefaults.modelOverride ?? options.config.model ?? parsed.model ?? options.inheritModel,
+				thinking: launchDefaults.thinkingOverride ?? options.config.thinking ?? parsed.thinking ?? options.inheritThinking,
 				createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : Date.now(),
 				updatedAt: Date.now(),
 				lastError: typeof parsed.lastError === "string" ? parsed.lastError : undefined,
@@ -81,8 +82,8 @@ export function loadWorkerMeta(options: SlotMetaOptions): { meta: WorkerMeta; re
 			launchDefaults: options.creationDefaults,
 			cwd: options.cwd,
 			mainSessionFile: conflict ? undefined : options.mainSessionFile,
-			model: options.config.model ?? options.inheritModel,
-			thinking: options.config.thinking ?? options.inheritThinking,
+			model: options.creationDefaults.modelOverride ?? options.config.model ?? options.inheritModel,
+			thinking: options.creationDefaults.thinkingOverride ?? options.config.thinking ?? options.inheritThinking,
 			createdAt: Date.now(),
 			updatedAt: Date.now(),
 		};
@@ -93,8 +94,8 @@ export function loadWorkerMeta(options: SlotMetaOptions): { meta: WorkerMeta; re
 		launchDefaults: options.creationDefaults,
 		cwd: options.cwd,
 		mainSessionFile: options.mainSessionFile,
-		model: options.config.model ?? options.inheritModel,
-		thinking: options.config.thinking ?? options.inheritThinking,
+		model: options.creationDefaults.modelOverride ?? options.config.model ?? options.inheritModel,
+		thinking: options.creationDefaults.thinkingOverride ?? options.config.thinking ?? options.inheritThinking,
 		createdAt: Date.now(),
 		updatedAt: Date.now(),
 	};

@@ -2,6 +2,12 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { RelayConfig } from "../config.ts";
 import { THINKING_SUFFIXES, type LaunchModelIdentity, type ModelDescriptor } from "./types.ts";
 
+/** Explicit per-worker launch overrides selected when creating a worker. */
+export interface WorkerLaunchOverrides {
+	model?: string;
+	thinking?: string;
+}
+
 /** Immutable slot defaults, not the worker's last observed settings. */
 export interface LaunchDefaults {
 	/** Raw reference kept for slots predating structured model identities. */
@@ -9,14 +15,29 @@ export interface LaunchDefaults {
 	provider?: string;
 	modelId?: string;
 	thinking?: string;
+	/** Per-worker model override pinned at creation; takes precedence over config.model. */
+	modelOverride?: string;
+	/** Per-worker thinking override pinned at creation; takes precedence over config.thinking. */
+	thinkingOverride?: string;
 }
 
 function nonempty(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
-export function createLaunchDefaults(model?: string, provider?: string, modelId?: string, thinking?: string): LaunchDefaults {
-	return provider && modelId ? { provider, modelId, thinking } : { model, thinking };
+export function createLaunchDefaults(
+	model?: string,
+	provider?: string,
+	modelId?: string,
+	thinking?: string,
+	overrides?: WorkerLaunchOverrides,
+): LaunchDefaults {
+	const modelOverride = nonempty(overrides?.model);
+	const thinkingOverride = nonempty(overrides?.thinking);
+	const base: LaunchDefaults = provider && modelId ? { provider, modelId, thinking } : { model, thinking };
+	if (modelOverride) base.modelOverride = modelOverride;
+	if (thinkingOverride) base.thinkingOverride = thinkingOverride;
+	return base;
 }
 
 export function readLaunchDefaults(raw: unknown, fallback: LaunchDefaults): LaunchDefaults {
@@ -26,9 +47,14 @@ export function readLaunchDefaults(raw: unknown, fallback: LaunchDefaults): Laun
 	const provider = nonempty(saved.provider);
 	const modelId = nonempty(saved.modelId);
 	const thinking = nonempty(saved.thinking);
+	const modelOverride = nonempty(saved.modelOverride);
+	const thinkingOverride = nonempty(saved.thinkingOverride);
 	// A saved record with an empty selection must not adopt today's foreground
 	// selection on wake. Only missing legacy records use the fallback.
-	return createLaunchDefaults(model, provider, modelId, thinking);
+	return createLaunchDefaults(model, provider, modelId, thinking, {
+		model: modelOverride,
+		thinking: thinkingOverride,
+	});
 }
 
 export function splitThinkingSuffix(spec: string): { base: string; suffix?: string } {
@@ -53,7 +79,9 @@ export function selectWorkerLaunchSettings(
 	defaults: LaunchDefaults,
 	catalog: readonly ModelDescriptor[] = [],
 ) {
-	const override = nonempty(config.model);
+	// Per-worker creation overrides stay pinned for the lifetime of the slot;
+	// otherwise fall back to the default config entry (first configured item), then foreground defaults.
+	const override = nonempty(defaults.modelOverride) ?? nonempty(config.model);
 	const raw = override ?? (defaults.provider && defaults.modelId ? undefined : nonempty(defaults.model));
 	let target: LaunchModelTarget | undefined;
 	let catalogMatch: ModelDescriptor | undefined;
@@ -77,13 +105,14 @@ export function selectWorkerLaunchSettings(
 			modelId: defaults.modelId,
 		};
 	}
+	const explicitThinking = nonempty(defaults.thinkingOverride) ?? nonempty(config.thinking);
 	return {
 		target,
 		catalogMatch,
-		thinking: config.thinking ?? suffix ?? defaults.thinking,
+		thinking: explicitThinking ?? suffix ?? defaults.thinking,
 		// When the raw reference may carry a suffix, let Pi interpret it. An
 		// implicit --thinking would override it and can change custom ID parsing.
-		thinkingArg: config.thinking ?? (suffix === undefined ? defaults.thinking : undefined),
+		thinkingArg: explicitThinking ?? (suffix === undefined ? defaults.thinking : undefined),
 	};
 }
 

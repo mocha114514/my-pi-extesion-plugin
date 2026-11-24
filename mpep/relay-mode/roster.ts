@@ -1,4 +1,5 @@
 import type { RelayRosterRow } from "./roster-types.ts";
+import type { WorkerLaunchOverrides } from "./worker/launch-settings.ts";
 import type { RelayWorkerManager } from "./worker/manager.ts";
 import type { WorkerSnapshot } from "./worker/types.ts";
 
@@ -42,13 +43,13 @@ export class RelayRoster {
 	private retired = false;
 	private readonly ids: Set<string>;
 	private readonly store: SlotStorage;
-	private factory: (id: string) => RelayWorkerManager;
+	private factory: (id: string, launchOverrides?: WorkerLaunchOverrides) => RelayWorkerManager;
 	private readonly changed: () => void;
 	private verifyManagerProtocol: boolean;
 
 	constructor(
 		store: SlotStorage,
-		factory: (id: string) => RelayWorkerManager,
+		factory: (id: string, launchOverrides?: WorkerLaunchOverrides) => RelayWorkerManager,
 		changed: () => void,
 		verifyManagerProtocol = false,
 	) {
@@ -61,7 +62,7 @@ export class RelayRoster {
 	}
 
 	/** A retained roster can contain managers created by different code generations. */
-	static adopt(roster: RelayRoster, factory: (id: string) => RelayWorkerManager): void {
+	static adopt(roster: RelayRoster, factory: (id: string, launchOverrides?: WorkerLaunchOverrides) => RelayWorkerManager): void {
 		Object.setPrototypeOf(roster, RelayRoster.prototype);
 		roster.factory = factory;
 		roster.verifyManagerProtocol = true;
@@ -109,16 +110,25 @@ export class RelayRoster {
 		// whose startup or shutdown was in progress when the roster retired.
 	}
 
-	async manage(action: RosterAction, workerId?: string, signal?: AbortSignal): Promise<RosterResult> {
+	async manage(
+		action: RosterAction,
+		workerId?: string,
+		signal?: AbortSignal,
+		launchOverrides?: WorkerLaunchOverrides,
+	): Promise<RosterResult> {
 		this.assertActive();
 		signal?.throwIfAborted();
+		const hasOverrides = Boolean(launchOverrides?.model !== undefined || launchOverrides?.thinking !== undefined);
+		if (action !== "create" && hasOverrides) {
+			throw new Error(`Action '${action}' does not accept launch overrides.`);
+		}
 		if (action === "list" || action === "create") {
 			if (workerId !== undefined) throw new Error(`Action '${action}' does not accept workerId.`);
 			if (action === "list") return this.result();
 			return this.mutate(async () => {
 				this.assertCapacity();
 				const id = this.allocate();
-				await this.start(id, (manager) => manager.startReady(signal));
+				await this.start(id, (manager) => manager.startReady(signal), launchOverrides);
 				return this.result(id);
 			}, signal);
 		}
@@ -355,7 +365,11 @@ export class RelayRoster {
 		}
 	}
 
-	private async start<T>(id: string, operation: (manager: RelayWorkerManager) => Promise<T>): Promise<T> {
+	private async start<T>(
+		id: string,
+		operation: (manager: RelayWorkerManager) => Promise<T>,
+		launchOverrides?: WorkerLaunchOverrides,
+	): Promise<T> {
 		const prior = this.entries.get(id);
 		if (prior?.manager || prior?.transition) {
 			const reason = prior.failedStart ? "is still cleaning up after a failed start" : "already has a manager";
@@ -365,7 +379,7 @@ export class RelayRoster {
 		const entry: WorkerEntry = { transition: "starting", leases: 0 };
 		this.entries.set(id, entry);
 		try {
-			entry.manager = this.factory(id);
+			entry.manager = this.factory(id, launchOverrides);
 			if (this.verifyManagerProtocol) this.checkManagerProtocol(entry);
 			this.notify();
 			this.assertActive();

@@ -22,4 +22,5 @@ export {
 } from "./cli.ts";
 export { recoverStaleRebaseBackups } from "./session-files.ts";
 export { cleanupPreservedEphemeralWorkerDir } from "./disposal.ts";
+export type { WorkerLaunchOverrides } from "./launch-settings.ts";
 export { RelayWorkerManager } from "./manager.ts";

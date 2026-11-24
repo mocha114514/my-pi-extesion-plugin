@@ -19,8 +19,14 @@ export const DEFAULT_REMIND_INTERVAL_PERCENT = 25;
 export const DEFAULT_STALL_TIMEOUT_SECONDS = 600;
 
 export interface RelayConfig {
+	/** Default worker launch model (first entry of `models`, if configured). */
 	model?: string;
+	/** Ordered, deduplicated candidate models configured in relay-mode.md. */
+	models?: string[];
+	/** Default worker launch thinking level (first entry of `thinkings`, if configured). */
 	thinking?: string;
+	/** Ordered, deduplicated candidate thinking levels configured in relay-mode.md. */
+	thinkings?: string[];
 	remindIntervalPercent: number;
 	stallTimeoutSeconds: number;
 	relayPrompt: string;
@@ -37,7 +43,15 @@ interface RawFrontmatter extends Record<string, unknown> {
 }
 
 const DEFAULT_ZH_TEMPLATE = `---
-# 可选：指定后台执行员工使用的模型与思考强度；留空则自动继承当前前台会话设置
+# 可选：指定后台执行员工使用的模型与思考强度；支持单个值或 YAML 列表（排在第一项的为默认启动值；留空则自动继承当前前台会话设置）
+# 示例：
+# model:
+#   - provider/model-a
+#   - provider/model-b
+# thinking:
+#   - high
+#   - medium
+#   - low
 model:
 thinking:
 # 每隔多少百分比的有效压缩窗口注入一次 <relay-mode-remind>（1~100；填 0 关闭周期提醒）
@@ -74,8 +88,8 @@ stall_timeout_seconds: 600
 
 1. **\`relay_worker\`（管理员工名册与进程生命周期）**
    - \`action\`：
-     - \`"list"\`：查看当前会话所有员工（含 \`workerId\`、运行/休眠状态、当前存活数与上限）。
-     - \`"create"\`：创建一个全新员工并启动其进程，自动分配新的 \`workerId\`（受“最多同时存活 6 个”限制）。
+     - \`"list"\`：查看当前会话所有员工（含 \`workerId\`、运行/休眠状态、当前存活数与上限），同时展示 \`relay-mode.md\` 中配置的可选 \`model\` 列表与 \`thinking\` 档位列表（首项为默认启动项）。
+     - \`"create"\`：创建一个全新员工并启动其进程，自动分配新的 \`workerId\`（受“最多同时存活 6 个”限制）。**正常情况下请省略 \`model\` 与 \`thinking\` 参数，直接按默认配置拉起**；仅当用户明确要求定制新员工的模型或思考强度时，先调用 \`relay_worker({ action: "list" })\` 查看可选列表，再传入列表中的对应项（禁止传入列表之外的值；配置中留空的字段不可传参）。员工创建后其定制参数会被持久记住。
      - \`"release"\`：仅停止并释放指定 \`workerId\` 的后台进程，**完整保留其会话历史档案**以便日后按需唤醒（受“至少保留 1 个存活员工”限制，且有待处理删除审批时不可直接释放）。
      - \`"wake"\`：重新拉起处于已释放或未启动状态的历史 \`workerId\` 并恢复其原有会话档案（受“最多同时存活 6 个”限制）。
 
@@ -123,7 +137,16 @@ stall_timeout_seconds: 600
 `;
 
 const DEFAULT_EN_TEMPLATE = `---
-# Optional: override the background worker's model and thinking level; leave empty to inherit from the foreground session.
+# Optional: override the background worker's model and thinking level.
+# Accepts a single value or a YAML list (the first entry is the default launch setting; leave empty to inherit from the foreground session).
+# Example:
+# model:
+#   - provider/model-a
+#   - provider/model-b
+# thinking:
+#   - high
+#   - medium
+#   - low
 model:
 thinking:
 # Inject <relay-mode-remind> every N% of the effective compaction window (1-100; 0 disables).
@@ -160,8 +183,8 @@ Collaborate with your background workers using these 5 tools; except for \`relay
 
 1. **\`relay_worker\` (Manage worker roster and process lifecycle)**
    - \`action\`:
-     - \`"list"\`: Show all workers in the session roster (\`workerId\`, live/released state, current alive count and limit).
-     - \`"create"\`: Spawn a new worker process with an auto-assigned \`workerId\` (subject to the max 6 alive limit).
+     - \`"list"\`: Show all workers in the session roster (\`workerId\`, live/released state, current alive count and limit), along with the configured candidate \`model\` and \`thinking\` lists from \`relay-mode.md\` (the first entry is the default).
+     - \`"create"\`: Spawn a new worker process with an auto-assigned \`workerId\` (subject to the max 6 alive limit). **By default, omit \`model\` and \`thinking\` so the worker launches with the default configuration.** Only when the user explicitly requests a specific model or thinking level, inspect available options via \`relay_worker({ action: "list" })\` first and pass values from those lists (values outside the configured lists or for unconfigured fields are rejected). Custom parameters chosen at creation are persisted for that worker.
      - \`"release"\`: Stop and release the process of the specified \`workerId\` while **preserving its session archive on disk** for future wake-up (subject to keeping at least 1 alive worker; cannot release while a deletion approval is pending).
      - \`"wake"\`: Restart and resume a previously released or dormant \`workerId\` from its preserved session archive (subject to the max 6 alive limit).
 
@@ -314,6 +337,69 @@ function stripFrontmatterFallback(raw: string): string {
 	return match ? (match[1] ?? "") : withoutBom;
 }
 
+function appendWarning(current: string | undefined, next: string | undefined): string | undefined {
+	if (!next) return current;
+	return current ? `${current}; ${next}` : next;
+}
+
+/**
+ * Parse a frontmatter field that accepts either a single string or a YAML list of strings.
+ * Preserves declaration order, trims whitespace, deduplicates entries, and reports invalid items.
+ */
+function parseStringOptionList(
+	raw: unknown,
+	fieldName: "model" | "thinking",
+	filePath: string,
+	validate?: (value: string) => boolean,
+): { values: string[]; warning?: string } {
+	if (raw === undefined || raw === null || raw === "") {
+		return { values: [] };
+	}
+
+	const items = Array.isArray(raw) ? raw : [raw];
+	const values: string[] = [];
+	const seen = new Set<string>();
+	const invalid: string[] = [];
+	let hasNonString = false;
+
+	for (const item of items) {
+		if (item === undefined || item === null) continue;
+		if (typeof item !== "string") {
+			hasNonString = true;
+			continue;
+		}
+		const trimmed = item.trim();
+		if (!trimmed) continue;
+		if (validate && !validate(trimmed)) {
+			if (!invalid.includes(trimmed)) invalid.push(trimmed);
+			continue;
+		}
+		if (!seen.has(trimmed)) {
+			seen.add(trimmed);
+			values.push(trimmed);
+		}
+	}
+
+	let warning: string | undefined;
+	if (invalid.length > 0) {
+		const quoted = invalid.map((entry) => `"${entry}"`).join(", ");
+		const suffix = values.length > 0
+			? "ignoring unsupported entries."
+			: "inheriting foreground setting.";
+		warning = appendWarning(
+			warning,
+			`Unsupported ${fieldName} ${invalid.length === 1 ? "level" : "levels"} ${quoted} in ${filePath}; ${suffix}`,
+		);
+	}
+	if (hasNonString) {
+		warning = appendWarning(
+			warning,
+			`Ignored non-string ${fieldName} entry in ${filePath}.`,
+		);
+	}
+	return { values, warning };
+}
+
 export function parseRelayConfigText(raw: string, filePath: string, initialWarning?: string): RelayConfig {
 	let warning = initialWarning;
 	let frontmatter: RawFrontmatter = {};
@@ -328,14 +414,21 @@ export function parseRelayConfigText(raw: string, filePath: string, initialWarni
 		body = stripFrontmatterFallback(raw);
 	}
 
-	const model = typeof frontmatter.model === "string" && frontmatter.model.trim()
-		? frontmatter.model.trim()
-		: undefined;
-	const thinkingRaw = typeof frontmatter.thinking === "string" ? frontmatter.thinking.trim() : "";
-	const thinking = THINKING_LEVELS.has(thinkingRaw) ? thinkingRaw : undefined;
-	if (thinkingRaw && !thinking) {
-		warning = warning ?? `Unsupported thinking level "${thinkingRaw}" in ${filePath}; inheriting foreground setting.`;
-	}
+	const parsedModels = parseStringOptionList(frontmatter.model, "model", filePath);
+	warning = appendWarning(warning, parsedModels.warning);
+
+	const parsedThinkings = parseStringOptionList(
+		frontmatter.thinking,
+		"thinking",
+		filePath,
+		(value) => THINKING_LEVELS.has(value),
+	);
+	warning = appendWarning(warning, parsedThinkings.warning);
+
+	const models = parsedModels.values;
+	const thinkings = parsedThinkings.values;
+	const model = models[0];
+	const thinking = thinkings[0];
 
 	const remindIntervalPercent = parseBoundedNumber(
 		frontmatter.remind_interval_percent,
@@ -355,7 +448,9 @@ export function parseRelayConfigText(raw: string, filePath: string, initialWarni
 
 	return {
 		model,
+		models,
 		thinking,
+		thinkings,
 		remindIntervalPercent,
 		stallTimeoutSeconds,
 		relayPrompt,

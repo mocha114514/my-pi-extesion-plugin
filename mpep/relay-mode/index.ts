@@ -52,6 +52,7 @@ import {
 	RELAY_WORKER_ENV,
 	RelayWorkerManager,
 	type RelayWorkerHooks,
+	type WorkerLaunchOverrides,
 } from "./worker/index.ts";
 import { recordEphemeralRosterCleanupOnExit, recoverEphemeralRosterCleanup } from "./worker/disposal.ts";
 import { registerWorkerNavigation } from "./worker/navigation.ts";
@@ -557,7 +558,12 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 		useWorker: (ctx, id, operation, proof) => sessionFleet(ctx).roster.useWorker(id, operation, proof),
 		recover: (ctx, id, action, signal) => sessionFleet(ctx).roster.recover(id, action, signal),
 		getRow: (ctx, id) => sessionFleet(ctx).roster.row(id),
-		manage: (ctx, action, id, signal) => sessionFleet(ctx).roster.manage(action, id, signal),
+		manage: (ctx, action, id, signal, launchOverrides) =>
+			sessionFleet(ctx).roster.manage(action, id, signal, launchOverrides),
+		getLaunchOptions: () => ({
+			models: currentConfig?.models ?? [],
+			thinkings: currentConfig?.thinkings ?? [],
+		}),
 		listUnreadPage: (ctx, id, options) => sessionFleet(ctx).listUnreadPage(id, options),
 		consumeUnread: (ctx, id, ids) => sessionFleet(ctx).consumeUnread(id, ids),
 	};
@@ -792,13 +798,14 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 			const verifyApiKeyForProvider = (provider: string, apiKey: string) =>
 				verifyForegroundApiKey(liveContext().modelRegistry, provider, apiKey);
 			const binding = {
-				make: (id: string, hooks: RelayWorkerHooks) => {
+				make: (id: string, hooks: RelayWorkerHooks, launchOverrides?: WorkerLaunchOverrides) => {
 					const live = liveContext();
 					const launch = sampleForegroundLaunch(live, pi);
 					return Object.assign(new RelayWorkerManager(
 						sessionId, storageKey, live.cwd, LAUNCH_CWD, config, launch.model,
 						launch.thinking, getProjectTrusted(live), ephemeral, hooks, launch.provider,
 						launch.modelId, launch.catalog, verifyApiKeyForProvider, legacyWindowsKey, sessionFile, id,
+						launchOverrides,
 					), { [TREE_INSTANCE_PROTOCOL]: true });
 				},
 				refresh: (manager: RelayWorkerManager) => refreshFleetWorker(

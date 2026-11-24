@@ -313,6 +313,49 @@ test("new slots sample current settings; retained and archived slots keep struct
 		archived.rebindRuntime(update, catalog, false, verifier("archive"));
 		await archived.control("restart");
 		assert.deepEqual(observed(archived), initial);
+
+		// A worker created with explicit launch overrides keeps those overrides
+		// across config changes, restart, archive wake, and reset.
+		const customId = store.allocate();
+		const configured: RelayConfig = {
+			...config,
+			model: "example/nested/vendor/first:high",
+			models: ["example/nested/vendor/first:high", "other/nested/second"],
+			thinking: "high",
+			thinkings: ["high", "medium", "low"],
+		};
+		const launch = sampleForegroundLaunch(ctx, pi);
+		const custom = new RelayWorkerManager(
+			"fg", "worker-settings", dir, dir, configured,
+			launch.model, launch.thinking, false, false, { onWakeup() {}, onStateChange() {} },
+			launch.provider, launch.modelId, launch.catalog, verifier("custom"), undefined, undefined, customId,
+			{ model: "other/nested/second", thinking: "low" },
+		);
+		cleanups.push(() => custom.disposeAsync());
+		await custom.startReady();
+		const expectedCustom = { ...secondSelection, provider: null, thinking: "low" };
+		assert.deepEqual(observed(custom), expectedCustom);
+		const customMeta = JSON.parse(readFileSync(join(custom.dir, "meta.json"), "utf8"));
+		assert.equal(customMeta.launchDefaults.modelOverride, "other/nested/second");
+		assert.equal(customMeta.launchDefaults.thinkingOverride, "low");
+
+		// Changing the global default config does not revert pinned creation overrides.
+		custom.rebindRuntime({ ...configured, model: "example/nested/vendor/first:high", thinking: "xhigh" }, catalog, false, verifier("custom"));
+		await custom.control("restart");
+		assert.deepEqual(observed(custom), expectedCustom);
+		await custom.control("reset");
+		assert.deepEqual(observed(custom), expectedCustom);
+		await custom.disposeAsync();
+
+		// Waking the archived worker without passing creation overrides restores its persisted overrides.
+		const woken = new RelayWorkerManager(
+			"fg", "worker-settings", dir, dir, configured,
+			launch.model, launch.thinking, false, false, { onWakeup() {}, onStateChange() {} },
+			launch.provider, launch.modelId, launch.catalog, verifier("woken"), undefined, undefined, customId,
+		);
+		cleanups.push(() => woken.disposeAsync());
+		await woken.startReady();
+		assert.deepEqual(observed(woken), expectedCustom);
 	} finally {
 		try { for (const cleanup of cleanups.reverse()) await cleanup(); }
 		finally {
@@ -323,4 +366,27 @@ test("new slots sample current settings; retained and archived slots keep struct
 			rmSync(dir, { recursive: true, force: true });
 		}
 	}
+});
+
+test("per-worker launch overrides take precedence over global config defaults and survive serialization", () => {
+	const pinned = createLaunchDefaults(undefined, "example/nested", "vendor/first:high", "low", {
+		model: "other/nested/second",
+		thinking: "medium",
+	});
+	const reloaded = readLaunchDefaults(JSON.parse(JSON.stringify(pinned)), defaults);
+	assert.deepEqual(reloaded, pinned);
+
+	const globalConfig = { model: "example/nested/vendor/first:high", thinking: "high" };
+	assert.deepEqual(resolveLaunchSettings(globalConfig, reloaded, catalog), {
+		model: "other/nested/second",
+		provider: "other",
+		modelId: "nested/second",
+		thinking: "medium",
+	});
+	const partialOverride = createLaunchDefaults(undefined, "example/nested", "vendor/first:high", "low", {
+		thinking: "minimal",
+	});
+	assert.equal("modelOverride" in partialOverride, false);
+	assert.deepEqual(selectWorkerLaunchSettings(globalConfig, partialOverride, catalog).thinkingArg, "minimal");
+	assert.equal(selectWorkerLaunchSettings(globalConfig, partialOverride, catalog).target?.model, "example/nested/vendor/first:high");
 });

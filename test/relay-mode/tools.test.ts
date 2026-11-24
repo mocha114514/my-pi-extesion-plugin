@@ -45,6 +45,7 @@ function fixture(options: {
 	rows?: RelayRosterRow[];
 	workers?: Record<string, WorkerStub>;
 	manage?: RelayToolsHost["manage"];
+	getLaunchOptions?: RelayToolsHost["getLaunchOptions"];
 	getRow?: RelayToolsHost["getRow"];
 	useWorker?: RelayToolsHost["useWorker"];
 	recover?: RelayToolsHost["recover"];
@@ -93,6 +94,7 @@ function fixture(options: {
 		},
 		listUnreadPage: options.listUnreadPage,
 		consumeUnread: options.consumeUnread,
+		getLaunchOptions: options.getLaunchOptions,
 		manage: options.manage ?? (async (context, action) => {
 			assert.equal(context, ctx);
 			assert.equal(action, "list");
@@ -694,4 +696,87 @@ test("rejects missing IDs and attributes lookup, validation, inactive and cancel
 	const inactive = fixture({ active: false });
 	await assert.rejects(inactive.execute("relay_status", { workerId: "w1" }), /relay_status \[worker w1\].*only active in interactive TUI/);
 	assert.deepEqual(inactive.lookups, []);
+});
+
+test("relay_worker list displays configured launch option tables and create validates per-worker overrides", async () => {
+	const rows: RelayRosterRow[] = [{ workerId: "w1", state: "live", snapshot: snapshot("idle") }];
+	const received: Array<{ action: string; overrides?: { model?: string; thinking?: string } }> = [];
+	const options = {
+		models: ["provider/default-model", "provider/fast-model"],
+		thinkings: ["high", "medium", "low"],
+	};
+	const { execute } = fixture({
+		rows,
+		getLaunchOptions: () => options,
+		manage: async (_context, action, workerId, _signal, launchOverrides) => {
+			received.push({ action, overrides: launchOverrides });
+			if (action === "create") {
+				rows.push({ workerId: `w${rows.length + 1}`, state: "live", snapshot: snapshot("idle") });
+				return { workers: rows, aliveCount: rows.length, limit: 6, workerId: `w${rows.length}` };
+			}
+			return { workers: rows, aliveCount: rows.length, limit: 6, workerId };
+		},
+	});
+
+	const listed = await execute("relay_worker", { action: "list" });
+	const listText = textOf(listed);
+	assert.match(listText, /Available models:\n  1\. provider\/default-model \(default\)\n  2\. provider\/fast-model/);
+	assert.match(listText, /Available thinking levels:\n  1\. high \(default\)\n  2\. medium\n  3\. low/);
+	assert.deepEqual((listed.details as { launchOptions?: unknown }).launchOptions, options);
+
+	// Default create passes no overrides.
+	const defaultCreated = await execute("relay_worker", { action: "create" });
+	assert.doesNotMatch(textOf(defaultCreated), /Launch overrides:/);
+
+	// Valid overrides from the configured lists are forwarded to host.manage.
+	const customCreated = await execute("relay_worker", {
+		action: "create",
+		model: " provider/fast-model ",
+		thinking: " low ",
+	});
+	assert.match(textOf(customCreated), /Launch overrides: model=provider\/fast-model, thinking=low/);
+	assert.deepEqual(received, [
+		{ action: "list", overrides: undefined },
+		{ action: "create", overrides: undefined },
+		{ action: "create", overrides: { model: "provider/fast-model", thinking: "low" } },
+	]);
+
+	// Reject out-of-list values, blank values, and overrides on non-create actions.
+	await assert.rejects(
+		execute("relay_worker", { action: "create", model: "provider/unlisted" }),
+		/Unsupported model 'provider\/unlisted'/,
+	);
+	await assert.rejects(
+		execute("relay_worker", { action: "create", thinking: "xhigh" }),
+		/Unsupported thinking level 'xhigh'/,
+	);
+	await assert.rejects(
+		execute("relay_worker", { action: "create", model: "   " }),
+		/Parameter 'model' must be a non-empty string/,
+	);
+	await assert.rejects(
+		execute("relay_worker", { action: "wake", workerId: "w1", model: "provider/fast-model" }),
+		/does not accept model or thinking/,
+	);
+	await assert.rejects(
+		execute("relay_worker", { action: "list", thinking: "low" }),
+		/does not accept model or thinking/,
+	);
+
+	// When config lists are empty, list reports foreground inheritance and create rejects overrides.
+	const unconfigured = fixture({
+		rows: [{ workerId: "w1", state: "live", snapshot: snapshot("idle") }],
+		getLaunchOptions: () => ({ models: [], thinkings: [] }),
+	});
+	const emptyList = textOf(await unconfigured.execute("relay_worker", { action: "list" }));
+	assert.match(emptyList, /Available models: \(not configured in relay-mode\.md/);
+	assert.match(emptyList, /Available thinking levels: \(not configured in relay-mode\.md/);
+	await assert.rejects(
+		unconfigured.execute("relay_worker", { action: "create", model: "any/model" }),
+		/no models are configured in relay-mode\.md/,
+	);
+	await assert.rejects(
+		unconfigured.execute("relay_worker", { action: "create", thinking: "low" }),
+		/no thinking levels are configured in relay-mode\.md/,
+	);
 });

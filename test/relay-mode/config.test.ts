@@ -112,3 +112,60 @@ test("an unclosed YAML fence cannot silently erase user settings", (t) => {
 	assert.match(synchronizeRelayConfig(file, en).warning ?? "", /Unclosed YAML/);
 	assert.equal(readFileSync(file, "utf8"), malformed);
 });
+
+test("parses multi-value YAML lists for model and thinking, using the first entry as default", () => {
+	const raw = [
+		"---",
+		"model:",
+		"- provider/primary",
+		"- provider/secondary",
+		"- provider/primary",
+		"thinking:",
+		"  - high",
+		"  - medium",
+		"  - low",
+		"---",
+		"",
+	].join("\n");
+	const config = parseRelayConfigText(raw, "relay-mode.md");
+	assert.equal(config.warning, undefined);
+	assert.equal(config.model, "provider/primary");
+	assert.deepEqual(config.models, ["provider/primary", "provider/secondary"]);
+	assert.equal(config.thinking, "high");
+	assert.deepEqual(config.thinkings, ["high", "medium", "low"]);
+});
+
+test("retains backward compatibility for scalar and empty model/thinking fields and warns on invalid list entries", () => {
+	const scalar = parseRelayConfigText("---\nmodel: single/model\nthinking: low\n---\n", "relay-mode.md");
+	assert.equal(scalar.warning, undefined);
+	assert.equal(scalar.model, "single/model");
+	assert.deepEqual(scalar.models, ["single/model"]);
+	assert.equal(scalar.thinking, "low");
+	assert.deepEqual(scalar.thinkings, ["low"]);
+
+	const empty = parseRelayConfigText("---\nmodel:\nthinking:\n---\n", "relay-mode.md");
+	assert.equal(empty.warning, undefined);
+	assert.equal(empty.model, undefined);
+	assert.deepEqual(empty.models, []);
+	assert.equal(empty.thinking, undefined);
+	assert.deepEqual(empty.thinkings, []);
+
+	const partial = parseRelayConfigText(
+		"---\nmodel:\n  - valid/one\n  - 123\nthinking:\n  - bogus\n  - medium\n  - low\n---\n",
+		"relay-mode.md",
+	);
+	assert.deepEqual(partial.models, ["valid/one"]);
+	assert.equal(partial.model, "valid/one");
+	assert.deepEqual(partial.thinkings, ["medium", "low"]);
+	assert.equal(partial.thinking, "medium");
+	assert.match(partial.warning ?? "", /non-string model/i);
+	assert.match(partial.warning ?? "", /Unsupported thinking level "bogus"/);
+});
+
+test("default prompt templates guide the agent to omit model/thinking by default and inspect list when customizing", () => {
+	for (const template of [en, zh]) {
+		const config = parseRelayConfigText(template, "relay-mode.md");
+		assert.match(config.relayPrompt, /model.*thinking/);
+		assert.match(config.relayPrompt, /action: "list"/);
+	}
+});

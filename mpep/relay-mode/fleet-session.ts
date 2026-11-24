@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { RelayRoster } from "./roster.ts";
 import { RelayRosterStore } from "./roster-store.ts";
 import { RelayUnreadEvents, type RelayUnreadEvent, type RelayUnreadPageOptions } from "./unread-events.ts";
-import type { RelayWorkerHooks, RelayWorkerManager } from "./worker/index.ts";
+import type { RelayWorkerHooks, RelayWorkerManager, WorkerLaunchOverrides } from "./worker/index.ts";
 
 const RELOADING = "Relay roster is reloading; retry once the session is ready.";
 type RestoreFailures = Awaited<ReturnType<RelayRoster["restoreDegraded"]>>;
@@ -30,7 +30,7 @@ export interface RelayLegacyNoticeImportResult {
 }
 
 interface FleetBinding {
-	make(id: string, hooks: RelayWorkerHooks): RelayWorkerManager;
+	make(id: string, hooks: RelayWorkerHooks, launchOverrides?: WorkerLaunchOverrides): RelayWorkerManager;
 	refresh?(manager: RelayWorkerManager): void;
 	wake(message: string): void;
 	reportUnreadError?(message: string): void;
@@ -100,10 +100,15 @@ export class FleetSession {
 		this.unreadTakeover = true;
 		this.store = store;
 		this.stageBinding(binding);
-		this.roster = new RelayRoster(store, id => this.createManager(id), () => this.binding?.changed(), true);
+		this.roster = new RelayRoster(
+			store,
+			(id, launchOverrides) => this.createManager(id, launchOverrides),
+			() => this.binding?.changed(),
+			true,
+		);
 	}
 
-	private createManager(id: string): RelayWorkerManager {
+	private createManager(id: string, launchOverrides?: WorkerLaunchOverrides): RelayWorkerManager {
 		if (!this.binding) {
 			this.missedBindings?.add(id);
 			throw new Error(RELOADING);
@@ -116,7 +121,7 @@ export class FleetSession {
 			onWakeup: wake,
 			onRunCompletion: this.runCompletionHook(id, () => manager),
 			onStateChange: () => this.binding?.changed(),
-		});
+		}, launchOverrides);
 		return manager;
 	}
 
@@ -146,7 +151,7 @@ export class FleetSession {
 	}
 
 	private reconcileManagers(): void {
-		RelayRoster.adopt(this.roster, id => this.createManager(id));
+		RelayRoster.adopt(this.roster, (id, launchOverrides) => this.createManager(id, launchOverrides));
 		for (const manager of this.roster.managers()) {
 			const { workerId } = manager;
 			const { hooks } = manager as unknown as { hooks?: RelayWorkerHooks };

@@ -22,7 +22,7 @@ import {
 import { WorkerActivity } from "./manager-activity.ts";
 import { WorkerApprovalBroker, type SubmittedWorkerApproval } from "./approvals.ts";
 import { planWorkerLaunch } from "./manager-launch.ts";
-import { createLaunchDefaults } from "./launch-settings.ts";
+import { createLaunchDefaults, type WorkerLaunchOverrides } from "./launch-settings.ts";
 import { cleanupPreservedEphemeralWorkerDir } from "./disposal.ts";
 import {
 	authorizeReleaseCommand, createManagedRpcClient, drainedReleaseExit, requestGuardedRelease, type IdleReleaseAttempt,
@@ -169,6 +169,7 @@ export class RelayWorkerManager {
 	private availableModels: readonly ModelDescriptor[];
 	private verifyApiKeyForProvider?: (provider: string, apiKey: string) => Promise<boolean>;
 	private readonly inheritThinking: string;
+	private readonly launchOverrides: WorkerLaunchOverrides | undefined;
 	private projectTrusted: boolean | undefined;
 	readonly ephemeral: boolean;
 	private readonly hooks: RelayWorkerHooks;
@@ -194,6 +195,7 @@ export class RelayWorkerManager {
 		legacyWindowsKey?: string,
 		mainSessionFile?: string,
 		workerId = "w1",
+		launchOverrides?: WorkerLaunchOverrides,
 	) {
 		this.mainSessionId = mainSessionId;
 		this.storageKey = storageKey;
@@ -209,6 +211,7 @@ export class RelayWorkerManager {
 		this.availableModels = availableModels;
 		this.verifyApiKeyForProvider = verifyApiKeyForProvider;
 		this.inheritThinking = inheritThinking;
+		this.launchOverrides = launchOverrides;
 		this.projectTrusted = projectTrusted;
 		this.ephemeral = ephemeral;
 		this.hooks = hooks;
@@ -230,7 +233,13 @@ export class RelayWorkerManager {
 	}
 
 	private creationDefaults() {
-		return createLaunchDefaults(this.inheritModel, this.inheritProvider, this.inheritModelId, this.inheritThinking);
+		return createLaunchDefaults(
+			this.inheritModel,
+			this.inheritProvider,
+			this.inheritModelId,
+			this.inheritThinking,
+			this.launchOverrides,
+		);
 	}
 
 	private statusCall(view: "summary" | "latest" = "summary"): string {
@@ -1243,13 +1252,14 @@ export class RelayWorkerManager {
 				// Late local writes still belong to the old session, including their
 				// audit records. They cannot repopulate this session's new broker.
 				this.approvals = new WorkerApprovalBroker();
+				const launchDefaults = this.meta.launchDefaults ?? this.creationDefaults();
 				this.meta = {
 					sessionId: randomUUID(),
-					launchDefaults: this.meta.launchDefaults ?? this.creationDefaults(),
+					launchDefaults,
 					cwd: this.cwd,
 					mainSessionFile: this.mainSessionFile,
-					model: this.config.model ?? this.inheritModel,
-					thinking: this.config.thinking ?? this.inheritThinking,
+					model: launchDefaults.modelOverride ?? this.config.model ?? this.inheritModel,
+					thinking: launchDefaults.thinkingOverride ?? this.config.thinking ?? this.inheritThinking,
 					createdAt: Date.now(),
 					updatedAt: Date.now(),
 				};
