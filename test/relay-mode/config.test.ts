@@ -4,23 +4,30 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { getDefaultTemplate, parseRelayConfigText, synchronizeRelayConfig } from "../../mpep/relay-mode/config.ts";
+import {
+	getBuiltInPrompts,
+	getDefaultTemplate,
+	parseRelayConfigText,
+	synchronizeRelayConfig,
+} from "../../mpep/relay-mode/config.ts";
 import { resolveLaunchSettings } from "../../mpep/relay-mode/worker/launch-settings.ts";
 
 const en = getDefaultTemplate("en");
 const zh = getDefaultTemplate("zh-CN");
 
-for (const [locale, template, other] of [["en", en, zh], ["zh-CN", zh, en]]) {
-	test(`${locale}: upgrade runtime prompts without writing back an old snapshot of user YAML`, (t) => {
+for (const [locale, template, other] of [["en", en, zh], ["zh-CN", zh, en]] as const) {
+	test(`${locale}: creates YAML-only config, strips legacy prompt body while preserving user YAML, and loads built-in prompts`, (t) => {
 		const dir = mkdtempSync(join(tmpdir(), "relay-config-test-"));
 		t.after(() => rmSync(dir, { recursive: true, force: true }));
 		const file = join(dir, "relay-mode.md");
 		synchronizeRelayConfig(file, other);
 		assert.equal(readFileSync(file, "utf8"), other);
+		assert.equal(other.slice(other.lastIndexOf("---") + 3).trim(), "");
+
 		const header = "\uFEFF---\r\n# My settings — do not regenerate\r\nmodel: custom/model\r\nthinking: high\r\nremind_interval_percent: 7\r\nstall_timeout_seconds: 73\r\n---\r\n";
-		const expectedBody = template.slice(template.indexOf("\n<relay-mode>") + 1).trim();
+		const builtIn = getBuiltInPrompts(locale);
 		writeFileSync(file, header + "\r\n<relay-mode>old single worker</relay-mode>");
-		const config = synchronizeRelayConfig(file, template);
+		const config = synchronizeRelayConfig(file, template, locale);
 		assert.equal(config.warning, undefined);
 		assert.equal(config.model, "custom/model");
 		assert.equal(config.thinking, "high");
@@ -37,13 +44,15 @@ for (const [locale, template, other] of [["en", en, zh], ["zh-CN", zh, en]]) {
 		assert.match(config.relayPrompt, /通知不保证启动新回合|notification does not guarantee a new turn/);
 		assert.match(config.relayPrompt, /"branch_summary".*receiptAt/);
 		assert.match(config.remindPrompt, /workerId/);
-		assert.equal(config.relayPrompt, expectedBody.match(/<relay-mode>([\s\S]*?)<\/relay-mode>/)![1]!.trim());
-		assert.equal(readFileSync(file, "utf8"), header + "\r\n<relay-mode>old single worker</relay-mode>");
-		const equivalent = header + "\n\n" + expectedBody + "\n\n ";
-		writeFileSync(file, equivalent);
+		assert.equal(config.relayPrompt, builtIn.relayPrompt);
+		assert.equal(config.remindPrompt, builtIn.remindPrompt);
+		// Legacy prompt body is stripped while user YAML header bytes stay intact.
+		assert.equal(readFileSync(file, "utf8"), header);
+
+		// Re-reading an already YAML-only file does not rewrite disk bytes.
 		const mtime = statSync(file).mtimeMs;
-		synchronizeRelayConfig(file, template);
-		assert.equal(readFileSync(file, "utf8"), equivalent);
+		synchronizeRelayConfig(file, template, locale);
+		assert.equal(readFileSync(file, "utf8"), header);
 		assert.equal(statSync(file).mtimeMs, mtime);
 	});
 }
@@ -163,9 +172,9 @@ test("retains backward compatibility for scalar and empty model/thinking fields 
 });
 
 test("default prompt templates guide the agent to omit model/thinking by default and inspect list when customizing", () => {
-	for (const template of [en, zh]) {
-		const config = parseRelayConfigText(template, "relay-mode.md");
-		assert.match(config.relayPrompt, /model.*thinking/);
-		assert.match(config.relayPrompt, /action: "list"/);
+	for (const locale of ["en", "zh-CN"] as const) {
+		const { relayPrompt } = getBuiltInPrompts(locale);
+		assert.match(relayPrompt, /model.*thinking/);
+		assert.match(relayPrompt, /action: "list"/);
 	}
 });

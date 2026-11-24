@@ -1,16 +1,17 @@
 /**
- * Configuration loader and default template generator for relay-mode.
+ * Configuration loader, default YAML template generator, and built-in prompts for relay-mode.
  *
  * Reads ~/.pi/agent/mpep-cache/relay-mode/relay-mode.md once per session start
- * or /reload. The YAML header is user-owned; the localized prompt body is managed
- * by the extension so old tool signatures cannot survive an upgrade.
+ * or /reload. The on-disk file is a pure YAML configuration file owned by the user;
+ * system and reminder prompts are built into the extension so they stay in sync
+ * across upgrades without competing with local edits.
  */
 
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { dirname, join } from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
-import { getLocale } from "../shared/i18n/index.ts";
+import { getLocale, type Locale } from "../shared/i18n/index.ts";
 import { configFilePath, ensureRelayDirs } from "./paths.ts";
 import { fsyncDirectoryBestEffort } from "./storage-fs.ts";
 
@@ -42,7 +43,7 @@ interface RawFrontmatter extends Record<string, unknown> {
 	stall_timeout_seconds?: unknown;
 }
 
-const DEFAULT_ZH_TEMPLATE = `---
+const DEFAULT_ZH_CONFIG_TEMPLATE = `---
 # 可选：指定后台执行员工使用的模型与思考强度；支持单个值或 YAML 列表（排在第一项的为默认启动值；留空则自动继承当前前台会话设置）
 # 示例：
 # model:
@@ -59,10 +60,29 @@ remind_interval_percent: 25
 # 后台执行员工连续多少秒没有任何输出、工具执行或状态心跳时，触发一次异常检查提醒（填 0 关闭）
 stall_timeout_seconds: 600
 ---
+`;
 
-<relay-mode>
+const DEFAULT_EN_CONFIG_TEMPLATE = `---
+# Optional: override the background worker's model and thinking level.
+# Accepts a single value or a YAML list (the first entry is the default launch setting; leave empty to inherit from the foreground session).
+# Example:
+# model:
+#   - provider/model-a
+#   - provider/model-b
+# thinking:
+#   - high
+#   - medium
+#   - low
+model:
+thinking:
+# Inject <relay-mode-remind> every N% of the effective compaction window (1-100; 0 disables).
+remind_interval_percent: 25
+# Warn the foreground agent after N seconds of zero worker output/tool/heartbeat activity (0 disables).
+stall_timeout_seconds: 600
+---
+`;
 
-### [传话模式已激活]
+const DEFAULT_ZH_RELAY_PROMPT = `### [传话模式已激活]
 
 - 当前已激活传话模式，你直接与用户沟通。你作为中间协调者，不直接承担主体执行工作，而是通过唤醒、创建并指挥后台执行员工来完成任务。
 - 员工编队与生命周期规则：
@@ -125,39 +145,12 @@ stall_timeout_seconds: 600
 5. **\`relay_approval\`（处理指定员工的删除操作审批）**
    - \`workerId\`：必填，指定要查询或审批的员工 ID（严禁跨员工混淆）。
    - \`action\`：\`list\`（查看待审批请求详情） / \`approve\` / \`deny\`；批准或拒绝时必须提供 \`requestId\` 和 \`reason\`。
-   - 当某员工触发删除拦截并等待审批时，先用 \`relay_approval({ workerId, action: "list" })\` 查清完整命令、目录与规则，再用通俗语言向用户转述，**必须获得用户明确授权后才能批准**；用户拒绝则调用 \`deny\`，绝不擅自决定或引导员工绕过拦截。
+   - 当某员工触发删除拦截并等待审批时，先用 \`relay_approval({ workerId, action: "list" })\` 查清完整命令、目录与规则，再用通俗语言向用户转述，**必须获得用户明确授权后才能批准**；用户拒绝则调用 \`deny\`，绝不擅自决定或引导员工绕过拦截。`;
 
-</relay-mode>
+const DEFAULT_ZH_REMIND_PROMPT =
+	"- 请注意，当前处于传话模式中：严格遵循传话职责、多员工调度与 `workerId` 规范工作。";
 
-<relay-mode-remind>
-
-- 请注意，当前处于传话模式中：严格遵循传话职责、多员工调度与 \`workerId\` 规范工作。
-
-</relay-mode-remind>
-`;
-
-const DEFAULT_EN_TEMPLATE = `---
-# Optional: override the background worker's model and thinking level.
-# Accepts a single value or a YAML list (the first entry is the default launch setting; leave empty to inherit from the foreground session).
-# Example:
-# model:
-#   - provider/model-a
-#   - provider/model-b
-# thinking:
-#   - high
-#   - medium
-#   - low
-model:
-thinking:
-# Inject <relay-mode-remind> every N% of the effective compaction window (1-100; 0 disables).
-remind_interval_percent: 25
-# Warn the foreground agent after N seconds of zero worker output/tool/heartbeat activity (0 disables).
-stall_timeout_seconds: 600
----
-
-<relay-mode>
-
-### [Relay Mode Active]
+const DEFAULT_EN_RELAY_PROMPT = `### [Relay Mode Active]
 
 - Relay Mode is currently active. You communicate directly with the user as an intermediary: instead of doing the main execution work yourself, you create, wake, and direct background worker agents to carry out tasks.
 - Worker Roster & Lifecycle Rules:
@@ -220,27 +213,28 @@ Collaborate with your background workers using these 5 tools; except for \`relay
 5. **\`relay_approval\` (Handle deletion approvals for a specific worker)**
    - \`workerId\`: Required target worker ID (never mix approvals across workers).
    - \`action\`: \`list\` (inspect pending requests) / \`approve\` / \`deny\`, with \`requestId\` and \`reason\` required for decisions.
-   - When a worker pauses on a deletion guard, call \`relay_approval({ workerId, action: "list" })\` first, explain the exact command, working directory, and triggered rules to the user in plain language, and **wait for explicit user authorization before approving** (or deny if refused; never decide unilaterally or ask a worker to bypass the guard).
+   - When a worker pauses on a deletion guard, call \`relay_approval({ workerId, action: "list" })\` first, explain the exact command, working directory, and triggered rules to the user in plain language, and **wait for explicit user authorization before approving** (or deny if refused; never decide unilaterally or ask a worker to bypass the guard).`;
 
-</relay-mode>
+const DEFAULT_EN_REMIND_PROMPT =
+	"- Notice: Relay Mode is active. Strictly follow all Relay Mode guidelines, multi-worker rules, and `workerId` conventions as you work.";
 
-<relay-mode-remind>
-
-- Notice: Relay Mode is active. Strictly follow all Relay Mode guidelines, multi-worker rules, and \`workerId\` conventions as you work.
-
-</relay-mode-remind>
-`;
-
-/** Select the default template matching MPEP's active locale. */
-export function getDefaultTemplate(locale = getLocale()): string {
-	return locale === "zh-CN" ? DEFAULT_ZH_TEMPLATE : DEFAULT_EN_TEMPLATE;
+/** Select the default YAML-only config template matching MPEP's active locale. */
+export function getDefaultTemplate(locale: Locale = getLocale()): string {
+	return locale === "zh-CN" ? DEFAULT_ZH_CONFIG_TEMPLATE : DEFAULT_EN_CONFIG_TEMPLATE;
 }
 
-/** Extract the trimmed body inside `<tag>...</tag>`, or empty string if absent. */
-export function extractTagContent(body: string, tagName: string): string {
-	const pattern = new RegExp(`<${tagName}>([\\s\\S]*?)</${tagName}>`, "i");
-	const match = pattern.exec(body);
-	return match?.[1]?.trim() ?? "";
+/** Return the built-in system and reminder prompts for the requested locale. */
+export function getBuiltInPrompts(locale: Locale = getLocale()): { relayPrompt: string; remindPrompt: string } {
+	return locale === "zh-CN"
+		? { relayPrompt: DEFAULT_ZH_RELAY_PROMPT, remindPrompt: DEFAULT_ZH_REMIND_PROMPT }
+		: { relayPrompt: DEFAULT_EN_RELAY_PROMPT, remindPrompt: DEFAULT_EN_REMIND_PROMPT };
+}
+
+function inferPromptLocale(template: string, explicitLocale?: Locale): Locale {
+	if (explicitLocale) return explicitLocale;
+	if (template === DEFAULT_ZH_CONFIG_TEMPLATE) return "zh-CN";
+	if (template === DEFAULT_EN_CONFIG_TEMPLATE) return "en";
+	return getLocale();
 }
 
 function parseBoundedNumber(
@@ -270,7 +264,8 @@ function splitHeader(text: string): { header: string; body: string } | undefined
 
 export function loadRelayConfig(): RelayConfig {
 	ensureRelayDirs();
-	return synchronizeRelayConfig(configFilePath(), getDefaultTemplate());
+	const locale = getLocale();
+	return synchronizeRelayConfig(configFilePath(), getDefaultTemplate(locale), locale);
 }
 
 function readOrCreateConfig(filePath: string, template: string): string {
@@ -304,37 +299,70 @@ function readOrCreateConfig(filePath: string, template: string): string {
 	}
 }
 
-/** Initialize once; combine the current user header with application-owned prompts on every read. */
-export function synchronizeRelayConfig(filePath: string, template: string): RelayConfig {
-	const defaults = splitHeader(template)!;
-	const normalize = (body: string) => body.replace(/\r\n?/g, "\n").trim();
-	let effective = template;
+/** Atomically rewrite a legacy config file so only the preserved YAML frontmatter remains. */
+function rewriteHeaderOnly(filePath: string, headerOnly: string): void {
+	const dir = dirname(filePath);
+	const staged = join(dir, `.relay-config-${randomUUID()}.tmp`);
+	const mode = fs.statSync(filePath).mode;
+	const fd = fs.openSync(staged, "wx", mode);
+	try {
+		try {
+			fs.writeFileSync(fd, headerOnly, "utf8");
+			fs.fsyncSync(fd);
+		} finally {
+			fs.closeSync(fd);
+		}
+		fs.renameSync(staged, filePath);
+		fsyncDirectoryBestEffort(dir);
+	} finally {
+		try { fs.unlinkSync(staged); } catch { /* Already renamed or never created. */ }
+	}
+}
+
+/**
+ * Initialize a YAML-only config file once, strip any legacy managed prompt body
+ * while preserving the exact user YAML header, and always attach built-in prompts.
+ */
+export function synchronizeRelayConfig(
+	filePath: string,
+	template: string,
+	locale?: Locale,
+): RelayConfig {
+	const resolvedLocale = inferPromptLocale(template, locale);
 	try {
 		const source = readOrCreateConfig(filePath, template);
 		const local = splitHeader(source);
 		if (!local && /^(?:\uFEFF)?---[ \t]*(?:[\r\n]|$)/.test(source)) {
 			// An unterminated header has no safe body boundary. Do not discard user settings.
-			return parseRelayConfigText(template, filePath, `Unclosed YAML header in ${filePath}; file left unchanged.`);
+			return parseRelayConfigText(
+				template,
+				filePath,
+				`Unclosed YAML header in ${filePath}; file left unchanged.`,
+				resolvedLocale,
+			);
 		}
-		const header = local?.header ?? defaults.header;
-		const nl = /\r\n|[\r\n]/.exec(header)?.[0] ?? "\n";
-		effective = header + (/[\r\n]$/.test(header) ? "" : nl) + nl + normalize(defaults.body).replace(/\n/g, nl) + nl;
-		// The file belongs to the user after exclusive first creation. An editor can
-		// replace or write it without taking our lock, so even a revision check
-		// followed by rename would lose a concurrent save. Compose the localized
-		// managed body in memory; never publish a stale snapshot over user YAML.
-		return parseRelayConfigText(effective, filePath);
+		if (local) {
+			let cleanupWarning: string | undefined;
+			if (local.body.trim().length > 0) {
+				const nl = /\r\n|[\r\n]/.exec(local.header)?.[0] ?? "\n";
+				const headerOnly = local.header + (/[\r\n]$/.test(local.header) ? "" : nl);
+				try {
+					rewriteHeaderOnly(filePath, headerOnly);
+				} catch (error) {
+					cleanupWarning = `Could not remove legacy prompt body from ${filePath}: ${(error as Error).message}`;
+				}
+			}
+			return parseRelayConfigText(local.header, filePath, cleanupWarning, resolvedLocale);
+		}
+		return parseRelayConfigText(source, filePath, undefined, resolvedLocale);
 	} catch (error) {
-		return parseRelayConfigText(effective, filePath, `Could not synchronize ${filePath}: ${(error as Error).message}`);
+		return parseRelayConfigText(
+			template,
+			filePath,
+			`Could not synchronize ${filePath}: ${(error as Error).message}`,
+			resolvedLocale,
+		);
 	}
-}
-
-/** Strip a leading UTF-8 BOM and YAML frontmatter fence when YAML parsing throws. */
-function stripFrontmatterFallback(raw: string): string {
-	const withoutBom = raw.replace(/^\uFEFF/, "");
-	const normalized = withoutBom.replace(/\r\n/g, "\n");
-	const match = normalized.match(/^---\n[\s\S]*?\n---(?:\n([\s\S]*))?$/);
-	return match ? (match[1] ?? "") : withoutBom;
 }
 
 function appendWarning(current: string | undefined, next: string | undefined): string | undefined {
@@ -400,18 +428,20 @@ function parseStringOptionList(
 	return { values, warning };
 }
 
-export function parseRelayConfigText(raw: string, filePath: string, initialWarning?: string): RelayConfig {
+export function parseRelayConfigText(
+	raw: string,
+	filePath: string,
+	initialWarning?: string,
+	locale: Locale = getLocale(),
+): RelayConfig {
 	let warning = initialWarning;
 	let frontmatter: RawFrontmatter = {};
-	let body = raw;
 
 	try {
 		const parsed = parseFrontmatter<RawFrontmatter>(raw);
 		frontmatter = parsed.frontmatter ?? {};
-		body = parsed.body;
 	} catch (error) {
 		warning = warning ?? `Invalid YAML frontmatter in ${filePath}: ${(error as Error).message}`;
-		body = stripFrontmatterFallback(raw);
 	}
 
 	const parsedModels = parseStringOptionList(frontmatter.model, "model", filePath);
@@ -443,8 +473,7 @@ export function parseRelayConfigText(raw: string, filePath: string, initialWarni
 		86_400,
 	);
 
-	const relayPrompt = extractTagContent(body, "relay-mode");
-	const remindPrompt = extractTagContent(body, "relay-mode-remind");
+	const { relayPrompt, remindPrompt } = getBuiltInPrompts(locale);
 
 	return {
 		model,

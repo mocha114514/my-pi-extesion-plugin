@@ -5,7 +5,7 @@
  * shared cache directory, outside the installed package:
  *
  *   mpep-cache/relay-mode/
- *   ├── relay-mode.md                     user-editable YAML; managed prompts
+ *   ├── relay-mode.md                     user-editable YAML config (prompts are built-in)
  *   └── sessions/
  *       └── <storage-key>/                one folder per foreground session
  *           ├── worker/                   legacy lock compatibility anchor
