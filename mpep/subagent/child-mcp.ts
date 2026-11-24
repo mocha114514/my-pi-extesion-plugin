@@ -7,21 +7,9 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as Pi from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
-import { MCP_SERVERS_ENV, readMcpNames, selectMcpServers, type ConfiguredMcpServer } from "./mcp.ts";
-
-/** Shared across extensions in the same process so delete-guard sees original MCP tool labels. */
-const MCP_LABELS_SLOT = Symbol.for("mpep.mcpToolLabels.v1");
-
-function recordMcpToolLabel(name: string, label: string | undefined): void {
-	if (!name || !label) return;
-	const g = globalThis as unknown as Record<symbol, Map<string, string> | undefined>;
-	let labels = g[MCP_LABELS_SLOT];
-	if (!labels) {
-		labels = new Map<string, string>();
-		g[MCP_LABELS_SLOT] = labels;
-	}
-	labels.set(name, label);
-}
+import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
+import { installMcpRegistryPolicy } from "./child-mcp-registry.ts";
+import { isMcpDiscoveryTool, MCP_DISCOVERY_EXTENSIONS, MCP_SERVERS_ENV, readMcpNames, selectMcpServers, type ConfiguredMcpServer } from "./mcp.ts";
 
 interface LoadedMcpConfig {
 	servers: ConfiguredMcpServer[];
@@ -67,6 +55,9 @@ async function nativeConfigLoader(): Promise<LoadMcpConfig> {
 }
 
 export default async function (pi: ExtensionAPI): Promise<void> {
+	const managedGuard = process.env[DELETE_GUARD_CHILD_ENV];
+	const last = process.argv.lastIndexOf("--extension");
+	if (!managedGuard || last < 0 || process.argv[last + 1] !== managedGuard) return;
 	const names = readMcpNames(process.env[MCP_SERVERS_ENV]);
 	if (names.length === 0) return;
 
@@ -93,19 +84,43 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 
 	// Accept only mcp.json entries, and disable the explicit /mcp login and logout commands.
 	// Native OAuth still uses Pi's shared credential store, including automatic refresh writes.
-	// Preserve original tool labels so delete-guard can recognize truncated MCP tool names.
+	const registry = installMcpRegistryPolicy();
 	const restrictedPi = {
 		...pi,
 		getMcpServers: () => [],
 		registerTool(tool: Parameters<ExtensionAPI["registerTool"]>[0]) {
-			recordMcpToolLabel(tool.name, tool.label);
+			// Mark before registration: Pi can synchronously refresh the registry.
+			registry.markTool(tool);
 			pi.registerTool(tool);
+		},
+		getAllTools() {
+			// The registry has already dropped explicit denials. Pi checks discovery
+			// metadata before activation, so do not count a same-named replacement
+			// as a working discovery route, even if the session activated it.
+			return pi.getAllTools().map((tool) =>
+				Object.hasOwn(MCP_DISCOVERY_EXTENSIONS, tool.name) &&
+				!isMcpDiscoveryTool(tool.name, tool.sourceInfo?.path)
+					? { ...tool, reachesTools: undefined }
+					: tool,
+			);
 		},
 		registerCommand(name: string, options: Parameters<ExtensionAPI["registerCommand"]>[1]) {
 			if (name !== "mcp") {
 				pi.registerCommand(name, options);
 				return;
 			}
+			const handler: typeof options.handler = async (args, ctx) => {
+				const action = args.trim().split(/\s+/)[0]?.toLowerCase();
+				if (action === "login" || action === "logout") {
+					ctx.ui.notify(
+						"/mcp login and /mcp logout are disabled in subagents; run them in the parent Pi session.",
+						"warning",
+					);
+					return;
+				}
+				return options.handler(args, ctx);
+			};
+			registry.markCommand(handler);
 			pi.registerCommand(name, {
 				...options,
 				description: "View MCP server status or reconnect a server.",
@@ -115,17 +130,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 						return items?.filter((item) => !/^(?:login|logout)\b/i.test(item.value.trim())) ?? null;
 					}
 					: undefined,
-				async handler(args, ctx) {
-					const action = args.trim().split(/\s+/)[0]?.toLowerCase();
-					if (action === "login" || action === "logout") {
-						ctx.ui.notify(
-							"/mcp login and /mcp logout are disabled in subagents; run them in the parent Pi session.",
-							"warning",
-						);
-						return;
-					}
-					return options.handler(args, ctx);
-				},
+				handler,
 			});
 		},
 	} as ExtensionAPI;

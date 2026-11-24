@@ -44,6 +44,7 @@ int unlink(const char *);
 int rmdir(const char *);
 int getpid(void);
 int getsid(int);
+int setsid(void);
 int setpgid(int, int);
 int fork(void);
 int execve(const char *, char *const[], char *const[]);

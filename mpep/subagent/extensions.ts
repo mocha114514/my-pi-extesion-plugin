@@ -1,16 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import { createRequire } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DefaultPackageManager, getAgentDir, SettingsManager, type ResolvedPaths } from "@earendil-works/pi-coding-agent";
+import { makeGuardEntryMatcher, PI_UNICODE_SPACES } from "./extension-guard.ts";
+import type { PreflightMailbox } from "./extension-preflight-assets.ts";
+import { preflightRemoteExtension, UnconfirmedPreflightStop, type PreflightResolution } from "./extension-preflight.ts";
 
 const BUNDLED_PREFIX = "bundled:";
 const MPEP_ROOT = fileURLToPath(new URL("../", import.meta.url));
 const NATIVE_EXTENSION_SOURCE = /^(?:npm|git|github|https?|ssh):/;
-const PI_UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 const RESOURCE_TYPES = ["extensions", "skills", "prompts", "themes"] as const;
-const requireFromHere = createRequire(import.meta.url);
 
 type ResourcePaths = { [Type in (typeof RESOURCE_TYPES)[number]]: string[] };
 
@@ -62,10 +62,10 @@ function revision(stat: fs.BigIntStats | undefined): string | undefined {
 }
 
 /** A conflicting source must still be a CLI package, not a set of late --skill/--theme/etc. paths. */
-function planPackageProjection(resources: ResourcePaths, instanceDir: string) {
+function planPackageProjection(source: string, resources: ResourcePaths, instanceDir: string) {
 	const content = Buffer.from(JSON.stringify({ pi: resources }));
-	const hash = createHash("sha256").update(content).digest("hex").slice(0, 24);
-	// Keep the manifest for child reloads. Identical plans share it within the same instance.
+	const hash = createHash("sha256").update(source).update("\0").update(content).digest("hex").slice(0, 24);
+	// Distinct original sources must remain distinguishable even if their initial resources match.
 	const dir = path.join(instanceDir, `.cli-package-${hash}`);
 	const manifest = path.join(dir, "package.json");
 	const needsWrite = () => {
@@ -103,7 +103,7 @@ function planPackageProjection(resources: ResourcePaths, instanceDir: string) {
 }
 
 /** Use a fresh hidden entry so a package's old path or glob cannot claim the final CLI slot. */
-function writeFinalGuardEntry(instanceDir: string, bundledGuard: string): string {
+function writeFinalGuardEntry(instanceDir: string, bundledGuard: string, projections: [string, string][]): string {
 	// Pi's loader can resolve a junction/symlink before evaluating import.meta.url.
 	const entry = path.join(fs.realpathSync.native(instanceDir), `.delete-guard-${randomUUID()}.ts`);
 	if (entry !== entry.replace(PI_UNICODE_SPACES, " ").trim()) {
@@ -111,33 +111,41 @@ function writeFinalGuardEntry(instanceDir: string, bundledGuard: string): string
 	}
 	const specifier = JSON.stringify(pathToFileURL(bundledGuard).href);
 	// This is a distinct extension identity, not a symlink that Pi would deduplicate.
+	const reloadModule = JSON.stringify(new URL("./extension-guard.ts", import.meta.url).href);
 	const source = `import { installManagedDeleteGuard } from ${specifier};\n` +
-		`export default (pi: Parameters<typeof installManagedDeleteGuard>[0]) => installManagedDeleteGuard(pi, import.meta.url);\n`;
+		`import { installChildCapabilities, installGuardReloadResolution } from ${reloadModule};\n` +
+		`export default (pi: Parameters<typeof installManagedDeleteGuard>[0]) => {\n` +
+		`  installChildCapabilities(pi, ${JSON.stringify(entry)}, (api) => installManagedDeleteGuard(api, import.meta.url));\n` +
+		`  installGuardReloadResolution(${JSON.stringify(entry)}, ${JSON.stringify(bundledGuard)}, ${JSON.stringify(projections)});\n` +
+		`};\n`;
 	fs.writeFileSync(entry, source, { flag: "wx", mode: 0o600 });
 	return entry;
 }
 
 export async function resolveSpawnExtensions(
 	sources: readonly string[],
-	options: { cwd: string; projectTrusted: boolean; instanceDir: string; guard: string; beforeWrite?: () => void },
+	options: {
+		cwd: string;
+		projectTrusted: boolean;
+		instanceDir: string;
+		role?: string;
+		mailbox?: PreflightMailbox;
+		guard: string;
+		beforeWrite?: () => void;
+		signal?: AbortSignal;
+	},
 ): Promise<{ paths: string[]; finalGuard: string; assertUnchanged(): void }> {
-	const { cwd, projectTrusted, instanceDir, guard } = options;
+	const { cwd, projectTrusted, instanceDir, guard, signal } = options;
 	const agentDir = path.resolve(getAgentDir());
-	// Consult the child's trust-scoped settings for npm (including Git dependency installs),
-	// without resolving or saving any of its configured packages during preflight.
-	const npmCommand = sources.some((source) => NATIVE_EXTENSION_SOURCE.test(source))
-		? SettingsManager.create(cwd, agentDir, { projectTrusted }).getNpmCommand()
-		: undefined;
-	const packageOptions = {
-		cwd,
-		agentDir,
-		settingsManager: SettingsManager.inMemory({ npmCommand }),
-		commandOutput: "capture" as const, // Supported by Pi versions with explicit command routing.
+	const packages = new DefaultPackageManager({ cwd, agentDir, settingsManager: SettingsManager.inMemory() });
+	const resolveLocal = (source: string) => packages.resolveExtensionSources([source], { temporary: true });
+	const beforeWrite = () => {
+		signal?.throwIfAborted();
+		options.beforeWrite?.();
 	};
-	const packages = new DefaultPackageManager(packageOptions);
-	const resolve = (source: string) => packages.resolveExtensionSources([source], { temporary: true });
 	const watched = new Map<string, fs.BigIntStats | undefined>();
 	const watchedDirs = new Set<string>();
+	const completedPackages: (() => void)[] = [];
 	const stat = (file: string) => fs.statSync(file, { bigint: true, throwIfNoEntry: false });
 	const watch = (file: string) => {
 		if (!watched.has(file)) watched.set(file, stat(file));
@@ -153,62 +161,35 @@ export async function resolveSpawnExtensions(
 	if (!guardStat?.isFile() || guardFile !== guardFile.replace(PI_UNICODE_SPACES, " ").trim()) {
 		throw new Error(`Pi cannot load "${guard}" as a concrete delete-guard file.`);
 	}
-	const isGuardFile = (file: string, info: fs.BigIntStats | undefined): boolean => {
-		if (!info?.isFile()) return false;
-		// Include hard links as well as symlinks; not every filesystem reports a usable inode.
-		if (guardStat.ino !== 0n && info.ino !== 0n) return info.dev === guardStat.dev && info.ino === guardStat.ino;
-		const real = fs.realpathSync.native(file);
-		return process.platform === "win32" ? real.toLowerCase() === guardFile.toLowerCase() : real === guardFile;
-	};
-	const isGuardEntry = (entry: string): boolean => {
-		// The package resolver returns paths before the extension loader's Unicode-space normalization.
-		const file = entry.replace(PI_UNICODE_SPACES, " ");
-		const info = watch(file);
-		if (!info?.isDirectory()) return isGuardFile(file, info);
-
-		// A manifest-less directory can be loaded as a module by Pi/Jiti. Check its
-		// main/index candidates without importing any extension code in the parent.
-		const manifest = path.join(file, "package.json");
-		let main: string | undefined;
-		if (watch(manifest)?.isFile()) {
-			try {
-				const value = JSON.parse(fs.readFileSync(manifest, "utf8").replace(/^\uFEFF/, ""))?.main;
-				if (typeof value === "string" && value) main = path.resolve(file, value);
-			} catch (error) {
-				if (!(error instanceof SyntaxError)) throw error;
-			}
-		}
-		const candidates = new Set<string>();
-		try { candidates.add(requireFromHere.resolve(file)); } catch { /* Jiti can also resolve TypeScript. */ }
-		if (main) candidates.add(main);
-		for (const stem of [path.join(file, "index"), ...(main ? [main, path.join(main, "index")] : [])]) {
-			for (const suffix of [".ts", ".js", ".mts", ".mjs", ".cts", ".cjs", ".tsx", ".jsx"]) candidates.add(stem + suffix);
-		}
-		const files = [...candidates].flatMap((candidate) => {
-			const info = watch(candidate);
-			return info?.isFile() ? [isGuardFile(candidate, info)] : [];
-		});
-		if (!files.includes(true)) return false;
-		if (files.includes(false)) throw new Error(`Ambiguous delete-guard entry in directory "${file}"; declare the entry file explicitly.`);
-		return true;
-	};
+	const isGuardEntry = makeGuardEntryMatcher(guardFile, guardStat, watch);
 	const assertUnchanged = () => {
+		for (const assertComplete of completedPackages) assertComplete();
 		for (const [file, expected] of watched) {
 			if (revision(stat(file)) !== revision(expected)) throw new Error(`Subagent extension inputs changed before startup: "${file}".`);
 		}
 	};
 
 	const paths: string[] = [];
-	const projections: { source: string; resources: ResourcePaths; plan: ReturnType<typeof planPackageProjection> }[] = [];
+	const projections: { source: string; reloadSource: string; resources: ResourcePaths; plan: ReturnType<typeof planPackageProjection> }[] = [];
 	for (const source of sources) {
 		const remote = NATIVE_EXTENSION_SOURCE.test(source);
 		// A remote resolve may start a new install or refresh in Pi's cache.
-		if (remote) options.beforeWrite?.();
+		signal?.throwIfAborted();
+		if (remote) beforeWrite();
 		try {
-			const resolved = await resolve(source);
+			const resolved: PreflightResolution = remote
+				? await preflightRemoteExtension(source, {
+					cwd, agentDir, instanceDir, projectTrusted, role: options.role, mailbox: options.mailbox, signal, beforeStart: beforeWrite,
+				})
+				: await resolveLocal(source);
+			signal?.throwIfAborted();
+			if (resolved.installFailures?.length) {
+				throw new Error(resolved.installFailures.map(({ message }) => message).join("\n"));
+			}
+			if (resolved.assertComplete) completedPackages.push(resolved.assertComplete);
 			const resources = enabledResources(resolved);
 			const entries = RESOURCE_TYPES.flatMap((type) => resolved[type]);
-			const root = remote ? entries[0]?.metadata.baseDir : path.resolve(cwd, source.trim());
+			const root = resolved.startupSource ?? (remote ? entries[0]?.metadata.baseDir : path.resolve(cwd, source.trim()));
 			if (root && watch(root)?.isDirectory()) {
 				watchDirectory(root);
 				watch(path.join(root, "package.json"));
@@ -221,20 +202,28 @@ export async function resolveSpawnExtensions(
 					watchDirectory(dir);
 				}
 			}
+			const startupSource = resolved.startupSource ?? source;
+			if (resolved.startupSource) {
+				// A resource-less package would otherwise fall back to a direct
+				// directory extension under Pi's local-source rules.
+				if (entries.length === 0) continue;
+				if (!sameResources(resources, enabledResources(await resolveLocal(startupSource)))) {
+					throw new Error("Pi did not reproduce the private install's package resources.");
+				}
+			}
 			const extensions = resources.extensions.filter((entry) => !isGuardEntry(entry));
 			if (extensions.length !== resources.extensions.length) {
 				resources.extensions = extensions;
-				if (RESOURCE_TYPES.some((type) => resources[type].length)) {
-					const plan = planPackageProjection(resources, instanceDir);
-					projections.push({ source, resources, plan });
-					paths.push(plan.dir);
-				}
+				const plan = planPackageProjection(source, resources, instanceDir);
+				projections.push({ source, reloadSource: startupSource, resources, plan });
+				paths.push(plan.dir);
 			} else {
-				// Keep the original source, including a Git ref or an empty/offline package.
-				// Any guard introduced by the child's native resolve is inert at this slot.
-				paths.push(source);
+				// Keep the completed private package for startup/reload when present;
+				// do not send those sources through Pi's shared cache again.
+				paths.push(startupSource);
 			}
 		} catch (error) {
+			if (error instanceof UnconfirmedPreflightStop || (signal?.aborted && error === signal.reason)) throw error;
 			throw new Error(`Cannot safely load subagent extension "${source}": ${(error as Error).message}`, { cause: error });
 		}
 	}
@@ -242,16 +231,16 @@ export async function resolveSpawnExtensions(
 	// instance assets until discovery is complete and dispatch/cwd are revalidated.
 	assertUnchanged();
 	for (const { source, resources, plan } of projections) {
-		options.beforeWrite?.();
+		beforeWrite();
 		plan.write();
 		watch(plan.manifest);
-		if (!sameResources(resources, enabledResources(await resolve(plan.dir)))) {
+		if (!sameResources(resources, enabledResources(await resolveLocal(plan.dir)))) {
 			throw new Error(`Cannot safely load subagent extension "${source}": Pi did not reproduce the filtered package resources.`);
 		}
 	}
 	assertUnchanged();
-	options.beforeWrite?.();
-	const finalGuard = writeFinalGuardEntry(instanceDir, guardFile);
+	beforeWrite();
+	const finalGuard = writeFinalGuardEntry(instanceDir, guardFile, projections.map(({ reloadSource, plan }) => [plan.dir, reloadSource]));
 	watch(finalGuard);
 	return { paths: [...paths, finalGuard], finalGuard, assertUnchanged };
 }

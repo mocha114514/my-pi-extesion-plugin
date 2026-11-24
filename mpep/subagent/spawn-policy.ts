@@ -3,11 +3,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
+import * as Pi from "@earendil-works/pi-coding-agent";
 import { CURRENT_SESSION_VERSION, SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 import { normalizeCliToolList, type AgentConfig } from "./agents.ts";
 import { resolveAgentExtension, resolveSpawnExtensions } from "./extensions.ts";
-import { MCP_SERVERS_ENV, mcpToolNames } from "./mcp.ts";
+import { MCP_DISCOVERY_EXTENSIONS, MCP_SERVERS_ENV } from "./mcp.ts";
 import type { Instance } from "./pool.ts";
 import { describeSchema } from "./schema.ts";
 import { compareStartupDirectories, matchesStartupDirectory, stampStartupDirectory, type StartupDirectoryStamp } from "./startup-directory.ts";
@@ -140,6 +141,19 @@ function readHistoryHeader(fd: number, chunk: Buffer, limit: number): HeaderRead
 
 type FileIdentity = Pick<fs.BigIntStats, "dev" | "ino" | "birthtimeNs">;
 type HistoryPath = string | Buffer;
+
+/** Compare a Pi string path without decoding an on-disk raw POSIX name. */
+export function sameHistoryPath(a: HistoryPath, b: HistoryPath): boolean {
+	if (typeof a === "string" && typeof b === "string") return a === b;
+	const toBytes = (value: HistoryPath): Buffer | undefined => {
+		if (Buffer.isBuffer(value)) return value;
+		const bytes = Buffer.from(value);
+		return bytes.toString("utf8") === value ? bytes : undefined;
+	};
+	const first = toBytes(a);
+	const second = toBytes(b);
+	return !!first && !!second && first.equals(second);
+}
 
 function endsWithBytes(name: Buffer, suffix: Buffer): boolean {
 	return name.subarray(-suffix.length).equals(suffix);
@@ -546,10 +560,9 @@ function checkPinnedHistory(
 	const headerProof = JSON.stringify(original.header);
 	let flushing = false;
 	try {
-		const samePath = selected && (Buffer.isBuffer(file)
-			? Buffer.isBuffer(selected.file) && file.equals(selected.file)
-			: file === selected.file);
-		if (!samePath || !selected || headerProof !== JSON.stringify(selected.header) || held.fd === undefined) throw new Error();
+		if (!selected || !sameHistoryPath(file, selected.file) || headerProof !== JSON.stringify(selected.header) || held.fd === undefined) {
+			throw new Error();
+		}
 		const pinned = fs.fstatSync(held.fd, { bigint: true });
 		if (!pinned.isFile() || !sameKeptFile(original.identity, pinned) || !sameKeptFile(pinned, selected.identity)) throw new Error();
 		const chunk = Buffer.allocUnsafe(4096);
@@ -724,7 +737,12 @@ export async function buildSpawn(
 	parentContext: ExtensionContext,
 	history?: string,
 	verify?: () => void,
+	signal?: AbortSignal,
 ): Promise<SpawnPlan> {
+	signal?.throwIfAborted();
+	if (agent.mcp.length && typeof (Pi as { createMcpExtension?: unknown }).createMcpExtension !== "function") {
+		throw new Error("Subagent MCP requires a Pi host with native MCP support.");
+	}
 	const working = identifyDirectory(cwd);
 	const startupDirectory = instance.meta.startupDirectory ?? stampStartupDirectory(working);
 	if (startupDirectory && !matchesStartupDirectory(startupDirectory, working)) {
@@ -788,10 +806,7 @@ export async function buildSpawn(
 			const disabled = tools.lastIndexOf(`-${name}`);
 			if ((enabled < 0 && disabled < 0) || (required && disabled > enabled)) tools.push(`+${name}`);
 		};
-		// Modifier mode leaves extension registration open; namespace patterns belong only in allowlists.
-		for (const name of mcpToolNames(agent.mcp)) {
-			if (!usesModifiers || !name.includes("*")) addDefault(name);
-		}
+		// MCP authorization is applied to native registrations inside the child, not to name patterns here.
 		if (agent.output) addDefault("submit_result", true);
 		addDefault("request_compaction");
 		args.push("--tools", tools.join(","));
@@ -821,11 +836,12 @@ export async function buildSpawn(
 	if (agent.mcp.length > 0) {
 		// Pi may load these built-ins after filesystem extensions, but neither
 		// registers a tool_call hook. MCP calls still reach the filtered bridge.
-		args.push("--extension", "builtin:tool-search", "--extension", "builtin:codemode");
+		for (const extension of Object.values(MCP_DISCOVERY_EXTENSIONS)) args.push("--extension", extension);
 		extensionSources.push(childMcpPath);
 	}
 	if (agent.output) extensionSources.push(childExtensionPath);
 	const verifyDispatch = () => {
+		signal?.throwIfAborted();
 		verify?.();
 		assertCwd();
 	};
@@ -833,11 +849,15 @@ export async function buildSpawn(
 		cwd: historyCwd ?? working.cwd,
 		projectTrusted: inheritTrust,
 		instanceDir: instance.dir,
+		role: agent.name,
+		mailbox: instance,
 		guard: deleteGuardPath,
 		beforeWrite: verifyDispatch,
+		signal,
 	});
 	for (const extensionPath of extensions.paths) args.push("--extension", extensionPath);
 	const assertSpawnInputs = () => {
+		signal?.throwIfAborted();
 		assertCwd();
 		extensions.assertUnchanged();
 	};

@@ -9,8 +9,8 @@
  *     (just above the editor), one row per instance with a colored status dot,
  *     id, model and thinking level. Capped height with mouse-wheel scrolling.
  *
- * Status colors: running=green, awaiting decision=yellow, kept=blue,
- * recovered leftover=gray.
+ * Display-only transitions take precedence over committed mailbox status.
+ * The indicator shows a transition label when its dot represents one.
  */
 
 import type { ExtensionContext, ThemeColor } from "@earendil-works/pi-coding-agent";
@@ -30,22 +30,33 @@ import type { Instance, InstancePool, InstanceStatus } from "./pool.ts";
 /** Content rows visible before wheel scrolling kicks in. */
 const MAX_VIEWPORT_ROWS = 8;
 
-const STATUS_COLOR: Record<InstanceStatus, ThemeColor> = {
+type WidgetStatus = InstanceStatus | "starting" | "deleting";
+
+const STATUS_COLOR: Record<WidgetStatus, ThemeColor> = {
+	deleting: "warning",
+	starting: "accent",
 	running: "success",
 	awaiting_decision: "warning",
 	kept: "accent",
 	recovered: "dim",
 };
 
-const STATUS_LABEL: Record<InstanceStatus, string> = {
+const STATUS_LABEL: Record<WidgetStatus, string> = {
+	deleting: "deleting",
+	starting: "starting",
 	running: "running",
 	awaiting_decision: "awaiting",
 	kept: "kept",
 	recovered: "leftover",
 };
 
-/** Indicator dot follows the most urgent status in the pool. */
-const STATUS_PRIORITY: InstanceStatus[] = ["running", "awaiting_decision", "kept", "recovered"];
+/** Prefer a transition over ordinary statuses so the indicator does not hide it. */
+const STATUS_PRIORITY: readonly WidgetStatus[] = ["deleting", "starting", "running", "awaiting_decision", "kept", "recovered"];
+
+function widgetStatus(pool: InstancePool, instance: Instance): WidgetStatus {
+	const transition = pool.listTransition(instance);
+	return transition === "starting" || transition === "deleting" ? transition : instance.meta.status;
+}
 
 /** Strip the provider prefix for compact display: "local-x/flash" -> "flash". */
 function shortModel(model: string | undefined): string {
@@ -101,11 +112,12 @@ class SubagentOverlay implements Component {
 
 		const title = ` ${t("subagent.overlayTitle")} (${items.length}) `;
 		const rows = items.map((item) => {
-			const dot = theme.fg(STATUS_COLOR[item.meta.status], "●");
+			const state = widgetStatus(this.pool, item);
+			const dot = theme.fg(STATUS_COLOR[state], "●");
 			const id = item.meta.id;
 			const model = shortModel(item.meta.model);
 			const thinking = item.meta.thinking ?? "default";
-			const status = theme.fg(STATUS_COLOR[item.meta.status], STATUS_LABEL[item.meta.status]);
+			const status = theme.fg(STATUS_COLOR[state], STATUS_LABEL[state]);
 			return { dot, id, model, thinking, status };
 		});
 
@@ -127,13 +139,13 @@ class SubagentOverlay implements Component {
 
 		const slice = rows.slice(this.scrollOffset, this.scrollOffset + this.viewportCap);
 		for (const row of slice) {
-			const content = ` ${row.dot} ${row.id.padEnd(idW)}  ${row.model.padEnd(modelW)}  ${row.thinking.padEnd(thinkW)}  ${row.status}`;
-			// Truncate first, then pad by *visible* width (content carries ANSI
-			// color codes, so String.length would overcount) — keeps the right
-			// border column-aligned across rows with different status lengths.
-			const truncated = truncateToWidth(content, boxWidth - 2, "");
-			const pad = Math.max(0, boxWidth - 2 - visibleWidth(truncated));
-			lines.push(border("│") + truncated + " ".repeat(pad) + border("│"));
+			const columns = ` ${row.dot} ${row.id.padEnd(idW)}  ${row.model.padEnd(modelW)}  ${row.thinking.padEnd(thinkW)}`;
+			// Give the status its own width budget so a long ID or model does not
+			// hide a transition. Count terminal cells, not ANSI escape sequences.
+			const clipped = truncateToWidth(columns, boxWidth - 4 - plain(row.status), "");
+			const content = `${clipped}  ${row.status}`;
+			const pad = Math.max(0, boxWidth - 2 - plain(content));
+			lines.push(border("│") + content + " ".repeat(pad) + border("│"));
 		}
 
 		const scrolled = items.length > this.viewportCap;
@@ -167,20 +179,24 @@ class SubagentIndicator implements Component {
 		const items = this.pool.list();
 		if (items.length === 0) return [];
 		const theme = this.ctx.ui.theme;
-		const top = STATUS_PRIORITY.find((s) => items.some((i) => i.meta.status === s)) ?? "kept";
+		const statuses = new Set(items.map(item => widgetStatus(this.pool, item)));
+		const top = STATUS_PRIORITY.find(status => statuses.has(status)) ?? "kept";
 		const dot = theme.fg(STATUS_COLOR[top], "●");
 		const label = theme.fg("dim", t("subagent.indicator", { count: items.length }));
-		return [truncateToWidth(` ${dot} ${label}`, Math.max(1, width))];
+		const transition = top === "starting" || top === "deleting" ? theme.fg(STATUS_COLOR[top], ` · ${top}`) : "";
+		return [truncateToWidth(` ${dot} ${label}${transition}`, Math.max(1, width))];
 	}
 }
 
 export interface SubagentWidgetController {
+	/** Repaint after changing a local transition that does not emit a pool change. */
+	refresh(): void;
 	dispose(): void;
 }
 
 /** Mount the indicator widget and wire the click-to-toggle overlay. */
 export function installSubagentWidget(ctx: ExtensionContext, pool: InstancePool): SubagentWidgetController {
-	if (!ctx.hasUI || ctx.mode !== "tui") return { dispose() {} };
+	if (!ctx.hasUI || ctx.mode !== "tui") return { refresh() {}, dispose() {} };
 
 	let tui: TUI | undefined;
 	let overlayHandle: OverlayHandle | undefined;
@@ -253,7 +269,7 @@ export function installSubagentWidget(ctx: ExtensionContext, pool: InstancePool)
 	// Live refresh; auto-close the overlay when the last instance goes away.
 	// While open, re-anchor on pool changes so the bottom edge stays glued to
 	// the indicator even when the item count (and thus height) changes.
-	const unsubscribe = pool.onChange(() => {
+	const refresh = () => {
 		if (pool.list().length === 0) {
 			closeOverlay();
 		} else if (overlayHandle && overlayAnchorRow !== undefined) {
@@ -261,7 +277,8 @@ export function installSubagentWidget(ctx: ExtensionContext, pool: InstancePool)
 			openOverlay(overlayAnchorRow);
 		}
 		tui?.requestRender();
-	});
+	};
+	const unsubscribe = pool.onChange(refresh);
 
 	// Terminal resizes move the indicator row; the absolute anchor we captured
 	// at click time would then be stale (panel could cover the indicator).
@@ -270,6 +287,7 @@ export function installSubagentWidget(ctx: ExtensionContext, pool: InstancePool)
 	process.stdout.on("resize", onResize);
 
 	return {
+		refresh,
 		dispose() {
 			unsubscribe();
 			process.stdout.off("resize", onResize);

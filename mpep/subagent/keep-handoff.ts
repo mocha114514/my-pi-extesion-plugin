@@ -3,11 +3,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { finishRecordBarrier, publishDurable, syncCacheDirectories } from "./durable-storage.ts";
 import {
-	clearKeepPosixWitness, reserveKeepPosixWitness, rollbackKeepPosixWitness,
+	clearKeepPosixWitness, KeepPosixIdentityChanged, reserveKeepPosixWitness, rollbackKeepPosixWitness,
 	sealKeepPosixWitness, verifyKeepPosixWitness,
 } from "./keep-posix-witness.ts";
 import { isValidMeta, META_FILE, type InstanceMeta } from "./mailbox-meta.ts";
-import { releaseKeptHistoryPin, restoreKeptHistoryReader, type KeptHistoryPin } from "./spawn-policy.ts";
+import { releaseKeptHistoryPin, restoreKeptHistoryReader, sameHistoryPath, type KeptHistoryPin } from "./spawn-policy.ts";
 
 const HANDOFF = ".keep-handoff.json";
 // This companion remains valid across removal of HANDOFF. It is either an
@@ -22,21 +22,24 @@ export interface PendingKeep {
 	readonly text: string;
 	readonly historyPin: KeptHistoryPin;
 	proof?: string;
+	/** A positively invalidated unanchored reader, not an empty intent or a receipt. */
+	historyUnavailable?: true;
 	handedOff?: true;
 	/** An empty journal recovered from another lease does not prove that the
 	 * old process never observed a file while an upgrade was failing. */
 	freezeEmpty?: boolean;
-	/** Only a confirm record surviving alone can be automatically revalidated. */
+	/** A conditional ACK, without an unfinished primary handoff. */
 	confirmOnly?: boolean;
 }
 
 const reservations = new WeakMap<PendingKeep, Held>();
 
-function historyProof(held: Held): string {
+function historyProof(held: Held, unanchoredPosix = false): string {
 	const { file, identity, header } = held.selection;
 	const name = Buffer.isBuffer(file) ? file.subarray(file.lastIndexOf(0x2f) + 1) : Buffer.from(path.basename(file));
 	return createHash("sha256").update(JSON.stringify([
-		name.toString("base64"), identity.dev.toString(), identity.ino.toString(), identity.birthtimeNs.toString(), header,
+		name.toString("base64"), identity.dev.toString(), identity.ino.toString(),
+		unanchoredPosix ? "unanchored-posix-keep" : identity.birthtimeNs.toString(), header,
 	])).digest("hex");
 }
 
@@ -60,6 +63,7 @@ function decodeWorking(value: unknown): Working | undefined {
 function record(pending: PendingKeep, phase: Phase): string {
 	return JSON.stringify({
 		version: 1, phase, meta: pending.meta, working: encodeWorking(pending.historyPin.working), history: pending.proof ?? null,
+		historyUnavailable: pending.historyUnavailable,
 	}) + "\n";
 }
 
@@ -69,15 +73,31 @@ function record(pending: PendingKeep, phase: Phase): string {
 export function handOffKeep(dir: string, pending: PendingKeep, transferOnly = false): void {
 	const held = pending.historyPin.held;
 	const wasEmpty = !pending.proof;
+	if (pending.confirmOnly && wasEmpty && !held) {
+		// A second handoff must not replace a confirmed empty keep with an
+		// unfinished empty intent, which cold recovery can only explicitly drop.
+		publishDurable(path.join(dir, CLAIM), record(pending, "confirm"));
+		return;
+	}
 	if (held && process.platform === "win32") {
 		const proof = historyProof(held);
 		if (pending.proof && pending.proof !== proof) throw new Error("The pending keep history binding changed.");
 		pending.proof = proof;
 	} else if (held && !pending.proof) {
-		pending.proof = reserveKeepPosixWitness(dir, held);
-		reservations.set(pending, held);
+		try {
+			pending.proof = reserveKeepPosixWitness(dir, held);
+			reservations.set(pending, held);
+		} catch (error) {
+			if (!transferOnly || !(error instanceof KeepPosixIdentityChanged)) throw error;
+			// The original name was positively invalidated before an anchor was
+			// available. Persist a drop-only binding, never an empty transaction
+			// or a credential that can authenticate another file after FD release.
+			pending.proof = historyProof(held, true);
+			pending.historyUnavailable = true;
+		}
 	}
-	if (pending.handedOff && held && wasEmpty) {
+	pending.confirmOnly = false;
+	if (pending.handedOff && held && wasEmpty && pending.proof) {
 		// If the primary upgrade fails, the companion still proves A. If
 		// writing the companion fails instead, the live retry below the pool's
 		// error boundary attempts the primary with the already captured proof.
@@ -85,11 +105,17 @@ export function handOffKeep(dir: string, pending: PendingKeep, transferOnly = fa
 	}
 	publishDurable(path.join(dir, HANDOFF), record(pending, "pending"), () => { pending.handedOff = true; });
 	pending.handedOff = true;
-	if (!transferOnly && held && process.platform !== "win32" && pending.proof) {
-		if (reservations.get(pending) === held) {
-			sealKeepPosixWitness(dir, pending.proof, held);
-			reservations.delete(pending);
-		} else verifyKeepPosixWitness(dir, pending.proof, held, false);
+	if (held && process.platform !== "win32" && pending.proof && !pending.historyUnavailable) {
+		try {
+			if (transferOnly || reservations.get(pending) === held) {
+				sealKeepPosixWitness(dir, pending.proof, held);
+				reservations.delete(pending);
+			} else verifyKeepPosixWitness(dir, pending.proof, held, false);
+		} catch (error) {
+			// A known broken binding remains a fence, with its original proof.
+			// I/O failures instead retain the live reader and lease for another try.
+			if (!transferOnly || !(error instanceof KeepPosixIdentityChanged)) throw error;
+		}
 	}
 }
 
@@ -102,7 +128,8 @@ function readRecord(dir: string, name: string, live: InstanceMeta): PendingKeep 
 	const meta = saved?.meta;
 	if (saved?.version !== 1 || !isValidMeta(meta) || meta.status !== "kept" ||
 		(name === CLAIM ? saved.phase !== "claim" && saved.phase !== "confirm" : saved.phase !== undefined && saved.phase !== "pending") ||
-		(saved.history !== null && (typeof saved.history !== "string" || !/^[0-9a-f]{64}$/.test(saved.history)))) {
+		(saved.history !== null && (typeof saved.history !== "string" || !/^[0-9a-f]{64}$/.test(saved.history))) ||
+		(saved.historyUnavailable !== undefined && (saved.historyUnavailable !== true || saved.history === null || saved.phase === "confirm"))) {
 		throw new Error(`Invalid keep handoff: ${file}`);
 	}
 	if (meta.sessionId !== live.sessionId || meta.id !== live.id || meta.dispatchId !== live.dispatchId ||
@@ -116,7 +143,8 @@ function readRecord(dir: string, name: string, live: InstanceMeta): PendingKeep 
 	const resumed = live.status === "kept" ? live : meta;
 	return {
 		meta: resumed, text: `${JSON.stringify(resumed, null, 2)}\n`, handedOff: true,
-		proof: saved.history ?? undefined, freezeEmpty: saved.history === null, confirmOnly: saved.phase === "confirm",
+		proof: saved.history ?? undefined, historyUnavailable: saved.historyUnavailable,
+		freezeEmpty: saved.history === null, confirmOnly: saved.phase === "confirm",
 		historyPin: { working: decodeWorking(saved.working), startupCwd: meta.cwd, startupDirectory: meta.startupDirectory },
 	};
 }
@@ -128,14 +156,22 @@ export function recoverKeepHandoff(dir: string, live: InstanceMeta): PendingKeep
 	if (shadow?.proof) {
 		if (primary.proof && primary.proof !== shadow.proof) throw new Error("Conflicting keep history credentials.");
 		primary.proof = shadow.proof;
+		primary.historyUnavailable ??= shadow.historyUnavailable;
 		primary.freezeEmpty = false;
 	}
 	return primary;
 }
 
 export function restoreKeepReader(dir: string, pending: PendingKeep): void {
+	if (pending.historyUnavailable) throw new Error("The unfinished keep has no transferable history identity; only explicit drop can abandon it.");
 	const { proof, historyPin } = pending;
 	if (!proof) {
+		if (historyPin.held?.fd !== undefined) {
+			// The late reader survived a failure before the witness was reserved.
+			// Upgrade the empty intent before retrying either metadata or ACK.
+			handOffKeep(dir, pending);
+			return;
+		}
 		// An empty *unfinished* handoff can mean that every attempted write of
 		// A's proof failed. Even an empty directory is not a successful retry:
 		// that would lift the gate before A (or a different file) reappears.
@@ -158,14 +194,11 @@ export function restoreKeepReader(dir: string, pending: PendingKeep): void {
  * This path is read-only: it must not repair or create a witness. */
 export function assertCompletedKeepSource(dir: string, pending: PendingKeep, file: string): void {
 	const { proof } = pending;
-	if (!proof) {
-		if (pending.freezeEmpty) throw new Error("The prior keep cannot authenticate this session history for cold resume.");
-		return;
-	}
+	if (!proof || pending.historyUnavailable) throw new Error("The prior keep cannot authenticate this session history for resume.");
 	const pin: KeptHistoryPin = { ...pending.historyPin, held: undefined };
 	try {
 		restoreKeptHistoryReader(dir, pending.meta.sessionId, pin, candidate => {
-			if (candidate.selection.file.toString() !== file) return false;
+			if (!sameHistoryPath(candidate.selection.file, file)) return false;
 			if (process.platform === "win32") return historyProof(candidate) === proof;
 			verifyKeepPosixWitness(dir, proof, candidate, true);
 			return true;
@@ -175,6 +208,7 @@ export function assertCompletedKeepSource(dir: string, pending: PendingKeep, fil
 
 /** An ACK cannot certify a POSIX link lost during its own directory flush. */
 export function verifyAckWitness(dir: string, pending: PendingKeep): void {
+	assertAckHasBinding(pending);
 	if (process.platform !== "win32" && pending.proof && pending.historyPin.held) {
 		verifyKeepPosixWitness(dir, pending.proof, pending.historyPin.held, true);
 	}
@@ -186,9 +220,16 @@ export function syncKeepAck(dir: string): void {
 	finishRecordBarrier(path.join(dir, META_FILE));
 }
 
+function assertAckHasBinding(pending: PendingKeep): void {
+	if (pending.historyUnavailable || (!pending.proof && pending.historyPin.held?.fd !== undefined)) {
+		throw new Error("Cannot acknowledge a keep without binding its pinned session history.");
+	}
+}
+
 /** A recoverable conditional receipt covers the unlink and the final device
  * flush. The caller must check the live history AFTER this function returns. */
 export function acknowledgeKeepHandoff(dir: string, pending: PendingKeep): void {
+	assertAckHasBinding(pending);
 	publishDurable(path.join(dir, CLAIM), record(pending, "confirm"));
 	const file = path.join(dir, HANDOFF);
 	if (fs.lstatSync(file, { throwIfNoEntry: false })) fs.unlinkSync(file);

@@ -11,7 +11,10 @@ function resolveShell(file, options) {
 	if (isAbsolute(file)) return file;
 	const cwd = options.cwd ?? process.cwd();
 	if (file.includes('/')) return resolve(cwd, file);
-	for (const dir of (options.env?.PATH ?? process.env.PATH ?? '/usr/bin:/bin').split(delimiter)) {
+	// Node searches the default POSIX PATH when an explicit env omits PATH.
+	// An empty PATH is different: it searches the supplied cwd only.
+	const searchPath = (options.env == null ? process.env.PATH : options.env.PATH) ?? '/usr/bin:/bin';
+	for (const dir of searchPath.split(delimiter)) {
 		const candidate = resolve(cwd, dir, file);
 		try {
 			accessSync(candidate, constants.X_OK);
@@ -46,4 +49,8 @@ function installForRpcRoot(helper) {
 // fork() inherits --require via execArgv, but not the consumed marker. Such a
 // child must keep its native spawn implementation and run its own entry point.
 const helper = process.env.MPEP_POSIX_GROUP_EXECUTABLE;
-if (helper !== undefined) installForRpcRoot(helper);
+if (helper !== undefined && process.env.MPEP_POSIX_BASH_ADAPTER_TOKEN === undefined) installForRpcRoot(helper);
+
+// The standalone Pi extension uses the same resolver without patching Bun's
+// child_process module. Its marker distinguishes that path from the preload.
+module.exports = { resolveShell };

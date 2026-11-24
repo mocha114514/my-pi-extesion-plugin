@@ -1,7 +1,7 @@
 /** On-disk mailbox schema and read views. A provisional kept-read record is not an acknowledgement. */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { canonicalId } from "./paths.ts";
+import { canonicalId, type MainSessionIdentity } from "./paths.ts";
 import { recoveryMailbox } from "./retired-pools.ts";
 import { isStartupDirectoryStamp, type StartupDirectoryStamp } from "./startup-directory.ts";
 import type { RunTiming } from "./timing.ts";
@@ -13,6 +13,8 @@ export const SAFE_ID = /^[A-Za-z0-9_-]+$/;
 export type InstanceStatus = "running" | "awaiting_decision" | "kept" | "recovered";
 
 export interface InstanceMeta extends RunTiming {
+	/** Recorded on creation only; old unbound mailboxes cannot acquire this identity by discovery. */
+	readonly mainSession?: MainSessionIdentity;
 	readonly id: string;
 	agent: string;
 	/** Absolute working directory, fixed at creation; absent on older metadata. */
@@ -37,6 +39,8 @@ export interface InstanceMeta extends RunTiming {
 	lastError?: string;
 	/** Warm continuations honor the spawn-time contract, not edited agent definitions. */
 	hasStructuredOutput?: boolean;
+	/** The terminal response hit the provider token limit, including when output.json is intact. */
+	outputTruncated?: true;
 	/** Identifies the dispatch that committed, even when wall-clock timestamps coincide. */
 	dispatchId?: string;
 	/** An abort or admitted drop may revoke delivery even if the child left output on disk. */
@@ -89,6 +93,7 @@ export function isValidMeta(value: unknown): value is InstanceMeta {
 		(r.unread === undefined || typeof r.unread === "boolean") &&
 		(r.readMailbox === undefined || typeof r.readMailbox === "string") &&
 		(r.lastError === undefined || typeof r.lastError === "string") &&
+		(r.outputTruncated === undefined || r.outputTruncated === true) &&
 		(r.hasStructuredOutput === undefined || typeof r.hasStructuredOutput === "boolean") &&
 		(r.dispatchId === undefined || (typeof r.dispatchId === "string" && /^[a-f0-9-]{36}$/.test(r.dispatchId))) &&
 		(r.resultSuppressed === undefined || r.resultSuppressed === true) &&

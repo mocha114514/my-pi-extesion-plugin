@@ -17,8 +17,9 @@ function canonicalPath(input: string): string {
 	const missing: string[] = [];
 	for (;;) {
 		try {
-			const real = join(realpathSync.native(current), ...missing.reverse());
-			return process.platform === "win32" ? real.toLowerCase() : real;
+			// On Windows the native result already gives the existing entry's
+			// spelling; folding case would merge distinct case-sensitive entries.
+			return join(realpathSync.native(current), ...missing.reverse());
 		} catch (error) {
 			// Pi already knows the filename before the first turn materializes it.
 			// Resolve the existing prefix so a symlinked session directory still aliases.
@@ -31,12 +32,36 @@ function canonicalPath(input: string): string {
 	}
 }
 
-/** A file-backed main session has one key across CWDs, hosts and symlink aliases. */
+export interface MainSessionIdentity {
+	readonly kind: "file" | "memory";
+	readonly sessionId: string;
+	/** Canonical session-file path, or canonical cwd for an in-memory session. */
+	readonly path: string;
+}
+
+export function mainSessionIdentity(sessionFile: string | undefined, cwd: string, sessionId: string): MainSessionIdentity {
+	if (!sessionId || sessionId.includes("\0")) throw new Error("Invalid subagent main-session ID.");
+	return sessionFile
+		? { kind: "file", sessionId, path: canonicalPath(resolve(cwd, sessionFile)) }
+		: { kind: "memory", sessionId, path: canonicalPath(cwd) };
+}
+
+function hashIdentity(version: string, values: readonly string[]): string {
+	return `${version}-${createHash("sha256").update(JSON.stringify(values)).digest("hex")}`;
+}
+
+export function mainSessionStorageKey(identity: MainSessionIdentity): string {
+	return hashIdentity("v3", [identity.kind, identity.path, identity.sessionId]);
+}
+
 export function mainSessionKey(sessionFile: string | undefined, cwd: string, sessionId: string): string {
-	const identity = sessionFile
-		? ["file", canonicalPath(resolve(cwd, sessionFile))]
-		: ["memory", canonicalPath(cwd), sessionId];
-	return `v2-${createHash("sha256").update(JSON.stringify(identity)).digest("hex")}`;
+	return mainSessionStorageKey(mainSessionIdentity(sessionFile, cwd, sessionId));
+}
+
+/** A lookup hint only. The old file key did not encode the session ID. */
+export function legacyV2MainSessionKey(identity: MainSessionIdentity): string {
+	const oldPath = process.platform === "win32" ? identity.path.toLowerCase() : identity.path;
+	return hashIdentity("v2", identity.kind === "file" ? [identity.kind, oldPath] : [identity.kind, oldPath, identity.sessionId]);
 }
 
 export function subagentRoot(): string {
@@ -52,8 +77,14 @@ export function sessionsDir(): string {
 	return join(subagentRoot(), "sessions");
 }
 
+/** Pre-v2 stored the sanitized session ID verbatim. Never probe a versioned key as pre-v2. */
+export function legacySessionIdDirectory(identity: MainSessionIdentity): string | undefined {
+	const id = sanitizeId(identity.sessionId);
+	return id && !/^v[23]-[a-f0-9]{64}$/i.test(id) ? join(sessionsDir(), id) : undefined;
+}
+
 function checkedSessionKey(key: string): string {
-	if (!/^v2-[a-f0-9]{64}$/.test(key)) throw new Error("Invalid subagent main-session key.");
+	if (!/^v[23]-[a-f0-9]{64}$/.test(key)) throw new Error("Invalid subagent main-session key.");
 	return key;
 }
 

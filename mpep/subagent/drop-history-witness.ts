@@ -73,9 +73,13 @@ export function clearDropHistoryAlias(pin: KeptHistoryPin): void {
 			throw new Error("The drop history witness directory changed during cleanup.");
 		}
 		const result = nativeDropHistoryWitness("clean", root, transaction.nonce);
-		if (result !== "absent" && result !== "unlinked" && !(result === "other" && !transaction.mayHaveLinked)) {
+		const unrelated = !transaction.mayHaveLinked && (result === "other" || result === "invalid-proof");
+		if (result !== "absent" && result !== "unlinked" && !unrelated) {
 			throw new Error(`Cannot confirm cleanup of the drop history witness (${result}).`);
 		}
+		// Prepare never creates an alias. An occupied/malformed proof still
+		// prevents this drop, but cannot make later keep retries owe cleanup.
+		if (unrelated && result === "invalid-proof") reportQuarantine(transaction.leaseDir, "invalid proof");
 		outstanding.delete(pin);
 	} finally { fs.closeSync(root); }
 }

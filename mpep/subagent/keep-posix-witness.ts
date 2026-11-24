@@ -20,8 +20,12 @@ const STAT = { bigint: true, throwIfNoEntry: false } as const;
 const DIRECTORY_FLAGS = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY;
 const reservations = new WeakMap<Held, { proof: string; inode: Inode }>();
 
+/** A successful inspection proved a missing or different binding. A failed
+ * syscall (even ENOENT after an earlier successful stat) is not that proof. */
+export class KeepPosixIdentityChanged extends Error {}
+
 function unverified(): Error {
-	return new Error("Cannot verify the original POSIX keep history. Restore the original and its witness, or choose explicit drop to discard the mailbox.");
+	return new KeepPosixIdentityChanged("Cannot verify the original POSIX keep history. Restore the original and its witness, or choose explicit drop to discard the mailbox.");
 }
 
 function sameInode(a: Inode, b: Inode): boolean {

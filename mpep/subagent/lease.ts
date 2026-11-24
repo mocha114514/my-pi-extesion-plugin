@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { hostname } from "node:os";
-import { dirname, join, sep, toNamespacedPath } from "node:path";
+import { basename, dirname, join, sep, toNamespacedPath } from "node:path";
+import { finishRecordBarrier, syncCacheDirectories } from "./durable-storage.ts";
 import { comparePosixLeaseIdentity, getPosixLeaseIdentity, type PosixLeaseIdentity } from "./posix-lease-identity.ts";
 import { recoverPosixProcessTree, syncPosixDirectory, type PosixProcessTree } from "./posix-process-supervisor.ts";
-import { getSelfStartId, processStartIdsProveReuse, readProcessStartId } from "./process-reaper.ts";
+import { getSelfStartId, linuxZombieOwner, processStartIdsProveReuse, readProcessStartId } from "./process-reaper.ts";
 import type { WriterRecovery } from "./storage-recovery.ts";
 import { getWindowsBootId, isPriorWindowsBoot, recoverWindowsProcessTree, type WindowsProcessTree } from "./windows-process-job.ts";
 
@@ -18,6 +19,7 @@ interface Owner extends ProcessIdentity {
 	token: string;
 	windowsBootId?: string;
 	posixIdentity?: PosixLeaseIdentity;
+	migrationTarget?: string;
 }
 
 type WriterTree = WindowsProcessTree | PosixProcessTree;
@@ -259,6 +261,24 @@ export class InstanceLease {
 		mark(`${this.slot}.released`);
 	}
 
+	/** Retire the old election before moving its payload. A cooperating old
+	 * binary sees a foreign owner even after this process exits. */
+	sealForMigration(target: string): void {
+		this.assertHeld();
+		const current = dirname(this.slot);
+		const rolling = dirname(current);
+		const next = Number(basename(current)) + 1;
+		if (basename(rolling) !== ".rolling" || !Number.isSafeInteger(next) || !MIGRATION_TARGET.test(target)) {
+			throw new Error("Invalid subagent lease migration fence.");
+		}
+		// Publish a successor, never replace the held record: a delayed old
+		// contender trying to publish this generation must lose at rename.
+		publishOwner(rolling, next, {
+			pid: process.pid, host: MIGRATED_LEASE_HOST, token: randomUUID(), migrationTarget: target,
+		}, true);
+		finishMigrationFence(rolling, join(rolling, String(next), "owner.json"));
+	}
+
 	prepareWriter(tree?: WriterTree): string | undefined {
 		this.assertHeld();
 		publishRecord(`${this.slot}.writer`, { state: "starting", tree }, tree?.kind === "posix-supervisor");
@@ -316,11 +336,28 @@ export interface ForeignOwner {
 	writerKind?: "windows-job" | "posix-supervisor";
 	/** Recheck transient receipt I/O or an armed POSIX gate still missing its drain proof. */
 	writerReceiptRetry?: true;
+	/** Only a sealed legacy election can name the migration destination. */
+	migrationTarget?: string;
 }
 
 export type LeaseClaim = { lease: InstanceLease } | { foreignOwner: ForeignOwner };
 
 const GENERATION = /^(0|[1-9]\d*)$/;
+const MIGRATION_TARGET = /^v3-[a-f0-9]{64}$/;
+const MIGRATED_LEASE_HOST = "<mpep:migrated-lease>";
+
+function publishOwner(dir: string, generation: number, owner: Owner, durable = false): void {
+	// On Windows mkdtemp's suffix can exceed MAX_PATH even for a legal instance key.
+	const staging = fs.mkdtempSync(toNamespacedPath(join(dir, `.claim-${generation}-`)));
+	try {
+		fs.writeFileSync(join(staging, "owner.json"), JSON.stringify(owner), { flag: "wx", mode: 0o600, flush: durable });
+		if (durable) syncCacheDirectories(join(dir, basename(staging)));
+		// Neither Windows nor POSIX can replace a populated directory by rename.
+		fs.renameSync(staging, join(dir, String(generation)));
+	} finally {
+		try { fs.rmSync(staging, { recursive: true, force: true }); } catch { /* Only our staging path. */ }
+	}
+}
 
 function readFloor(file: string): number {
 	const floor = readRecord<number>(file);
@@ -363,10 +400,7 @@ export function claimInstanceLease(dir: string): LeaseClaim {
 	return elect(rolling, false, witnessRoot);
 }
 
-/** Publish complete, non-replaceable election slots; the floor fences delayed contenders. */
-function elect(dir: string, sealLegacy: boolean, witnessRoot?: WitnessRootIdentity): LeaseClaim {
-	const floorFile = join(dir, ".floor");
-	let posixIdentity: PosixLeaseIdentity | undefined;
+function readTip(dir: string, floorFile: string) {
 	for (;;) {
 		const floor = readFloor(floorFile);
 		let generation = floor;
@@ -383,8 +417,40 @@ function elect(dir: string, sealLegacy: boolean, witnessRoot?: WitnessRootIdenti
 		// rather than using an obsolete predecessor or treating it as genesis.
 		if (readFloor(floorFile) !== floor) continue;
 		if (!previous && floor > 0) throw new Error(`Missing subagent lease floor slot: ${dir}`);
+		return { floor, generation, previous };
+	}
+}
+
+function finishMigrationFence(rolling: string, ownerFile: string): void {
+	syncCacheDirectories(rolling);
+	// The lease can be on a different Darwin volume from the payload. A full
+	// flush of moved metadata cannot seal this old election's write cache.
+	finishRecordBarrier(ownerFile);
+}
+
+/** Verify and reseal a previously published migration fence without electing on the old key. */
+export function confirmMigrationFence(dir: string, target: string): void {
+	const rolling = join(dir, ".rolling");
+	const { previous } = readTip(rolling, join(rolling, ".floor"));
+	if (previous?.owner.host !== MIGRATED_LEASE_HOST || previous.owner.migrationTarget !== target ||
+		hasMarker(`${previous.slot}.released`)) {
+		throw new LeaseLostError("Cannot verify the legacy subagent migration fence.");
+	}
+	finishMigrationFence(rolling, previous.slot);
+}
+
+/** Publish complete, non-replaceable election slots; the floor fences delayed contenders. */
+function elect(dir: string, sealLegacy: boolean, witnessRoot?: WitnessRootIdentity): LeaseClaim {
+	const floorFile = join(dir, ".floor");
+	let posixIdentity: PosixLeaseIdentity | undefined;
+	for (;;) {
+		const { floor, generation, previous } = readTip(dir, floorFile);
 		if (previous && !hasMarker(`${previous.slot}.released`)) {
-			const { pid, host } = previous.owner;
+			const { pid, host, migrationTarget } = previous.owner;
+			if (host === MIGRATED_LEASE_HOST) {
+				return { foreignOwner: { pid, host, migrationTarget: typeof migrationTarget === "string" && MIGRATION_TARGET.test(migrationTarget)
+					? migrationTarget : undefined } };
+			}
 			const posixBoot = previous.owner.posixIdentity === undefined ? undefined :
 				comparePosixLeaseIdentity(previous.owner.posixIdentity, posixIdentity ??= getPosixLeaseIdentity());
 			const priorBoot = posixBoot === "prior-boot" ||
@@ -394,7 +460,8 @@ function elect(dir: string, sealLegacy: boolean, witnessRoot?: WitnessRootIdenti
 			// records without POSIX evidence, permits local process/receipt checks.
 			if (!priorBoot) {
 				const local = posixBoot === undefined ? host === localHost : posixBoot === "same-boot";
-				if (!local || !processProvenDead(previous.owner)) {
+				const ownerExited = local && ((posixBoot === "same-boot" && linuxZombieOwner(pid)) || processProvenDead(previous.owner));
+				if (!ownerExited) {
 					if (readFloor(floorFile) !== floor) continue;
 					return { foreignOwner: { pid, host } };
 				}
@@ -418,17 +485,11 @@ function elect(dir: string, sealLegacy: boolean, witnessRoot?: WitnessRootIdenti
 			windowsBootId: sealLegacy ? undefined : getWindowsBootId(),
 			posixIdentity: sealLegacy ? undefined : (posixIdentity ??= getPosixLeaseIdentity()),
 		};
-		// On Windows mkdtemp's suffix can exceed MAX_PATH even for a legal instance key.
-		const staging = fs.mkdtempSync(toNamespacedPath(join(dir, `.claim-${generation}-`)));
 		try {
-			fs.writeFileSync(join(staging, "owner.json"), JSON.stringify(candidate), { flag: "wx", mode: 0o600 });
-			// Neither Windows nor POSIX can replace a populated directory by rename.
-			fs.renameSync(staging, generationDir);
+			publishOwner(dir, generation, candidate);
 		} catch (error) {
 			if (readFloor(floorFile) > generation || readOwner(slot)) continue;
 			throw error;
-		} finally {
-			try { fs.rmSync(staging, { recursive: true, force: true }); } catch { /* Only our staging path. */ }
 		}
 		if (readFloor(floorFile) > generation) {
 			// Publication in a pruned slot is inert. All occupants below the floor

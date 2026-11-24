@@ -148,6 +148,10 @@ class RetirementQueue {
 		for (const [key, release] of session) this.deliverRelease(sessionKey, session, key, release);
 	}
 
+	hasProjected(sessionKey: string, childSessionId: string, mailbox: string): boolean {
+		return this.projected.get(sessionKey)?.get(childSessionId) === mailbox;
+	}
+
 	markProjected(sessionKey: string, childSessionId: string, mailbox: string): boolean {
 		let mailboxes = this.projected.get(sessionKey);
 		if (!mailboxes) this.projected.set(sessionKey, mailboxes = new Map());
@@ -225,24 +229,28 @@ const host = globalThis as typeof globalThis & {
 	[pendingReaps]?: Set<LegacyPool>;
 };
 
-function upgradeV2Queue(): void {
+function existingQueue(): RetirementQueue | undefined {
 	const current = host[slot];
-	if (!current) return;
-	// Old timers, reporters and the registered exit hook hold this exact queue.
-	Object.setPrototypeOf(current, RetirementQueue.prototype);
-	current.upgradeV2Pending();
+	if (current && typeof current.hasProjected !== "function") {
+		// A downgraded runner can put its older prototype back even while this
+		// module is cached. Repair on access, preserving the queue object held
+		// by old timers, reporters and the exit hook, including in-flight stops.
+		Object.setPrototypeOf(current, RetirementQueue.prototype);
+		current.upgradeV2Pending();
+	}
+	return current;
 }
 
-upgradeV2Queue();
+existingQueue();
 
 function queue(): RetirementQueue {
-	if (!host[slot]) {
-		const created = new RetirementQueue();
-		host[slot] = created;
-		// Keep the exit fallback even if the extension is disposed or disabled.
-		process.once("exit", () => created.beforeExit());
-	}
-	return host[slot];
+	const current = existingQueue();
+	if (current) return current;
+	const created = new RetirementQueue();
+	host[slot] = created;
+	// Keep the exit fallback even if the extension is disposed or disabled.
+	process.once("exit", () => existingQueue()?.beforeExit());
+	return created;
 }
 
 function legacyClient(pool: LegacyPool, instance: Instance): RpcSubprocess | undefined {
@@ -470,7 +478,7 @@ export function adoptLegacyPendingReaps(): void {
 export function adoptV1Retirements(): void {
 	// If the old disposer created v2 for its first retirement, take it over now,
 	// before that installation's first timer can run.
-	upgradeV2Queue();
+	existingQueue();
 	const legacy = host[v1];
 	if (!legacy || legacy.exiting) return;
 	legacy.exiting = true;
@@ -500,7 +508,11 @@ export function onRetiredLeaseRelease(sessionKey: string, listener: ReleaseListe
 }
 
 export function retryRetiredLeaseReleases(sessionKey: string): void {
-	host[slot]?.retryReleases(sessionKey);
+	existingQueue()?.retryReleases(sessionKey);
+}
+
+export function hasProjectedRecoveryReminder(sessionKey: string, childSessionId: string, mailbox: string): boolean {
+	return queue().hasProjected(sessionKey, childSessionId, mailbox);
 }
 
 export function markRecoveryReminderProjected(sessionKey: string, childSessionId: string, mailbox: string): boolean {
@@ -508,9 +520,9 @@ export function markRecoveryReminderProjected(sessionKey: string, childSessionId
 }
 
 export function forgetRecoveryReminderProjection(sessionKey: string, childSessionId: string): void {
-	host[slot]?.forgetProjection(sessionKey, childSessionId);
+	existingQueue()?.forgetProjection(sessionKey, childSessionId);
 }
 
 export function flushRetiredPoolsBeforeExit(): void {
-	host[slot]?.beforeExit();
+	existingQueue()?.beforeExit();
 }

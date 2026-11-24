@@ -122,13 +122,17 @@ function payloadNames(dir: string): string[] | Buffer[] {
 }
 
 function isAnchorName(name: string | Buffer): boolean {
-	return typeof name === "string" ? name.toLowerCase() === ANCHOR : name.equals(ANCHOR_BYTES);
+	// NTFS can store a case-variant payload alongside the actual marker.
+	return typeof name === "string" ? name === ANCHOR : name.equals(ANCHOR_BYTES);
 }
 
-function readAnchor(file: string): Witness | undefined {
+function readAnchor(file: string, marker = false): Witness | undefined {
 	const stat = entry(file);
 	if (!stat) return undefined;
 	if (!stat.isFile() || stat.ino === 0n) throw new Error(`Invalid subagent drop anchor: ${file}`);
+	if (marker && process.platform === "win32" && path.basename(fs.realpathSync.native(file)) !== ANCHOR) {
+		throw new Error(`Noncanonical subagent drop anchor: ${file}`);
+	}
 	const record: Anchor | null = JSON.parse(fs.readFileSync(file, "utf8"));
 	// V1 proofs cannot authorize deletion; their birthtime may actually be ctime.
 	if (record?.version !== 2 || typeof record.nonce !== "string" || !NONCE.test(record.nonce) ||
@@ -156,8 +160,12 @@ function proofName(leaseDir: string, nonce: string): string {
 	return path.join(leaseDir, `.drop-proof-${nonce}`);
 }
 
+function readMarker(dir: string): Witness | undefined {
+	return readAnchor(path.join(dir, ANCHOR), true);
+}
+
 function isAnchored(dir: string, proof: Witness): boolean {
-	return rootMatches(dir, proof.record) && sameWitness(readAnchor(path.join(dir, ANCHOR)), proof);
+	return rootMatches(dir, proof.record) && sameWitness(readMarker(dir), proof);
 }
 
 /** Establish a durable hard-link witness outside the directory before retiring it. */
@@ -165,12 +173,11 @@ export async function prepareDrop(dir: string, leaseDir: string, storage: DropSt
 	const root = entry(dir);
 	if (!root?.isDirectory() || root.ino === 0n) throw new Error(`Cannot establish subagent drop identity: ${dir}`);
 	const marker = path.join(dir, ANCHOR);
-	let anchor = readAnchor(marker);
-	const retry = anchor !== undefined;
+	let anchor = readMarker(dir);
 	if (!anchor) {
 		const record: Anchor = { version: 2, nonce: randomUUID(), dev: String(root.dev), ino: String(root.ino) };
 		await storage.publishAnchor(marker, JSON.stringify(record));
-		anchor = readAnchor(marker);
+		anchor = readMarker(dir);
 	}
 	if (!anchor || !rootMatches(dir, anchor.record)) throw new Error(`Subagent drop directory changed: ${dir}`);
 	const { nonce } = anchor.record;
@@ -179,12 +186,11 @@ export async function prepareDrop(dir: string, leaseDir: string, storage: DropSt
 	const proof = readAnchor(proofPath);
 	if (proof?.record.nonce !== nonce || !isAnchored(dir, proof)) throw new Error(`No matching subagent drop anchor: ${dir}`);
 	await storage.sync(dir, leaseDir);
-	if (retry) {
-		// A previous attempt can have published the marker without completing
-		// F_FULLFSYNC. A directory-only barrier cannot repair that on Darwin.
-		if (!isAnchored(dir, proof)) throw new Error(`Subagent drop anchor changed: ${dir}`);
-		finishRecordBarrier(marker);
+	if (!isAnchored(dir, proof) || !sameWitness(readAnchor(proofPath), proof)) {
+		throw new Error(`Subagent drop anchor changed: ${dir}`);
 	}
+	// The external hard link was created after the marker publication barrier.
+	finishRecordBarrier(marker);
 	return { retired: path.join(path.dirname(dir), shortDrop(path.basename(dir), nonce)), nonce };
 }
 
@@ -229,6 +235,9 @@ export async function reapOrphanDrop(dir: string, nonce: string, leaseDir: strin
 	await storage.syncSurviving(parent);
 	const current = readAnchor(done);
 	if (current?.stat.nlink === 1n && sameWitness(current, proof) && tombstonesAbsent() && !rootMatches(dir, proof.record)) {
+		// This surviving same-device proof seals the tombstone's removal before
+		// the proof itself is discarded. Replaying the proof unlink is harmless.
+		finishRecordBarrier(done);
 		fs.unlinkSync(done);
 	}
 }
@@ -250,6 +259,7 @@ export async function finishDrop(dir: string, drop: Drop, leaseDir: string, stor
 		if (!sameWitness(readAnchor(pending), proof) || !isAnchored(retired, proof)) {
 			throw new Error(`Retired subagent directory lost its anchor: ${retired}`);
 		}
+		finishRecordBarrier(pending);
 		const prefix = Buffer.from(`${retired}/`);
 		for (const name of payloadNames(retired)) {
 			if (isAnchorName(name)) continue;
@@ -261,10 +271,12 @@ export async function finishDrop(dir: string, drop: Drop, leaseDir: string, stor
 		}
 		await storage.drain(retired, pending, done);
 	} else {
-		// Sync the terminal state before consuming the last witness in the payload.
+		// A previous drain can fail after moving the proof but before sealing it.
+		// Repeat the terminal barrier before consuming the marker in the payload.
 		await storage.sync(leaseDir);
 	}
 	if (!sameWitness(readAnchor(done), proof)) throw new Error(`Drained subagent drop proof changed: ${done}`);
+	finishRecordBarrier(done);
 	if (isAnchored(retired, proof)) {
 		const fd = fs.openSync(retired, "r");
 		try {
@@ -295,5 +307,8 @@ export async function finishDrop(dir: string, drop: Drop, leaseDir: string, stor
 	// stays untouched. A second link means the witness is still in use elsewhere.
 	await storage.syncSurviving(parent);
 	const current = readAnchor(done);
-	if (current?.stat.nlink === 1n && sameWitness(current, proof) && !rootMatches(dir, proof.record)) fs.unlinkSync(done);
+	if (current?.stat.nlink === 1n && sameWitness(current, proof) && !rootMatches(dir, proof.record)) {
+		finishRecordBarrier(done);
+		fs.unlinkSync(done);
+	}
 }

@@ -195,7 +195,9 @@ export class PosixProcessSupervisor {
 			if (macOS) supervisorEnv.MPEP_POSIX_ENV_MPEP_POSIX_GROUP_EXECUTABLE = program;
 			const child = this.child = spawn(program, invocation, {
 				cwd,
-				detached: true,
+				// Darwin establishes its own session before READY; do not depend on
+				// how Node or Bun implements detached, or start as a group leader.
+				detached: !macOS,
 				env: supervisorEnv,
 				stdio: ["pipe", "pipe", "pipe", "pipe", fd],
 			});

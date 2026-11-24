@@ -117,26 +117,34 @@ export function extractFinalText(messages: unknown): string {
 	return "";
 }
 
-/**
- * The terminal assistant message's error, if the run ended on stopReason
- * "error". 0.85.x reports provider failures through agent_end (not by
- * rejecting the RPC prompt), and extractFinalText happily walks BACKWARD past
- * the empty error message to earlier prose — so without this check, a failed
- * tail turn would be delivered as a successful partial result.
- */
-export function terminalStopError(messages: unknown): string | undefined {
+function lastAssistantMessage(messages: unknown): Record<string, unknown> | undefined {
 	if (!Array.isArray(messages)) return undefined;
 	for (let i = messages.length - 1; i >= 0; i--) {
-		const message = messages[i] as Record<string, unknown> | undefined;
-		if (!message || message.role !== "assistant") continue;
-		if (message.stopReason === "error") {
-			return typeof message.errorMessage === "string" && message.errorMessage.trim()
-				? message.errorMessage
-				: "provider error (the final turn ended with stopReason 'error')";
+		const message: unknown = messages[i];
+		if (message && typeof message === "object" && "role" in message && message.role === "assistant") {
+			return message as Record<string, unknown>;
 		}
-		return undefined; // The LAST assistant message decides; earlier errors were retried.
 	}
 	return undefined;
+}
+
+/** Read only the final assistant turn, even if it has no text or stop reason. */
+export function terminalStopReason(messages: unknown): string | undefined {
+	const reason = lastAssistantMessage(messages)?.stopReason;
+	return typeof reason === "string" ? reason : undefined;
+}
+
+/**
+ * Pi reports provider failures through agent_end, not by rejecting the RPC
+ * prompt. Read the final assistant turn instead of allowing extractFinalText
+ * to fall back to prose from an earlier turn and mask that failure.
+ */
+export function terminalStopError(messages: unknown): string | undefined {
+	const message = lastAssistantMessage(messages);
+	if (message?.stopReason !== "error") return undefined;
+	return typeof message.errorMessage === "string" && message.errorMessage.trim()
+		? message.errorMessage
+		: "provider error (the final turn ended with stopReason 'error')";
 }
 
 interface Theme {
@@ -155,12 +163,15 @@ export function renderSubagentCall(args: Record<string, unknown>, theme: Theme):
 	return new Text(header + preview, 0, 0);
 }
 
-interface RenderDetails {
+export interface SubagentRenderDetails {
 	instanceId: string;
 	agent: string;
 	displayItems: DisplayItem[];
 	finalOutput: string;
 	usage: UsageStats;
+	status?: "running" | "starting" | "recovered";
+	/** Foreign checks render the raw result content, which includes the ownership notice. */
+	foreignOwnerPid?: number;
 	isError?: boolean;
 	errorMessage?: string;
 }
@@ -174,15 +185,21 @@ export function renderSubagentResult(
 	options: { expanded: boolean },
 	theme: Theme,
 ): Text {
-	const details = result.details as RenderDetails | undefined;
-	if (!details) {
-		const text = result.content[0];
-		return new Text(text?.type === "text" ? text.text ?? "" : "(no output)", 0, 0);
-	}
+	const details = result.details as SubagentRenderDetails | undefined;
+	const rawText = () => result.content.filter(item => item.type === "text").map(item => item.text ?? "").join("\n");
+	if (!details) return new Text(rawText() || "(no output)", 0, 0);
 
-	const status = details.isError ? theme.fg("error", "✗") : theme.fg("success", "✓");
+	const foreign = typeof details.foreignOwnerPid === "number";
+	const progress = details.status === "starting" || details.status === "running" ? details.status : undefined;
+	const status = details.isError ? theme.fg("error", "✗")
+		: foreign ? theme.fg("warning", "●")
+		: progress ? theme.fg("accent", "⏳")
+		: theme.fg("success", "✓");
+	const stateLabel = foreign ? theme.fg("warning", " [foreign, read-only]")
+		: progress ? theme.fg("accent", ` [${progress}]`)
+		: "";
 	const usageStr = formatUsageStats(details.usage);
-	const header = `${status} ${theme.bold(details.instanceId)} ${theme.fg("muted", `(${details.agent})`)}${usageStr ? ` ${theme.fg("dim", usageStr)}` : ""}`;
+	const header = `${status} ${theme.bold(details.instanceId)} ${theme.fg("muted", `(${details.agent})`)}${stateLabel}${usageStr ? ` ${theme.fg("dim", usageStr)}` : ""}`;
 
 	if (!options.expanded) {
 		const items = details.displayItems.slice(-COLLAPSED_ITEM_COUNT);
@@ -201,7 +218,9 @@ export function renderSubagentResult(
 		if (item.type === "toolResult" && item.isError) return theme.fg("error", `  ⎿ ${item.text}`);
 		return theme.fg("muted", `  ${item.text}`);
 	});
-	const output = details.finalOutput || (result.content[0]?.type === "text" ? result.content[0].text ?? "" : "");
+	// The foreign result's original text includes timing and the exact lease or
+	// writer notice. finalOutput alone drops that context, even when non-empty.
+	const output = foreign || progress ? rawText() || details.finalOutput : details.finalOutput || rawText();
 	return new Text(`${header}\n${lines.join("\n")}\n\n${output}`, 0, 0);
 }
 

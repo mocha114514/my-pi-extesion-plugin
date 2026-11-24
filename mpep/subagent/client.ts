@@ -24,12 +24,15 @@
 
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { type ChildProcess, spawn } from "node:child_process";
-import * as fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { fileURLToPath } from "node:url";
-import { resolve as resolveModule } from "import-meta-resolve";
+import { getPiInvocation } from "./pi-invocation.ts";
+import { COMMAND_WORK_EVENT, readCommandWork } from "./command-work.ts";
+export { getPiInvocation, isStandalonePi } from "./pi-invocation.ts";
 import { setTimeout as delay } from "node:timers/promises";
+import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
+import { CHILD_CAPABILITY_ENV, CHILD_CAPABILITY_NOTICE, type ChildCapabilities } from "./extension-guard.ts";
 import { PosixProcessSupervisor, type PosixProcessTree } from "./posix-process-supervisor.ts";
 import { getSelfStartId, OwnedProcessReaper } from "./process-reaper.ts";
 import { WindowsProcessJob, type WindowsProcessTree } from "./windows-process-job.ts";
@@ -46,6 +49,14 @@ const PROMPT_IDLE_TIMEOUT_MS = 120_000;
 const STATE_TIMEOUT_MS = 5_000;
 const WINDOWS_JOB_READY = "windows-job-ready";
 const MAX_PROMPT_PROBE_FAILURES = 3;
+const PROMPT_FORWARD_EVENTS = new Set([
+	"agent_start", "agent_end", "agent_settled", "turn_start", "turn_end",
+	"message_start", "message_update", "message_end",
+	"tool_execution_start", "tool_execution_update", "tool_execution_end",
+	"auto_retry_start", "auto_retry_end", "compaction_start", "compaction_end",
+	"auto_compaction_start", "auto_compaction_end", "summarization_retry_scheduled",
+	"summarization_retry_attempt_start", "summarization_retry_finished",
+]);
 
 /** A negative response from Pi, not a broken connection. */
 export class RpcCommandError extends Error {
@@ -58,8 +69,33 @@ export class RpcCommandError extends Error {
 	}
 }
 
-/** Responsive but idle: the original prompt might still be inside an extension's preflight. */
+/** Responsive, but no reply or run start established that the prompt was accepted. */
 export class RpcPromptUnconfirmedError extends Error {}
+
+export interface RpcExpectedSession {
+	id: string;
+	/** Absolute path passed to --session, when reopening already selected history. */
+	file?: string;
+}
+
+/** A different session is not a startup delay or a retryable state-probe failure. */
+export class RpcSessionMismatchError extends Error {
+	constructor(field: "sessionId" | "sessionFile", expected: string, received: unknown) {
+		const actual = typeof received === "string" ? JSON.stringify(received) : "<missing or invalid>";
+		super(`pi RPC ${field} mismatch: expected ${JSON.stringify(expected)}, received ${actual}`);
+		this.name = "RpcSessionMismatchError";
+	}
+}
+
+function assertSession(state: unknown, expected: RpcExpectedSession): void {
+	const { sessionId, sessionFile } = (state ?? {}) as RpcState;
+	if (sessionId !== expected.id) throw new RpcSessionMismatchError("sessionId", expected.id, sessionId);
+	if (expected.file !== undefined && (typeof sessionFile !== "string" || !path.isAbsolute(sessionFile) ||
+		path.normalize(sessionFile) !== path.normalize(expected.file))) {
+		// Match the selected path, not an alias or a different same-ID history file.
+		throw new RpcSessionMismatchError("sessionFile", expected.file, sessionFile);
+	}
+}
 
 /** The request could not be sent, or the transport stopped answering. */
 export class RpcTransportError extends Error {
@@ -88,42 +124,29 @@ interface PendingRequest {
 }
 
 interface RpcState {
+	sessionId?: string;
+	sessionFile?: string;
 	isStreaming?: boolean;
 	isCompacting?: boolean;
 	pendingMessageCount?: number;
+}
+
+function requireRunState(state: unknown): RpcState {
+	if (!state || typeof state !== "object") throw new RpcTransportError("Invalid RPC state response");
+	const { isStreaming, isCompacting, pendingMessageCount } = state as RpcState;
+	if ((typeof isStreaming !== "boolean" && typeof isCompacting !== "boolean" && pendingMessageCount === undefined) ||
+		(isStreaming !== undefined && typeof isStreaming !== "boolean") ||
+		(isCompacting !== undefined && typeof isCompacting !== "boolean") ||
+		(pendingMessageCount !== undefined && (!Number.isSafeInteger(pendingMessageCount) || pendingMessageCount < 0))) {
+		throw new RpcTransportError("Invalid RPC state response");
+	}
+	return state as RpcState;
 }
 
 export type RpcUIResponse = { value: string } | { cancelled: true };
 export type RpcUIResponder = (response: RpcUIResponse) => boolean;
 /** Return true only when the request has been handled or deliberately retained. */
 export type RpcUIRequestHandler = (request: Record<string, unknown>, respond: RpcUIResponder) => boolean;
-
-/**
- * Locate the current pi installation. Same strategy as the official subagent
- * example: prefer the running script (argv[1]), fall back to PATH lookups.
- */
-export function getPiInvocation(extraArgs: string[]): { command: string; args: string[] } {
-	const currentScript = process.argv[1];
-	if (process.platform === "darwin") {
-		// A process-local preload (not inherited NODE_OPTIONS) keeps Pi's Bash
-		// group in the registered session. Never launch unsupervised on fallback.
-		const adapter = fileURLToPath(new URL("./macos-bash-group.cjs", import.meta.url));
-		const nodeHost = !process.versions.bun && process.release.name === "node";
-		const entry = nodeHost && currentScript && fs.existsSync(currentScript) ? currentScript :
-			fileURLToPath(resolveModule("@earendil-works/pi-coding-agent/rpc-entry", import.meta.url));
-		return { command: nodeHost ? process.execPath : "node", args: ["--require", adapter, entry, ...extraArgs] };
-	}
-	if (currentScript && fs.existsSync(currentScript)) {
-		return { command: process.execPath, args: [currentScript, ...extraArgs] };
-	}
-	if (process.platform === "win32") {
-		return {
-			command: path.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe"),
-			args: ["/d", "/s", "/c", "pi", ...extraArgs],
-		};
-	}
-	return { command: "pi", args: extraArgs };
-}
 
 function resolveChildAgentDir(override: string | undefined): string {
 	if (override === undefined) return path.resolve(getAgentDir());
@@ -169,21 +192,27 @@ export class RpcSubprocess {
 	private reaper: OwnedProcessReaper | undefined;
 	private stopping: Promise<void> | undefined;
 	private stopFailure: Error | undefined;
-	private eventVersion = 0;
-	private lastEventAt = 0;
+	private forwardEventVersion = 0;
+	private lastForwardEventAt = 0;
+	private runStartVersion = 0;
+	private capabilityToken: string | undefined;
+	private capabilityGeneration = 0;
+	private childCapabilities: ChildCapabilities | undefined;
 	private readonly cwd: string;
 	private readonly args: string[];
 	private readonly env: Record<string, string> | undefined;
 	private readonly assertCwd?: () => void;
+	private readonly expectedSession?: RpcExpectedSession;
 
 	/** True while RPC is usable; use hasConfirmedExit() for OS process state. */
 	alive = false;
 
-	constructor(cwd: string, args: string[], env?: Record<string, string>, assertCwd?: () => void) {
+	constructor(cwd: string, args: string[], env?: Record<string, string>, assertCwd?: () => void, expectedSession?: RpcExpectedSession) {
 		this.cwd = cwd;
 		this.args = args;
 		this.env = env;
 		this.assertCwd = assertCwd;
+		this.expectedSession = expectedSession && { ...expectedSession };
 	}
 
 	onEvent(listener: (event: RpcEvent) => void): () => void {
@@ -253,6 +282,14 @@ export class RpcSubprocess {
 			...this.env,
 			PI_CODING_AGENT_DIR: resolveChildAgentDir(this.env?.PI_CODING_AGENT_DIR),
 		};
+		// Private per-launch notices, never an ancestor's inherited protocol.
+		delete env[CHILD_CAPABILITY_ENV];
+		delete env.MPEP_POSIX_BASH_ADAPTER_TOKEN;
+		if (this.env?.[DELETE_GUARD_CHILD_ENV] || invocation.requiresBashAdapter) {
+			const token = `${invocation.requiresBashAdapter ? "mac" : "guard"}:${randomUUID()}`;
+			this.capabilityToken = env[CHILD_CAPABILITY_ENV] = token;
+			if (invocation.requiresBashAdapter) env.MPEP_POSIX_BASH_ADAPTER_TOKEN = token;
+		}
 		const windows = this.windowsJob = process.platform === "win32" ? new WindowsProcessJob() : undefined;
 		const spec = windows ? windows.invocation(invocation.command, invocation.args, getSelfStartId() ?? "", env) : { ...invocation, env };
 		const posix = this.posixSupervisor = PosixProcessSupervisor.create();
@@ -329,28 +366,33 @@ export class RpcSubprocess {
 		// Keep handles referenced until a real RPC reply. A headless host must
 		// not exit mid-handshake, but a resident child must not hold it open later.
 		const deadline = Date.now() + 60_000;
+		let state: unknown;
 		for (;;) {
 			try {
-				await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS, false, signal);
-				signal.throwIfAborted();
-				if (!this.alive) throw new RpcTransportError("pi RPC connection closed during startup");
-				this.reaper?.capture();
-				proc.unref();
-				for (const stream of [proc.stdin, proc.stdout, proc.stderr]) {
-					(stream as unknown as { unref?: () => void } | null)?.unref?.();
-				}
-				return;
+				state = await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS, false, signal);
+				break;
 			} catch (error) {
 				signal.throwIfAborted();
 				if (!this.alive || Date.now() >= deadline) throw error;
 				await delay(250, undefined, { signal });
 			}
 		}
+		signal.throwIfAborted();
+		if (!this.alive) throw new RpcTransportError("pi RPC connection closed during startup");
+		// Validate the first successful state reply, before publishing a usable client.
+		if (this.expectedSession) assertSession(state, this.expectedSession);
+		this.assertReadyCapabilities();
+		this.reaper?.capture();
+		proc.unref();
+		for (const stream of [proc.stdin, proc.stdout, proc.stderr]) {
+			(stream as unknown as { unref?: () => void } | null)?.unref?.();
+		}
 	}
 
 	private handleClose(code: number | null, customError?: Error): void {
 		if (!this.alive) return;
 		this.alive = false;
+		this.childCapabilities = undefined;
 		if (!this.stopping) this.reaper?.capture();
 		this.uiRequestHandler = undefined;
 		this.seenUIRequests.clear();
@@ -395,6 +437,40 @@ export class RpcSubprocess {
 		}
 	}
 
+	private assertReadyCapabilities(): void {
+		if (this.capabilityToken && !this.childCapabilities) {
+			throw new RpcTransportError("Pi did not confirm its current subagent extension capabilities");
+		}
+	}
+
+	private handleCapabilityNotice(text: unknown): boolean {
+		if (!this.capabilityToken || typeof text !== "string") return false;
+		const prefix = `${CHILD_CAPABILITY_NOTICE}${this.capabilityToken}:`;
+		if (!text.startsWith(prefix)) return false;
+		try {
+			const { phase, generation, guard, bash } = JSON.parse(text.slice(prefix.length)) as {
+				phase: unknown; generation: unknown; guard?: unknown; bash?: ChildCapabilities["bash"];
+			};
+			if (phase === "loading" && generation === this.capabilityGeneration + 1) {
+				this.capabilityGeneration = generation;
+				this.childCapabilities = undefined;
+				return true;
+			}
+			const validBash = this.capabilityToken.startsWith("mac:")
+				? bash && ["managed-local", "external", "unavailable"].includes(bash.tool) &&
+					["managed-local", "external", "extension-hook"].includes(bash.user)
+				: bash === null;
+			if (phase === "ready" && this.capabilityGeneration > 0 && generation === this.capabilityGeneration &&
+				!this.childCapabilities && (guard === "registered" || guard === "disabled") && validBash) {
+				this.childCapabilities = { guard, bash: bash ?? null };
+				return true;
+			}
+		} catch { /* An invalid capability frame cannot leave an older readiness valid. */ }
+		this.handleClose(null, new RpcTransportError("Pi reported invalid subagent extension capabilities"));
+		this.kill();
+		return true;
+	}
+
 	private handleLine(line: string): void {
 		const supervisorPid = this.windowsJob?.readReadyPid(line);
 		if (supervisorPid !== undefined) {
@@ -412,6 +488,8 @@ export class RpcSubprocess {
 		}
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
 		const message = parsed as Record<string, unknown>;
+		// Command-work events are synthesized only from this launch's private notice.
+		if (message.type === COMMAND_WORK_EVENT) return;
 
 		if (message.type === "response") {
 			const id = typeof message.id === "string" ? message.id : "";
@@ -433,13 +511,21 @@ export class RpcSubprocess {
 		// Only the current run's scoped handler may retain a dialog. Responses
 		// are single-use and bound to this exact process, including after teardown.
 		if (message.type === "extension_ui_request" && typeof message.id === "string") {
+			if (message.method === "notify") {
+				if (this.handleCapabilityNotice(message.message)) return;
+				const work = readCommandWork(this.capabilityToken, message.message);
+				if (work) {
+					if (work.pending) this.runStartVersion++;
+					for (const listener of this.listeners) listener({ type: COMMAND_WORK_EVENT, ...work });
+					return;
+				}
+			}
 			if (this.seenUIRequests.has(message.id)) return;
 			if (this.seenUIRequests.size >= MAX_SEEN_UI_REQUESTS) {
 				const oldest = this.seenUIRequests.values().next().value;
 				if (oldest !== undefined) this.seenUIRequests.delete(oldest);
 			}
 			this.seenUIRequests.add(message.id);
-			this.noteEvent();
 			const proc = this.proc;
 			let answered = false;
 			const respond: RpcUIResponder = (response) => {
@@ -465,15 +551,14 @@ export class RpcSubprocess {
 
 		// Everything else is a session event emitted as-is ({ type: "agent_end", ... }).
 		if (typeof message.type === "string") {
-			this.noteEvent();
+			if (message.type === "agent_start" || message.type === "turn_start") this.runStartVersion++;
+			if (PROMPT_FORWARD_EVENTS.has(message.type)) {
+				this.forwardEventVersion++;
+				this.lastForwardEventAt = performance.now();
+			}
 			const event = message as unknown as RpcEvent;
 			for (const listener of this.listeners) listener(event);
 		}
-	}
-
-	private noteEvent(): void {
-		this.eventVersion++;
-		this.lastEventAt = performance.now();
 	}
 
 	/** Send a command and wait for its response (matched by id). */
@@ -486,8 +571,14 @@ export class RpcSubprocess {
 		if (!stdin || !this.alive || stdin.destroyed || stdin.writableEnded) {
 			return { id: "", promise: Promise.reject(new RpcTransportError("pi RPC process is not running")) };
 		}
-		const id = `req-${++this.nextId}`;
 		const type = typeof command.type === "string" ? command.type : "unknown";
+		// Liveness probes and cancellation still work while reload invalidates
+		// the previous generation. No new dispatch may use its readiness.
+		if (type !== "get_state" && type !== "abort" && type !== "abort_bash") {
+			try { this.assertReadyCapabilities(); }
+			catch (error) { return { id: "", promise: Promise.reject(error) }; }
+		}
+		const id = `req-${++this.nextId}`;
 		const promise = new Promise((resolve, reject) => {
 			const pending = { command: type, resolve, reject, observer };
 			this.pending.set(id, pending);
@@ -537,55 +628,62 @@ export class RpcSubprocess {
 	}
 
 	/**
-	 * Pi responds after preflight, not when it reads the prompt. Keep waiting
-	 * for the authoritative response while events or busy state show progress.
-	 * An idle state reply proves the transport works, not that the prompt ran.
+	 * Pi replies after preflight, not when it reads the prompt. State probes
+	 * prove responsiveness only; a busy bit alone does not advance preflight.
+	 * After a run starts, only the caller's run watchdog may retire it.
 	 */
 	prompt(message: string, observer?: PromptDispatchObserver): Promise<unknown> {
+		const previousRun = this.runStartVersion;
+		let lastProgressAt = performance.now();
+		let seenEvents = this.forwardEventVersion;
 		const { id, promise } = this.sendInternal({ type: "prompt", message, streamingBehavior: "followUp" }, observer);
 		if (!id) return promise;
 		const cancellation = new AbortController();
-		let lastProgressAt = performance.now();
-		let seenEvents = this.eventVersion;
+		const awaitingPreflight = () => this.pending.has(id) && this.runStartVersion === previousRun;
 		let failures = 0;
 		const observeEvents = () => {
-			if (seenEvents === this.eventVersion) return false;
-			seenEvents = this.eventVersion;
-			lastProgressAt = Math.max(lastProgressAt, this.lastEventAt);
+			if (seenEvents === this.forwardEventVersion) return false;
+			seenEvents = this.forwardEventVersion;
+			lastProgressAt = Math.max(lastProgressAt, this.lastForwardEventAt);
 			failures = 0;
 			return true;
 		};
 		const probe = async () => {
-			if (!this.pending.has(id)) return;
+			if (!awaitingPreflight()) return;
 			const recentEvent = observeEvents();
 			try {
-				const state = await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS, false, cancellation.signal) as RpcState | undefined;
-				if (!state || (typeof state.isStreaming !== "boolean" && typeof state.isCompacting !== "boolean" &&
-					typeof state.pendingMessageCount !== "number")) throw new RpcTransportError("Invalid RPC state response");
+				requireRunState(await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS, false, cancellation.signal));
 				failures = 0;
-				if (state.isStreaming === true || state.isCompacting === true || (state.pendingMessageCount ?? 0) > 0) {
-					lastProgressAt = performance.now();
-				}
 			} catch (cause) {
-				if (!this.pending.has(id)) return;
+				if (!awaitingPreflight()) return;
 				const eventDuringProbe = observeEvents();
 				if (!recentEvent && !eventDuringProbe && ++failures >= MAX_PROMPT_PROBE_FAILURES) {
 					this.failRequest(id, new RpcTransportError("pi RPC stopped answering while accepting a prompt", { cause }));
 					return;
 				}
 			}
-			if (!this.pending.has(id)) return;
+			if (!awaitingPreflight()) return;
 			observeEvents();
 			if (performance.now() - lastProgressAt >= PROMPT_IDLE_TIMEOUT_MS) {
-				this.failRequest(id, new RpcPromptUnconfirmedError("Prompt not confirmed after 120s without activity; no new task will be sent on this connection."));
+				this.failRequest(id, new RpcPromptUnconfirmedError("Prompt not confirmed after 120s without progress; no new task will be sent on this connection."));
 				return;
 			}
 			timer = setTimeout(() => void probe(), PROMPT_PROBE_INTERVAL_MS);
 		};
 		let timer = setTimeout(() => void probe(), PROMPT_FIRST_PROBE_MS);
-		return promise.finally(() => {
+		const stopProbing = () => {
 			clearTimeout(timer);
 			cancellation.abort();
+		};
+		const offRunStart = this.onEvent(() => {
+			if (this.runStartVersion === previousRun) return;
+			offRunStart();
+			// A pending preflight probe cannot compete with the run watchdog.
+			stopProbing();
+		});
+		return promise.finally(() => {
+			offRunStart();
+			stopProbing();
 		});
 	}
 
@@ -600,7 +698,17 @@ export class RpcSubprocess {
 	 * would otherwise look like fresh output arriving after delivery.
 	 * Bounded: a child whose event loop is stalled must not hang the probe. */
 	async getState(): Promise<RpcState> {
-		return await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS) as RpcState;
+		return requireRunState(await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS));
+	}
+
+	/** Return the verified writer's reported file from the same RPC reply; do not probe twice. */
+	async verifySession(expected: RpcExpectedSession, signal?: AbortSignal): Promise<string | undefined> {
+		const state = await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS, false, signal) as RpcState | undefined;
+		signal?.throwIfAborted();
+		if (!this.alive) throw new RpcTransportError("pi RPC connection closed during session verification");
+		this.assertReadyCapabilities();
+		assertSession(state, expected);
+		return state?.sessionFile;
 	}
 
 	hasConfirmedExit(): boolean {

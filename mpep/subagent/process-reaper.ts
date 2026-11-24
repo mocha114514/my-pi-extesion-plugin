@@ -25,6 +25,7 @@ interface UnixProcess {
 	pgid: number;
 	startId: string;
 	ended: boolean;
+	threads?: number;
 }
 
 function errno(error: unknown): string | undefined {
@@ -54,7 +55,21 @@ function readLinuxProcess(pid: number): UnixProcess | undefined {
 	const [state, ppid, pgid] = fields;
 	const startTicks = fields[19]; // Field 22; fields here start with field 3 (state).
 	if (!state || !/^\d+$/.test(startTicks ?? "")) throw new Error(`Invalid /proc stat for PID ${pid}`);
-	return { pid, ppid: Number(ppid), pgid: Number(pgid), startId: LINUX_ID_PREFIX + startTicks, ended: /^[ZXx]/.test(state) };
+	return {
+		pid, ppid: Number(ppid), pgid: Number(pgid), startId: LINUX_ID_PREFIX + startTicks,
+		ended: /^[ZXx]$/.test(state), threads: /^\d+$/.test(fields[17] ?? "") ? Number(fields[17]) : undefined,
+	};
+}
+
+/** Call only after proving this is the lease owner's Linux PID view. This
+ * observes the host, not its writer, process group, or supervised tree. */
+export function linuxZombieOwner(pid: number): boolean {
+	if (!LINUX_PROC || !Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) return false;
+	try {
+		const row = readLinuxProcess(pid);
+		// A zombie thread-group leader can still have live sibling threads.
+		return row?.ended === true && row.threads === 1;
+	} catch { return false; }
 }
 
 function readPs(...selection: string[]): UnixProcess[] {

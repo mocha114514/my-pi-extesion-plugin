@@ -3,10 +3,58 @@ import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { observeDispatch } from "./dispatch.ts";
 import type { InstanceMeta } from "./mailbox-meta.ts";
+import { finishRunTiming } from "./timing.ts";
 
 export const RESULT_FILE = "result.md";
 export const OUTPUT_FILE = "output.json";
 export const ABORT_FILE = ".abort.json";
+export const TERMINAL_FILE = ".terminal.json";
+
+export interface TerminalResult {
+	output?: string;
+	lastError?: string;
+	outputTruncated?: true;
+	runEndedAt?: number;
+}
+
+/** Publish the decision and body together before exposing result.md or terminal metadata. */
+export function terminalResultText(meta: InstanceMeta, result: TerminalResult): string {
+	return JSON.stringify({ version: 1, sessionId: meta.sessionId, dispatchId: meta.dispatchId, ...result });
+}
+
+export function readTerminalResult(dir: string, meta: InstanceMeta): TerminalResult | undefined {
+	if (!meta.dispatchId || resultSuppressed(meta)) return undefined;
+	let result: (TerminalResult & { version?: number; sessionId?: string; dispatchId?: string }) | null;
+	try {
+		result = JSON.parse(fs.readFileSync(path.join(dir, TERMINAL_FILE), "utf8"));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		throw error;
+	}
+	// A successful warm dispatch can leave the previous decision on disk until
+	// this one finishes; a rolled-back dispatch still uses its original decision.
+	if (!result || result.version !== 1 || result.sessionId !== meta.sessionId || result.dispatchId !== meta.dispatchId) return undefined;
+	if ((result.output !== undefined && (typeof result.output !== "string" || !result.output.trim())) ||
+		(result.lastError !== undefined && typeof result.lastError !== "string") ||
+		(result.outputTruncated !== undefined && result.outputTruncated !== true) ||
+		(result.runEndedAt !== undefined && (!Number.isSafeInteger(result.runEndedAt) || result.runEndedAt > 8.64e15 ||
+			meta.runStartedAt === undefined || result.runEndedAt < meta.runStartedAt))) {
+		throw new Error("Invalid terminal result for the current dispatch.");
+	}
+	return result;
+}
+
+export function terminalResultMeta(meta: InstanceMeta, result: TerminalResult): InstanceMeta {
+	const terminal: InstanceMeta = {
+		...meta,
+		status: result.output === undefined ? "recovered" : "awaiting_decision",
+		unread: true,
+		lastError: result.lastError,
+		outputTruncated: result.outputTruncated,
+	};
+	finishRunTiming(terminal, result.runEndedAt);
+	return terminal;
+}
 
 export function recoverAbortedRun(dir: string, meta: InstanceMeta, owned: boolean): void {
 	if (meta.resultSuppressed) return;
@@ -41,6 +89,8 @@ export function readResult(dir: string, meta: InstanceMeta): string | undefined 
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 	}
+	const terminal = readTerminalResult(dir, meta);
+	if (terminal) return terminal.output;
 	if (!meta.hasStructuredOutput) return undefined;
 	try {
 		return JSON.stringify(JSON.parse(fs.readFileSync(path.join(dir, OUTPUT_FILE), "utf8")), null, 2);

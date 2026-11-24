@@ -32,20 +32,13 @@ export function selectMcpServers<T extends ConfiguredMcpServer>(servers: T[], na
 	return servers.filter((entry) => wanted.has(entry.name) && entry.config.enabled !== false);
 }
 
-/** Keep discovery, resources and direct MCP tools usable with a role's built-in tool allowlist. */
-export function mcpToolNames(names: readonly string[]): string[] {
-	if (names.length === 0) return [];
-	return [
-		"tool_search",
-		"codemode",
-		"list_mcp_resources",
-		"list_mcp_resource_templates",
-		"read_mcp_resource",
-		// Pi hashes MCP tool names over 64 chars as `<first 55 chars>_<8hex>`.
-		...names.flatMap((name) => {
-			const prefix = `mcp__${name}__`.replace(/[^A-Za-z0-9_]/g, "_");
-			// A short tool can still fit in 64 characters even when its namespace exceeds 55.
-			return prefix.length <= 55 ? [`${prefix}*`] : [`${prefix}*`, `${prefix.slice(0, 55)}_*`];
-		}),
-	];
+export const MCP_DISCOVERY_EXTENSIONS = {
+	tool_search: "builtin:tool-search",
+	codemode: "builtin:codemode",
+} as const;
+
+/** Match a built-in discovery registration, not a third-party tool borrowing its name. */
+export function isMcpDiscoveryTool(name: string, sourcePath: string | undefined): boolean {
+	return Object.hasOwn(MCP_DISCOVERY_EXTENSIONS, name) &&
+		MCP_DISCOVERY_EXTENSIONS[name as keyof typeof MCP_DISCOVERY_EXTENSIONS] === sourcePath;
 }

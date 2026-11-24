@@ -1,4 +1,5 @@
-import { claimInstanceLease, LeaseLostError, type InstanceLease } from "./lease.ts";
+import * as path from "node:path";
+import { claimInstanceLease, LeaseLostError, windowsDropRecoveryRoot, type InstanceLease } from "./lease.ts";
 import { enqueueRetiredPool, retryRetiredLeaseReleases } from "./retired-pools.ts";
 
 const slot = Symbol.for("mpep.subagent.temporary-drop-cleanups.v1");
@@ -10,12 +11,12 @@ class TemporaryLeaseCleanup {
 	private readonly waiters = new Set<() => void>();
 	private handoffDeferred = false;
 	private readonly sessionKey: string;
-	private readonly leaseDir: string;
+	private readonly leaseKey: string;
 	private readonly lease: InstanceLease;
 
-	constructor(sessionKey: string, leaseDir: string, lease: InstanceLease) {
+	constructor(sessionKey: string, leaseKey: string, lease: InstanceLease) {
 		this.sessionKey = sessionKey;
-		this.leaseDir = leaseDir;
+		this.leaseKey = leaseKey;
 		this.lease = lease;
 	}
 
@@ -25,13 +26,13 @@ class TemporaryLeaseCleanup {
 	}
 
 	private tryRelease(): boolean {
-		if (active.get(this.leaseDir) !== this) return true;
+		if (active.get(this.leaseKey) !== this) return true;
 		try { this.lease.release(); }
 		catch (error) {
 			// A release may have published the marker before reporting failure.
 			if (!(error instanceof LeaseLostError)) return false;
 		}
-		active.delete(this.leaseDir);
+		active.delete(this.leaseKey);
 		for (const finish of this.waiters) finish();
 		if (this.handoffDeferred) queueMicrotask(() => retryRetiredLeaseReleases(this.sessionKey));
 		return true;
@@ -63,14 +64,25 @@ class TemporaryLeaseCleanup {
 	}
 }
 
-function trackLease(sessionKey: string, leaseDir: string, lease: InstanceLease): TemporaryLeaseCleanup {
-	const cleanup = new TemporaryLeaseCleanup(sessionKey, leaseDir, lease);
-	active.set(leaseDir, cleanup);
+function trackLease(sessionKey: string, leaseKey: string, lease: InstanceLease): TemporaryLeaseCleanup {
+	const cleanup = new TemporaryLeaseCleanup(sessionKey, leaseKey, lease);
+	active.set(leaseKey, cleanup);
 	return cleanup;
 }
 
-export function hasTemporaryLeaseCleanup(leaseDir: string): boolean {
-	return active.has(leaseDir);
+function findCleanup(leaseKey: string): TemporaryLeaseCleanup | undefined {
+	const cleanup = active.get(leaseKey);
+	if (cleanup || process.platform !== "win32" || active.size === 0) return cleanup;
+	// Older in-flight scans keyed the shared table by the election path.
+	// An alternate lookup is only a wait, never authority to elect or delete.
+	try {
+		const root = windowsDropRecoveryRoot(path.dirname(leaseKey), path.basename(leaseKey));
+		return root && active.get(root.physical);
+	} catch { return undefined; }
+}
+
+export function hasTemporaryLeaseCleanup(leaseKey: string): boolean {
+	return findCleanup(leaseKey) !== undefined;
 }
 
 /** Registration never transferred this lease to a pool; retain it if releasing fails. */
@@ -78,13 +90,14 @@ export function releaseUnregisteredLease(sessionKey: string, leaseDir: string, l
 	trackLease(sessionKey, leaseDir, lease).releaseOrDefer();
 }
 
+/** Share the canonical logical key with foreground waiters; elect on the verified scan path. */
 export async function cleanWithTemporaryDropLease(
-	sessionKey: string, leaseDir: string, work: (lease: InstanceLease) => Promise<void>,
+	sessionKey: string, electionDir: string, work: (lease: InstanceLease) => Promise<void>, leaseKey = electionDir,
 ): Promise<void> {
-	if (active.has(leaseDir)) return;
-	const claim = claimInstanceLease(leaseDir);
+	if (active.has(leaseKey) || active.has(electionDir)) return;
+	const claim = claimInstanceLease(electionDir);
 	if ("foreignOwner" in claim) return;
-	const cleanup = trackLease(sessionKey, leaseDir, claim.lease);
+	const cleanup = trackLease(sessionKey, leaseKey, claim.lease);
 	try { await work(claim.lease); }
 	finally { cleanup.releaseOrDefer(); }
 }
@@ -113,12 +126,12 @@ async function waitForCleanup(
 export function pendingTemporaryLeaseCleanup(
 	leaseDir: string, id: string, deadline: number, signal?: AbortSignal,
 ): Promise<void> | undefined {
-	const cleanup = active.get(leaseDir);
+	const cleanup = findCleanup(leaseDir);
 	return cleanup && waitForCleanup(cleanup, id, deadline, signal);
 }
 
 export function deferDropHandoff(leaseDir: string): boolean {
-	const cleanup = active.get(leaseDir);
+	const cleanup = findCleanup(leaseDir);
 	if (!cleanup) return false;
 	cleanup.deferHandoff();
 	return true;

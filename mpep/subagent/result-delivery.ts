@@ -1,7 +1,21 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { OUTPUT_FILE, type TerminalResult } from "./mailbox-result.ts";
 import type { Instance, InstancePool } from "./pool.ts";
+
+export const TOKEN_LIMIT_NOTICE = "[Output truncated at token limit / length]";
+export const HANDLED_NOTICE = "Input was handled locally by the child; no model turn started.";
+
+export interface PromptOutcome {
+	output: string;
+	problem?: string;
+	commandFailed?: true;
+	handled?: true;
+	ran?: true;
+	mayNudge?: true;
+	truncated?: true;
+}
 
 type Submission = { state: "missing" | "invalid" } | { state: "submitted"; output: string };
 
@@ -9,7 +23,7 @@ type Submission = { state: "missing" | "invalid" } | { state: "submitted"; outpu
 export function readSubmission(instance: Instance): Submission {
 	let text: string;
 	try {
-		text = fs.readFileSync(path.join(instance.dir, "output.json"), "utf8");
+		text = fs.readFileSync(path.join(instance.dir, OUTPUT_FILE), "utf8");
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "missing" };
 		throw error;
@@ -22,9 +36,34 @@ export function readSubmission(instance: Instance): Submission {
 	}
 }
 
+/** Reconcile genuine output first; a no-turn notice and a length marker are not model text. */
+export function finalizeOutcome(outcome: PromptOutcome, submission?: Submission, runEndedAt?: number): TerminalResult {
+	let output = outcome.output.trim() ? outcome.output : undefined;
+	let lastError = outcome.problem;
+	if (submission?.state === "submitted") {
+		output = submission.output;
+		// A provider failure does not invalidate a completed structured submission.
+		if (!outcome.commandFailed) lastError = undefined;
+	} else {
+		if (outcome.truncated && output) output = `${TOKEN_LIMIT_NOTICE}\n${output}`;
+		if (submission?.state === "invalid") {
+			const invalid = "The structured result is invalid JSON.";
+			if (output) output += `\n\n(note: ${invalid} Above is the subagent's raw text output.)`;
+			else lastError = lastError ? `${lastError} ${invalid}` : invalid;
+		} else if (submission?.state === "missing" && output) {
+			output += "\n\n(note: the subagent did not submit the structured result; above is its raw text output)";
+		}
+	}
+	if (!output && !lastError && outcome.handled && !outcome.ran && !outcome.truncated) output = HANDLED_NOTICE;
+	if (!output) lastError ??= outcome.truncated ? "The run hit the token limit without producing any output."
+		: "Run ended without producing any output (likely a provider failure).";
+	if (output && outcome.commandFailed) output += `\n\nLast error: ${outcome.problem}`;
+	return { output, lastError, outputTruncated: outcome.truncated, runEndedAt };
+}
+
 /**
  * Retry foreground delivery while the current dispatch and lease still permit it.
- * The pool handles any staged text body independently when this retry is retired.
+ * Retirement can finish the observed outcome without replaying a prompt.
  * Only synchronous mailbox I/O may opt into replay. A prompt goes through this
  * gate once to check ownership before sending; its outcome is never retried here.
  */

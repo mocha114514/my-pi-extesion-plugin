@@ -207,23 +207,63 @@ function syncPosixDirectory(dir: string): void {
 	try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 
-/** Flush cache ancestors bottom-up, through the pre-existing Pi agent directory. */
-function cacheDirectories(dir: string): string[] {
-	const root = path.dirname(path.dirname(subagentRoot()));
-	const relative = path.relative(root, dir);
-	if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-		throw new Error(`Subagent storage is outside the Pi agent directory: ${dir}`);
-	}
+function atOrBelow(root: string, dir: string): boolean {
+	return dir === root || dir.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
+}
+
+function ancestorChain(dir: string, root: string): string[] {
 	const dirs = [dir];
-	for (let current = dir; path.relative(root, current); ) {
-		current = path.dirname(current);
-		dirs.push(current);
+	while (dir !== root) {
+		dir = path.dirname(dir);
+		dirs.push(dir);
 	}
 	return dirs;
 }
 
+function windowsCacheDirectories(dir: string, root: string, allowMissing: boolean): string[] {
+	const physicalRoot = fs.realpathSync.native(root);
+	let current = dir;
+	let physical: string;
+	for (;;) {
+		try {
+			physical = fs.realpathSync.native(current);
+			break;
+		} catch (error) {
+			const parent = path.dirname(current);
+			if (!allowMissing || parent === current || current === root || current === physicalRoot ||
+				(error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			current = parent;
+		}
+	}
+	// Do not use win32.relative for the boundary: NTFS directories can opt
+	// into case sensitivity. The native paths name the actual directories.
+	if (!atOrBelow(physicalRoot, physical)) {
+		throw new Error(`Subagent storage is outside the physical Pi agent directory: ${dir}`);
+	}
+	const dirs = ancestorChain(physical, physicalRoot);
+	if (atOrBelow(root, current)) {
+		// A logical lease-key junction can be hosted in a separate ancestor
+		// from its target. Include both sides, but never flush outside Pi.
+		for (const logical of ancestorChain(current, root).slice(1)) {
+			const real = fs.realpathSync.native(logical);
+			if (!atOrBelow(physicalRoot, real)) throw new Error(`Subagent storage ancestor is outside Pi: ${logical}`);
+			if (!dirs.includes(real)) dirs.push(real);
+		}
+	}
+	return dirs.sort((a, b) => b.length - a.length);
+}
+
+/** Flush cache ancestors bottom-up, through the pre-existing Pi agent directory. */
+function cacheDirectories(dir: string, allowMissing = false): string[] {
+	const root = path.dirname(path.dirname(subagentRoot()));
+	dir = path.resolve(dir);
+	if (process.platform === "win32") return windowsCacheDirectories(dir, root, allowMissing);
+	if (!atOrBelow(root, dir)) throw new Error(`Subagent storage is outside the Pi agent directory: ${dir}`);
+	return ancestorChain(dir, root);
+}
+
 export function syncCacheDirectories(dir: string, allowMissing = false): void {
-	let dirs = cacheDirectories(dir);
+	let dirs = cacheDirectories(dir, allowMissing);
 	for (;;) {
 		try {
 			if (process.platform === "win32") runWindowsStorage(dirs);
@@ -333,7 +373,7 @@ export class DropStorage {
 	}
 
 	async sync(...roots: string[]): Promise<void> {
-		const dirs = [...new Set(roots.flatMap(cacheDirectories))]
+		const dirs = [...new Set(roots.flatMap(root => cacheDirectories(root)))]
 			.sort((a, b) => b.length - a.length);
 		if (process.platform === "win32") await this.windows().run(dirs);
 		else dirs.forEach(syncPosixDirectory);
@@ -341,7 +381,7 @@ export class DropStorage {
 
 	async syncSurviving(dir: string): Promise<void> {
 		if (process.platform !== "win32") return syncCacheDirectories(dir, true);
-		const dirs = cacheDirectories(dir);
+		const dirs = cacheDirectories(dir, true);
 		for (let i = 0; ; i++) {
 			try { return await this.windows().run(dirs.slice(i)); }
 			catch (error) {

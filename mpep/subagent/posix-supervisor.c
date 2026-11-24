@@ -105,6 +105,51 @@ static void kill_adopted_children(void) {
 static int *processes;
 static int capacity;
 
+#define DISCOVERY_INTERVAL_TICKS 5
+#define EMPTY_SCANS_REQUIRED 3
+
+enum session_scan {
+	SCAN_FAILED = -1, SCAN_EMPTY, SCAN_OCCUPIED, SCAN_UNCERTAIN,
+};
+
+struct managed_pid { int pid; uint32_t version; };
+static struct managed_pid *managed;
+static int managed_count, managed_capacity;
+
+static void remember_member(int pid, uint32_t version) {
+	for (int i = 0; i < managed_count; ++i) {
+		if (managed[i].pid == pid) {
+			managed[i].version = version;
+			return;
+		}
+	}
+	if (managed_count == managed_capacity) {
+		if (managed_capacity > INT_MAX / (int)sizeof(*managed) / 2) return;
+		int next = managed_capacity ? managed_capacity * 2 : 16;
+		struct managed_pid *larger = realloc(managed, (unsigned)next * sizeof(*managed));
+		if (!larger) return; /* The full discovery and proof scan still covers this member. */
+		managed = larger;
+		managed_capacity = next;
+	}
+	managed[managed_count++] = (struct managed_pid){ pid, version };
+}
+
+/* Exhaust the known generations directly between full scans. Membership
+ * cannot be inferred from a reused PID; neither can absence from this cache
+ * establish that a process did not fork before it left.
+ */
+static void terminate_known_members(int sid) {
+	for (int i = 0; i < managed_count;) {
+		struct managed_pid target = managed[i];
+		if (getsid(target.pid) == sid &&
+			(signal_identity(target.pid, target.version, SIGKILL) == 0 || errno != ESRCH)) {
+			++i;
+			continue;
+		}
+		managed[i] = managed[--managed_count];
+	}
+}
+
 /* Validate both acceptance of the actual version and rejection of a stale
  * version, before opening the launch gate. Negative tests only target self.
  */
@@ -121,21 +166,21 @@ static int supports_bound_signals(int sid) {
  * generation. A prior setsid() stays outside; group changes without setsid()
  * (including Bash job control and the group launcher) remain in scope.
  */
-static int scan_session(int sid, int terminate) {
+static enum session_scan scan_session(int sid, int terminate) {
 	int estimate = proc_listallpids(0, 0);
-	if (estimate <= 0 || estimate > INT_MAX / (int)sizeof(int) - 32) return -1;
+	if (estimate <= 0 || estimate > INT_MAX / (int)sizeof(int) - 32) return SCAN_FAILED;
 	if (capacity < estimate + 32) {
 		int next = estimate + 32;
 		int *larger = realloc(processes, (unsigned)next * sizeof(int));
-		if (!larger) return -1;
+		if (!larger) return SCAN_FAILED;
 		processes = larger;
 		capacity = next;
 	}
 	int count = proc_listallpids(processes, capacity * (int)sizeof(int));
-	if (count <= 0 || count >= capacity) return -1;
+	if (count <= 0 || count >= capacity) return SCAN_FAILED;
 
 	int found_self = 0;
-	int observed_member = 0;
+	enum session_scan result = SCAN_EMPTY;
 	for (int i = 0; i < count; ++i) {
 		int pid = processes[i];
 		if (pid == sid) {
@@ -147,22 +192,30 @@ static int scan_session(int sid, int terminate) {
 		if (member != sid) {
 			// If a row vanished, it may have forked since the snapshot.
 			// Defer a clean pass unless it is known to be a zombie.
-			if (member < 0 && !is_zombie(pid)) observed_member = 1;
+			if (result == SCAN_EMPTY && member < 0 && !is_zombie(pid)) result = SCAN_UNCERTAIN;
 			continue;
 		}
-		observed_member = 1;
+		result = SCAN_OCCUPIED;
 		struct mpep_proc_identity candidate;
 		if (read_identity(pid, &candidate) && getsid(pid) == sid) {
+			remember_member(pid, candidate.version);
 			(void)signal_identity(pid, candidate.version, SIGKILL);
 		}
 	}
-	return found_self ? observed_member : -1;
+	return found_self ? result : SCAN_FAILED;
 }
 #endif
 
 static int supervise(int argc, char **argv, char **env) {
 	if (argc < 3) return FAIL("MPEP POSIX supervisor: missing command");
 	int sid = (int)getpid();
+#if defined(__APPLE__)
+	/* Establish the session in native code before authorization, independent
+	 * of the spawning runtime's implementation of detached. Accept the
+	 * already-isolated form as well for existing native callers.
+	 */
+	if (getsid(0) != sid && setsid() != sid) return FAIL("MPEP POSIX supervisor: cannot create a new session");
+#endif
 	if (getsid(0) != sid) return FAIL("MPEP POSIX supervisor: expected a new session");
 	if (state_at(VERSION_OFFSET) != 1) return FAIL("MPEP POSIX supervisor: invalid receipt format");
 	if (!retain_exited_children()) return FAIL("MPEP POSIX supervisor: cannot retain child identities");
@@ -173,7 +226,7 @@ static int supervise(int argc, char **argv, char **env) {
 	(void)close(children);
 #else
 	if (!supports_bound_signals(sid)) return FAIL("MPEP POSIX supervisor: macOS kernel lacks PID-version-bound signals");
-	if (scan_session(sid, 0) != 0) return FAIL("MPEP POSIX supervisor: cannot register managed Bash session");
+	if (scan_session(sid, 0) != SCAN_EMPTY) return FAIL("MPEP POSIX supervisor: cannot register managed Bash session");
 #endif
 	if (!set_state(READY_OFFSET, 'R')) return FAIL("MPEP POSIX supervisor: cannot publish readiness");
 	for (;;) {
@@ -227,6 +280,9 @@ static int supervise(int argc, char **argv, char **env) {
 	int root_status = 0, root_alive = 1, force = 0;
 #if defined(__APPLE__)
 	int empty_scans = 0;
+	int discovery_delay = 0;
+	struct mpep_proc_identity root_identity;
+	if (read_identity(root, &root_identity)) remember_member(root, root_identity.version);
 #endif
 	for (;;) {
 		int status;
@@ -260,14 +316,32 @@ static int supervise(int argc, char **argv, char **env) {
 			if (no_children) break;
 			kill_adopted_children();
 #else
-			// Only the direct RPC child has a PID retained by our own waitpid.
+			/* Only the direct RPC child has a PID retained by our own waitpid. */
 			if (root_alive && !no_children) (void)kill(root, SIGKILL);
-			/* A departing parent can fork immediately after a PID snapshot.
-			 * Rescan the pinned session before declaring it empty.
+			terminate_known_members(sid);
+			/* While known writers are dying, prefer targeted checks over a
+			 * machine-wide sweep on every tick. Still sweep periodically so
+			 * an unkillable member cannot hide other groups or orphaned children.
+			 * A cache hit or miss is never a drain proof: a departing member
+			 * may have forked. Require complete, unambiguous session scans
+			 * after waitpid proves the direct child has gone.
 			 */
-			if (scan_session(sid, 1) == 0 && no_children) ++empty_scans;
-			else empty_scans = 0;
-			if (empty_scans >= 3) break;
+			if (managed_count != 0 || !no_children) empty_scans = 0;
+			if (managed_count == 0 || discovery_delay-- <= 0) {
+				enum session_scan remaining = scan_session(sid, 1);
+				discovery_delay = DISCOVERY_INTERVAL_TICKS - 1;
+				if (remaining == SCAN_UNCERTAIN && no_children && managed_count == 0) {
+					/* Churn elsewhere on the machine can invalidate a snapshot.
+					 * Retry once now, without treating any uncertain row as empty
+					 * or carrying a prior empty streak past the uncertain pass.
+					 */
+					empty_scans = 0;
+					remaining = scan_session(sid, 1);
+				}
+				if (remaining == SCAN_EMPTY && no_children && managed_count == 0) ++empty_scans;
+				else empty_scans = 0;
+				if (empty_scans >= EMPTY_SCANS_REQUIRED) break;
+			}
 #endif
 			idle();
 		} else {

@@ -23,65 +23,39 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { isPluginEnabled } from "../manager/preferences.ts";
-import { registerSigintCleanup } from "../shared/sigint.ts";
+import { attachRunner } from "./runner-lifecycle.ts";
 import { discoverAgents, seedPresets, type AgentConfig } from "./agents.ts";
-import { RpcPromptUnconfirmedError, RpcSubprocess, RpcTransportError } from "./client.ts";
+import { RpcSessionMismatchError, RpcSubprocess } from "./client.ts";
 import { DELETE_APPROVAL_SUPERVISOR_PROMPT, DeleteApprovalBroker, registerDeleteApprovalTool } from "./delete-approvals.ts";
 import { emptyUsage, InstancePool, type Instance, type InstanceMeta } from "./pool.ts";
+import { UnconfirmedPreflightStop } from "./extension-preflight.ts";
 import { DiscoveryRetry } from "./discovery-retry.ts";
-import { readSubmission, withDeliveryLease } from "./result-delivery.ts";
+import { installSubagentNotices } from "./notices.ts";
+import { createRunDispatcher, TOKEN_LIMIT_NOTICE } from "./run-dispatcher.ts";
 import {
 	adoptLegacyPendingReaps,
 	adoptV1Retirements,
-	flushRetiredPoolsBeforeExit,
+	hasProjectedRecoveryReminder,
 	markRecoveryReminderProjected,
 	onRetiredLeaseRelease,
 	recoveryMailbox,
 	retryRetiredLeaseReleases,
 } from "./retired-pools.ts";
-import { ensureSubagentDirs, mainSessionKey } from "./paths.ts";
+import { ensureSubagentDirs, mainSessionIdentity, mainSessionKey, mainSessionStorageKey } from "./paths.ts";
 import { buildSpawn, findHistory, resolveWorkingDirectory } from "./spawn-policy.ts";
 import { commitDispatch } from "./dispatch.ts";
-import { finishRunTiming, formatRunTiming } from "./timing.ts";
+import { formatRunTiming } from "./timing.ts";
 import { installSubagentWidget, type SubagentWidgetController } from "./widget.ts";
 import {
-	aggregateUsage,
-	extractFinalText,
-	formatToolCallItem,
-	formatUsageStats,
 	renderSubagentCall,
 	renderSubagentResult,
-	terminalStopError,
 	truncate,
 } from "./render.ts";
 
-// Extensions can be reloaded; the symbol slot lets a fresh copy tear down the
-// previous installation instead of stacking handlers and resident processes.
-const SLOT = Symbol.for("mpep.subagent.dispose");
-const installations = globalThis as unknown as Record<symbol, (() => void) | undefined>;
-
-interface RunOutcome {
-	finalOutput: string;
-	messages: unknown;
-}
-
-function isSignalExitListener(fn: (...args: never[]) => void): boolean {
-	try {
-		return fn.toString().includes("emitter.count");
-	} catch {
-		return false;
-	}
-}
-
 export default function (pi: ExtensionAPI): void {
-	// Pi shuts down the old runner first. Drain its legacy Set into async
-	// ownership before the old disposer can retry that Set synchronously.
+	// Adopt outstanding historical work, never dispose another SDK runner.
 	adoptLegacyPendingReaps();
-	try {
-		installations[SLOT]?.();
-	} finally {
-		adoptV1Retirements();
-	}
+	adoptV1Retirements();
 	// Disabling removes the UI and tools, not responsibility for old writers.
 	if (!isPluginEnabled("subagent")) return;
 
@@ -91,17 +65,28 @@ export default function (pi: ExtensionAPI): void {
 	let ctx: ExtensionContext | undefined;
 	let pool: InstancePool | undefined;
 	let closed = false;
-	let disposed = false;
+	let detachRunner: (() => void) | undefined;
 	let stopObservingReleases: (() => void) | undefined;
 	const pendingReminders = new Map<string, { instance: Instance; mailbox: string; unreadOnly: boolean }>();
+	// Kept until a successful assistant response. Merely constructing a provider
+	// request does not acknowledge a transient, non-persisted context message.
+	const projectedRequest = new Map<string, string>();
 	let widget: SubagentWidgetController | undefined;
+	const refreshWidget = () => {
+		// A detached UI must never steal a startup reservation or mask its outcome.
+		try { widget?.refresh(); } catch { /* The next pool/UI change can redraw. */ }
+	};
 	const deleteApprovals = new DeleteApprovalBroker(
-		content => queueNotice(content),
+		(content, guard) => queueNotice(content, guard),
 		() => pi.getActiveTools().includes("subagent_delete_approval"),
 	);
 
 	const needsReap = new WeakSet<RpcSubprocess>();
 	const pendingPrompts = new WeakSet<RpcSubprocess>();
+	const starts = new Map<Instance, { cancel: AbortController; done: Promise<void>; cleanupFailure?: Error }>();
+	const cancelStarts = () => {
+		for (const { cancel } of starts.values()) cancel.abort(new Error("Subagent startup was cancelled."));
+	};
 	const generations = new WeakMap<Instance, number>();
 	const bumpGeneration = (instance: Instance) => {
 		const next = (generations.get(instance) ?? 0) + 1;
@@ -118,14 +103,17 @@ export default function (pi: ExtensionAPI): void {
 	function ensurePool(context: ExtensionContext, instanceRef?: string): InstancePool {
 		// Validate before lookup, but keep the original spelling for legacy IDs.
 		if (instanceRef !== undefined && !instanceRef.trim()) throw new Error("Invalid subagent instance reference: provide a non-blank ID or suffix.");
-		if (closed || disposed) throw new Error("Main session has shut down.");
-		const key = sessionKey(context);
+		if (closed) throw new Error("Main session has shut down.");
+		detachRunner ??= attachRunner(retireSession);
+		const identity = mainSessionIdentity(context.sessionManager.getSessionFile(), context.cwd, context.sessionManager.getSessionId());
+		const key = mainSessionStorageKey(identity);
 		if (!pool || pool.sessionKey !== key) {
 			stopObservingReleases?.();
+			cancelStarts();
 			pool?.retire();
 			clearSessionNotices();
 			deleteApprovals.closeAll("Main session was replaced.");
-			const next = pool = new InstancePool(key, stageRecoveryReminder, DiscoveryRetry.forSession(key));
+			const next = pool = new InstancePool(key, stageRecoveryReminder, DiscoveryRetry.forSession(key), identity);
 			stopObservingReleases = onRetiredLeaseRelease(key, release => {
 				if (closed || pool !== next || !ctx || sessionKey(ctx) !== key) return "retry";
 				const recovered = next.recoverReleasedInstance(release);
@@ -143,388 +131,11 @@ export default function (pi: ExtensionAPI): void {
 
 	registerDeleteApprovalTool(pi, deleteApprovals, ensurePool);
 
-	/**
-	 * Async completion path (mailbox model). The dispatch tool call has already
-	 * returned; the full result waits in the instance until the main agent
-	 * fetches it via subagent_check. Only a LIGHT steer notification is pushed:
-	 * it lands at the next tool boundary mid-run, or wakes the main agent when
-	 * idle. Results are never pushed in full — the main agent pulls them.
-	 */
-	function runInBackground(instance: Instance, expectsOutput: boolean, task: string, currentPool: InstancePool): void {
-		const generation = generations.get(instance);
-		const client = instance.client;
-		const delivery: NonNullable<Instance["delivery"]> = { dispatchId: instance.meta.dispatchId, cancel: new AbortController() };
-		instance.delivery = delivery;
-		// Drop revokes publication before it stops the client. That stop can still
-		// settle this exact prompt: keep its timestamp, never its write authority.
-		const sameDispatch = () => instance.delivery === delivery && instance.meta.dispatchId === delivery.dispatchId &&
-			instance.client === client;
-		const current = () => !closed && pool === currentPool && generations.get(instance) === generation && sameDispatch() &&
-			!instance.abortInitiated && !delivery.cancel.signal.aborted;
-		let warned = false;
-		const onDelayed = () => {
-			if (warned) return;
-			warned = true;
-			queueNotice(`Delivery for "${instance.meta.id}" is waiting for mailbox storage; it will retry without rerunning the task.`);
-		};
-		const withLease = <T,>(attempt: () => T, retryIo = false) =>
-			withDeliveryLease(currentPool, instance, current, delivery.cancel.signal, attempt, onDelayed, retryIo);
-		const read = () => withLease(() => readSubmission(instance), true);
-
-		instance.runPromise = (async () => {
-			let output = "";
-			let problem: string | undefined;
-			const timedPrompt = async (message: string, followUp = false): Promise<boolean> => {
-				const previousEnd = delivery.promptEndedAt;
-				let sent = false;
-				try {
-					const outcome = await runPrompt(instance, message, undefined, undefined, {
-						onSent: () => {
-							if (!sameDispatch()) return;
-							sent = true;
-							delivery.promptEndedAt = undefined;
-						},
-						onSettled: (preflightRejected) => {
-							if (!sameDispatch()) return;
-							// A failed write or explicit preflight rejection did not add another run.
-							// A transport or provider failure after dispatch still has an end time.
-							delivery.promptEndedAt = !followUp || (sent && !preflightRejected) ? Date.now() : previousEnd;
-							currentPool.observePromptEnd(instance, delivery);
-						},
-					}, !expectsOutput && !followUp ? (text) => {
-						// Snapshot before resolving the prompt: reload or synchronous exit can
-						// retire this pool before the awaiting continuation runs. Retirement
-						// cancels foreground delivery, not this dispatch's completed body.
-						if (client && generations.get(instance) === generation && sameDispatch() &&
-							!instance.abortInitiated && text.trim()) {
-							delivery.textResult = { client, output: text };
-						}
-					} : undefined);
-					if (!output.trim()) output = outcome.finalOutput;
-					return true;
-				} catch (error) {
-					if (!output.trim()) problem = error instanceof Error ? error.message : String(error);
-					return false;
-				}
-			};
-			const succeeded = await timedPrompt(task);
-			if (expectsOutput) {
-				let submission = await read();
-				if (!submission) return;
-				if (submission.value.state === "missing" && succeeded) {
-					// Confirm the lease again before sending. Never replay the nudge or
-					// rerun the task to cope with a read failure, even after a prompt error.
-					const nudge = await withLease(() => timedPrompt(
-						"You finished without calling submit_result. Call submit_result exactly once now, with the required fields.", true,
-					));
-					if (!nudge) return;
-					await nudge.value;
-					submission = await read();
-					if (!submission) return;
-				}
-				if (submission.value.state === "submitted") {
-					output = submission.value.output;
-					problem = undefined;
-				} else if (submission.value.state === "invalid") {
-					const invalid = "The structured result is invalid JSON.";
-					if (output.trim()) output += `\n\n(note: ${invalid} Above is the subagent's raw text output.)`;
-					else problem = problem ? `${problem} ${invalid}` : invalid;
-				} else if (output.trim()) {
-					output += "\n\n(note: the subagent did not submit the structured result; above is its raw text output)";
-				}
-			}
-			if (!output.trim()) problem ??= "Run ended without producing any output (likely a provider failure).";
-
-			const meta: InstanceMeta = {
-				...currentPool.metaWithRunTiming(instance),
-				status: output.trim() ? "awaiting_decision" : "recovered",
-				unread: true,
-				lastError: problem,
-			};
-			finishRunTiming(meta);
-			const result = meta.status === "awaiting_decision" ? delivery.textResult ?? { output } : undefined;
-			const committed = await withLease(() => currentPool.finishDelivery(instance, meta, result), true);
-			if (!committed || !current()) return;
-			const summary = problem === undefined ? "has completed" : `was interrupted: ${truncate(problem, 200)}`;
-			queueNotice(`Subagent "${instance.meta.id}" (agent: ${instance.meta.agent}) ${summary}. ` +
-				`Call subagent_check({ instance: "${instance.meta.id}" }) for details before continuing or dropping it.`);
-		})().catch((error: unknown) => {
-			if (current()) queueNotice(`Subagent "${instance.meta.id}" could not deliver its mailbox: ${String(error)}`);
-		});
-	}
-
-	/** Run one prompt on a live client, streaming progress via onUpdate. */
-	function runPrompt(
-		instance: Instance,
-		task: string,
-		signal: AbortSignal | undefined,
-		onUpdate: ((partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void) | undefined,
-		timing: { onSent(): void; onSettled(preflightRejected: boolean): void },
-		onCompleted?: (output: string) => void,
-	): Promise<RunOutcome> {
-		const client = instance.client;
-		// An already-aborted signal (e.g. Esc during startup) must not send the task.
-		if (!client || signal?.aborted) {
-			timing.onSettled(false);
-			return Promise.reject(new Error(!client ? "instance has no live process" : "aborted by user"));
-		}
-		// Usage is per-task and reset by the dispatch site; nudge rounds of the
-		// same delivery must accumulate onto it.
-
-		return new Promise<RunOutcome>((resolve, reject) => {
-			let currentTextItem = "";
-			let lastMessages: unknown;
-			let done = false;
-			let settleTimer: ReturnType<typeof setTimeout> | undefined;
-			let pollActive = false;
-			let promptAccepted = false;
-			let preflightRejected = false;
-			let sawRunStart = false;
-			let sawAgentEnd = false;
-			let settledAborted = false;
-			let idleStreak = 0;
-			let failStreak = 0;
-			let lastActivityAt = Date.now();
-			const SILENCE_TIMEOUT_MS = 600_000;
-			const touchActivity = () => {
-				lastActivityAt = Date.now();
-				idleStreak = 0;
-				failStreak = 0;
-			};
-			const hasTimedOutSilently = () => Date.now() - lastActivityAt >= SILENCE_TIMEOUT_MS;
-			const approvalRun = deleteApprovals.openRun({
-				instanceId: instance.meta.id,
-				agent: instance.meta.agent,
-				client,
-				isCurrent: () => pool?.owns(instance) === true && instance.client === client &&
-					instance.meta.status === "running" && !instance.abortInitiated,
-				onPending: touchActivity,
-			});
-			const pushToolItem = (text: string) => {
-				currentTextItem = "";
-				instance.displayItems.push({ type: "toolCall", text });
-			};
-			const report = (note: string) => {
-				onUpdate?.({
-					content: [{ type: "text", text: note }],
-					details: {
-						instanceId: instance.meta.id,
-						agent: instance.meta.agent,
-						displayItems: [...instance.displayItems],
-						finalOutput: "",
-						usage: instance.usage,
-					},
-				});
-			};
-
-			const offEvent = client.onEvent((event) => {
-				if (event.type === "message_update") {
-					touchActivity();
-					const delta = (event.assistantMessageEvent as { type?: string; delta?: string } | undefined);
-					if (delta?.type === "text_delta" && typeof delta.delta === "string") {
-						currentTextItem += delta.delta;
-						const last = instance.displayItems[instance.displayItems.length - 1];
-						if (last?.type === "text") last.text = truncate(currentTextItem, 200);
-						else instance.displayItems.push({ type: "text", text: truncate(currentTextItem, 200) });
-						report("subagent running");
-					}
-				} else if (event.type === "tool_execution_start") {
-					touchActivity();
-					pushToolItem(formatToolCallItem(String(event.toolName ?? "?"), (event.args ?? {}) as Record<string, unknown>));
-					report("subagent running");
-				} else if (event.type === "tool_execution_update" || event.type === "turn_start" ||
-					event.type === "turn_end" || event.type === "auto_retry_start" ||
-					event.type === "auto_retry_end" || event.type === "compaction_start" ||
-					event.type === "compaction_end" || event.type === "auto_compaction_start" ||
-					event.type === "auto_compaction_end" || event.type === "summarization_retry_scheduled" ||
-					event.type === "summarization_retry_attempt_start" || event.type === "summarization_retry_finished") {
-					touchActivity();
-				} else if (event.type === "tool_execution_end") {
-					touchActivity();
-					if (event.isError) {
-						instance.displayItems.push({ type: "toolResult", text: String(event.toolName ?? ""), isError: true });
-					}
-				} else if (event.type === "agent_start") {
-					touchActivity();
-					sawRunStart = true;
-					settledAborted = false;
-				} else if (event.type === "agent_end") {
-					touchActivity();
-					// NOT the finish line: retries and compaction continuations (e.g.
-					// the injected compact-forewarn) resume the child after agent_end.
-					// Accumulate usage per segment; the run truly ends at agent_settled.
-					lastMessages = event.messages;
-					sawAgentEnd = true;
-					const segment = aggregateUsage(event.messages);
-					instance.usage.turns += segment.turns;
-					instance.usage.input += segment.input;
-					instance.usage.output += segment.output;
-					instance.usage.cacheRead += segment.cacheRead;
-					instance.usage.cacheWrite += segment.cacheWrite;
-					instance.usage.cost += segment.cost;
-					instance.usage.contextTokens = segment.contextTokens;
-				} else if (event.type === "agent_settled") {
-					touchActivity();
-					if ((event as { aborted?: boolean }).aborted === true) {
-						settledAborted = true;
-					}
-					void confirmIdle();
-				}
-			});
-
-			// 0.85.x runs auto-compaction asynchronously AFTER agent_settled, and a
-			// compaction-resumed run produces further output afterwards. Worse, a
-			// FAILED compaction emits no settle at all, and a prompt handled as an
-			// extension command starts no run at all (no events, no settle). So the
-			// poll loop is armed the moment the prompt is accepted: probe live state
-			// until the child is durably idle, then deliver. The no-run watchdog
-			// (20 idle probes without agent_start ~ 10s) frees command-only prompts;
-			// a 600s heartbeat-silence timeout (refreshed on any live activity or
-			// pending approval) retires hung children without capping active runs.
-			const waitForApproval = () => {
-				if (!approvalRun.hasPending()) return false;
-				touchActivity();
-				pollActive = false;
-				confirmIdle();
-				return true;
-			};
-			const confirmIdle = () => {
-				// Single polling chain per run: prompt-accept AND every agent_settled
-				// may arm this, and concurrent chains would share (and burn) the
-				// probe budget N times faster. The guard is held across the in-flight
-				// probe too — a settle arriving mid-request must not arm a parallel
-				// timer. It is released only when deliberately re-arming or retiring.
-				if (done || pollActive || !promptAccepted) return;
-				pollActive = true;
-				settleTimer = setTimeout(() => {
-					void (async () => {
-						if (done) {
-							pollActive = false;
-							return;
-						}
-						if (waitForApproval()) return;
-						try {
-							const state = await client.getState();
-							if (done || waitForApproval()) return;
-							failStreak = 0;
-							const busy = state.isStreaming || state.isCompacting || (state.pendingMessageCount ?? 0) > 0;
-							idleStreak = busy ? 0 : idleStreak + 1;
-							const delivered = (sawAgentEnd && idleStreak >= 2) || (!sawRunStart && idleStreak >= 20);
-							if (!delivered) {
-								if (!hasTimedOutSilently()) {
-									pollActive = false;
-									confirmIdle();
-									return;
-								}
-								done = true;
-								cleanup();
-								needsReap.add(client);
-								reject(client.killSync() ?? new Error("subagent produced no activity for 600s (silent timeout)"));
-								return;
-							}
-						} catch {
-							if (done || waitForApproval()) return;
-							// Probe failed. Process gone -> offExit rejects. But a LIVE
-							// child that stops servicing RPC (stalled event loop) must not
-							// hang this handler forever: three consecutive failures with a
-							// live process = wedged, retire as an interruption.
-							pollActive = false;
-							if (!client.alive) return;
-							failStreak += 1;
-							if (failStreak < 3 && !hasTimedOutSilently()) {
-								confirmIdle();
-								return;
-							}
-							done = true;
-							cleanup();
-							// A wedged child must be reaped, not just abandoned: the resume
-							// guidance respawns only when the client is dead, and abort
-							// refuses non-running instances — killing here is what makes
-							// the leftover actually recoverable.
-							needsReap.add(client);
-							reject(client.killSync() ?? new Error("subagent stopped servicing RPC (wedged child)"));
-							return;
-						}
-						finish();
-					})();
-				}, 500);
-			};
-			const finish = () => {
-				if (done) return;
-				done = true;
-				cleanup();
-				if (settledAborted && !instance.abortInitiated) {
-					reject(new Error("subagent run was aborted internally before finishing"));
-					return;
-				}
-				// 0.85.x reports provider failures through agent_end rather than
-				// rejecting the RPC prompt, and extractFinalText walks BACKWARD past
-				// the empty error turn to earlier prose — without this check a failed
-				// tail turn would be delivered as a successful partial result.
-				const stopError = terminalStopError(lastMessages);
-				if (stopError) {
-					reject(new Error(`subagent run ended on a provider error: ${stopError}`));
-					return;
-				}
-				const finalOutput = extractFinalText(lastMessages);
-				onCompleted?.(finalOutput);
-				resolve({ finalOutput, messages: lastMessages });
-			};
-
-			const offExit = client.onExit((code) => {
-				done = true;
-				cleanup();
-				reject(new Error(`subagent process exited mid-run (code ${code}). ${client.stderrText()}`.trim()));
-			});
-
-			const onAbort = () => {
-				done = true;
-				cleanup();
-				void client.abort().catch(() => undefined);
-				client.kill();
-				reject(new Error("aborted by user"));
-			};
-			const cleanup = () => {
-				// Record now, before reaping or any mailbox I/O (including sync shutdown).
-				timing.onSettled(preflightRejected);
-				approvalRun.close("Child prompt retired.");
-				offEvent();
-				offExit();
-				if (settleTimer) clearTimeout(settleTimer);
-				pollActive = false;
-				signal?.removeEventListener("abort", onAbort);
-			};
-			signal?.addEventListener("abort", onAbort, { once: true });
-
-			pendingPrompts.add(client);
-			client.prompt(task, {
-				onSent: () => { if (!done && !preflightRejected) timing.onSent(); },
-				onPreflightRejected: () => { preflightRejected = true; },
-			}).then(
-				() => {
-					pendingPrompts.delete(client);
-					promptAccepted = true;
-					confirmIdle();
-				},
-				(error: unknown) => {
-					pendingPrompts.delete(client);
-					if (done) return;
-					done = true;
-					cleanup();
-					if (error instanceof RpcTransportError) {
-						needsReap.add(client);
-						reject(client.killSync() ?? error);
-					} else {
-						// A responsive but unconfirmed preflight may still write its session. Leave
-						// it alive for inspection, but require a confirmed stop before an explicit retry.
-						if (error instanceof RpcPromptUnconfirmedError) needsReap.add(client);
-						// An explicit business rejection needs no such quarantine.
-						reject(error);
-					}
-				},
-			);
-		});
-	}
+	const runInBackground = createRunDispatcher({
+		activePool: () => closed ? undefined : pool,
+		deleteApprovals, generations, needsReap, pendingPrompts,
+		queueNotice: content => queueNotice(content),
+	});
 
 	const INSTANCE_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 	const NEW_INSTANCE_CLEANUP_WAIT_MS = 10_000;
@@ -563,8 +174,8 @@ export default function (pi: ExtensionAPI): void {
 		"If you have not decided by the time your run ends, it is dropped automatically.";
 
 	// Embed the agent list so the model sees its options without a discovery
-	// round-trip. Registration-time snapshot: agents edited mid-session are
-	// picked up on dispatch (discovery re-scans), subagent_list shows latest.
+	// round-trip. Dispatch validates definitions live; the tool description is a
+	// registration-time snapshot. Reload the main session after adding or renaming a role.
 	const agentsSummary = discoverAgents().map((a) => `${a.name}: ${a.description}`).join("; ") || "none yet";
 
 	pi.registerTool({
@@ -574,7 +185,7 @@ export default function (pi: ExtensionAPI): void {
 			"Delegate a task to a specialized subagent running as an isolated resident Pi process. " +
 			"Start a new one with { agent, task } and an optional absolute cwd (defaults to the main agent's directory); " +
 			"continue an existing one with { instance, task } in its original directory (omit cwd). " +
-			`Available agents: ${agentsSummary}. ` +
+			`Available agents (reload the main session after adding or renaming role templates): ${agentsSummary}. ` +
 			"Every dispatch is ASYNCHRONOUS: the call returns immediately, a light notification arrives when the " +
 			"subagent completes, and you fetch the full result with subagent_check. " +
 			"After reading a result you must call subagent_decide to keep or drop the instance.",
@@ -607,6 +218,7 @@ export default function (pi: ExtensionAPI): void {
 			const task = params.task;
 			let instance: Instance;
 			let agent: AgentConfig | undefined;
+			let retryFresh = false;
 			if (signal?.aborted) throw new Error("Subagent dispatch was cancelled.");
 			if (params.instance !== undefined) {
 				if (params.cwd !== undefined) throw new Error("Omit cwd when continuing an existing instance.");
@@ -634,37 +246,72 @@ export default function (pi: ExtensionAPI): void {
 				for (let pending; (pending = currentPool.pendingLeaseCleanup(id, deadline, signal)); ) {
 					await pending;
 					if (signal?.aborted) throw new Error("Subagent dispatch was cancelled.");
-					if (closed || disposed || pool !== currentPool) {
+					if (closed || pool !== currentPool) {
 						throw new Error("Main session was replaced during subagent lease cleanup. Retry the dispatch.");
 					}
 				}
-				const now = Date.now();
-				instance = {
-					meta: {
-						id, agent: agent.name, cwd, sessionId: randomUUID(), task,
-						createdAt: now, updatedAt: now, status: "recovered",
-						hasStructuredOutput: agent.output !== undefined,
-					},
-					dir: currentPool.directoryFor(id), displayItems: [], usage: emptyUsage(), finalOutput: "",
-				};
-				currentPool.add(instance);
+				const existing = currentPool.get(id);
+				if (existing && currentPool.hasRetryableFreshReservation(existing)) {
+					currentPool.assertOwned(existing);
+					if (existing.starting || existing.meta.cwd !== cwd) {
+						throw new Error(`Subagent "${id}" still holds an earlier reservation. Retry cleanup with subagent_decide (drop).`);
+					}
+					// The installer may still own provisional files inside the mailbox.
+					// Recheck the fresh reservation only after that cleanup completes.
+					instance = existing;
+					retryFresh = true;
+				} else {
+					const now = Date.now();
+					instance = {
+						meta: {
+							id, agent: agent.name, cwd, sessionId: randomUUID(), task,
+							createdAt: now, updatedAt: now, status: "recovered",
+							hasStructuredOutput: agent.output !== undefined,
+						},
+						dir: currentPool.directoryFor(id), displayItems: [], usage: emptyUsage(), finalOutput: "",
+					};
+					currentPool.add(instance);
+				}
 			}
 
 			// Reserve before any await. Metadata still describes the last committed run, both
 			// in memory and on disk, until startup and mailbox retirement have succeeded.
+			let finishStartup!: () => void;
+			const startup = {
+				cancel: new AbortController(),
+				done: new Promise<void>(resolve => { finishStartup = resolve; }),
+				cleanupFailure: undefined as Error | undefined,
+			};
+			const detachStartup = currentPool.trackStartup(instance, startup.done);
 			const generation = bumpGeneration(instance);
+			starts.set(instance, startup);
+			const startupSignal = signal ? AbortSignal.any([signal, startup.cancel.signal]) : startup.cancel.signal;
 			let client = instance.client;
 			const sameStartup = () => generations.get(instance) === generation && client === instance.client;
 			const verify = () => {
 				if (!sameStartup()) throw new Error(`Subagent "${instance.meta.id}" startup was superseded.`);
 				currentPool.assertOwned(instance);
-				if (signal?.aborted) throw new Error("Subagent dispatch was cancelled.");
+				startupSignal.throwIfAborted();
 			};
 			instance.starting = true;
+			refreshWidget();
 			instance.abortInitiated = false;
 			let spawned = false;
+			let warmMismatch = false;
 			try {
-				const next = { ...instance.meta, task, status: "running" as const, unread: false, lastError: undefined };
+				const cleanup = currentPool.retryPreflightCleanup(instance);
+				if (cleanup) {
+					try { await cleanup; }
+					catch (error) {
+						startup.cleanupFailure = error instanceof Error ? error : new Error(String(error));
+						throw startup.cleanupFailure;
+					}
+					verify();
+				}
+				if (retryFresh && !currentPool.isUnstarted(instance)) {
+					throw new Error(`Subagent "${instance.meta.id}" is not a fresh reservation; continue or drop the existing instance.`);
+				}
+				const next = { ...instance.meta, task, status: "running" as const, unread: false, outputTruncated: undefined, lastError: undefined };
 				if (!client?.alive || needsReap.has(client)) {
 					if (!agent) throw new Error(`Agent definition "${instance.meta.agent}" no longer exists; cannot respawn.`);
 					if (client) {
@@ -674,18 +321,19 @@ export default function (pi: ExtensionAPI): void {
 						client = undefined;
 					}
 					const cwd = resolveWorkingDirectory(next.cwd ?? context.cwd);
-					const history = params.instance ? findHistory(cwd, next.sessionId, instance.dir, { coldResume: true }) : undefined;
-					if (params.instance && !history) throw new Error(`No matching session history for "${next.id}"; drop it and start a new instance.`);
-					const plan = await buildSpawn(agent, instance, cwd, context, history, verify);
+					const needsHistory = params.instance !== undefined && !currentPool.isUnstarted(instance);
+					const history = needsHistory ? findHistory(cwd, next.sessionId, instance.dir, { coldResume: true }) : undefined;
+					if (needsHistory && !history) throw new Error(`No matching session history for "${next.id}"; drop it and start a new instance.`);
+					const plan = await buildSpawn(agent, instance, cwd, context, history, verify, startupSignal);
 					verify();
 					const nextClient = new RpcSubprocess(plan.cwd, plan.args, plan.env, () => {
 						plan.assertCwd();
 						if (history) currentPool.assertResumeSource(instance, history);
-					});
+					}, { id: next.sessionId, file: history });
 					currentPool.attachClient(instance, nextClient);
 					client = nextClient;
 					spawned = true;
-					await client.start(signal);
+					await client.start(startupSignal);
 					verify();
 					Object.assign(next, {
 						cwd: plan.cwd,
@@ -695,23 +343,54 @@ export default function (pi: ExtensionAPI): void {
 						hasStructuredOutput: agent.output !== undefined,
 					});
 				} else {
+					const resident = client;
+					const file = await resident.verifySession({ id: next.sessionId }, startupSignal).catch((error: unknown) => {
+						// Only a positive identity mismatch condemns a live writer. A
+						// timeout or an unreadable keep receipt can be retried in place.
+						if (error instanceof RpcSessionMismatchError) {
+							warmMismatch = true;
+							needsReap.add(resident);
+						}
+						throw error;
+					});
+					verify();
+					currentPool.assertWarmResumeSource(instance, file);
 					next.hasStructuredOutput ??= agent?.output !== undefined;
 				}
 				commitDispatch(currentPool, instance, next);
 				runInBackground(instance, next.hasStructuredOutput === true, task, currentPool);
 			} catch (error) {
-				if (spawned && client && sameStartup() && currentPool.managesClient(instance)) {
-					needsReap.add(client);
-					const reapError = client.killSync();
-					if (reapError) throw new AggregateError([error, reapError], `Startup failed and could not reap the child: ${reapError.message}`);
-					// Only the writer journal needs the lease. If unavailable, retain the
-					// guarded handle so the next dispatch or retirement can finish it.
-					if (currentPool.owns(instance)) currentPool.detachStoppedClient(instance, client);
+				if (startup.cleanupFailure) throw startup.cleanupFailure; // A retry failed; keep the original owner.
+				if (error instanceof UnconfirmedPreflightStop) {
+					currentPool.retainPreflightCleanup(instance, error);
+					startup.cleanupFailure = error;
+					throw error; // Do not roll back a fresh reservation on an unconfirmed stop.
+				}
+				try {
+					if ((spawned || warmMismatch) && client && sameStartup() && currentPool.managesClient(instance)) {
+						needsReap.add(client);
+						await client.stopAndConfirm();
+						if (currentPool.owns(instance)) currentPool.detachStoppedClient(instance, client);
+					}
+					if (params.instance === undefined && generations.get(instance) === generation && currentPool.managesClient(instance)) {
+						await currentPool.rollbackUnstarted(instance);
+					}
+				} catch (cleanup) {
+					startup.cleanupFailure = new AggregateError([error, cleanup],
+						`Startup of "${instance.meta.id}" failed and cleanup could not be confirmed: ${String(cleanup)}`);
+					throw startup.cleanupFailure;
 				}
 				throw error;
 			} finally {
-				// This flag belongs to the local generation, not the filesystem lease.
-				if (generations.get(instance) === generation) instance.starting = false;
+				// An admitted drop supersedes the dispatch generation immediately,
+				// even if it fails. Only a replacement startup can take over this flag.
+				if (starts.get(instance) === startup) {
+					instance.starting = false;
+					starts.delete(instance);
+				}
+				detachStartup();
+				finishStartup();
+				if (pool === currentPool) refreshWidget();
 			}
 
 			return {
@@ -722,6 +401,7 @@ export default function (pi: ExtensionAPI): void {
 						"Do not idle-wait for it: continue with other work or end your turn. To interrupt it, call subagent_abort.",
 				}],
 				details: {
+					status: "running",
 					instanceId: instance.meta.id,
 					agent: instance.meta.agent,
 					displayItems: instance.displayItems,
@@ -759,11 +439,15 @@ export default function (pi: ExtensionAPI): void {
 			}
 
 			if (params.decision === "drop") {
+				const startup = starts.get(instance);
 				const dropped = await currentPool.dropExplicitly(instance.meta.id, () => {
 					// Only the admitted drop may cancel delivery. The pool owns any
 					// failed terminal write while its drop barrier still holds the lease.
+					startup?.cancel.abort(new Error("Instance was dropped during startup."));
 					bumpGeneration(instance);
 					if (instance.client) needsReap.add(instance.client);
+					// The pool owns the RPC stop. Drain any installer before deleting its mailbox.
+					return startup?.done.then(() => { if (startup.cleanupFailure) throw startup.cleanupFailure; });
 				});
 				if (!dropped) throw new Error("Drop interrupted by session replacement.");
 				return {
@@ -775,9 +459,10 @@ export default function (pi: ExtensionAPI): void {
 			const history = currentPool.keep(instance, context.cwd);
 			const client = instance.client;
 			const canContinueHot = client?.alive === true && !needsReap.has(client);
-			const continuation = history === "resumable" ? "resumable" : canContinueHot ? "hot-only" : "unavailable";
+			const coldDefinition = history === "resumable" && discoverAgents().some(role => role.name === instance.meta.agent);
+			const continuation = coldDefinition ? "resumable" : canContinueHot ? "hot-only" : "unavailable";
 			const historyNote = {
-				resumable: "",
+				resumable: coldDefinition ? "" : "History is archived, but the agent definition is unavailable for a cold restart. ",
 				none: "No saved session history exists yet. ",
 				"archive-only-cwd": "Saved session history was archived, but there is no verified working directory for cold restart. ",
 				"archive-only-non-utf8": "Saved session history was archived, but its path contains non-UTF-8 bytes and cannot be reopened by Pi. ",
@@ -829,15 +514,13 @@ export default function (pi: ExtensionAPI): void {
 				};
 			}
 			const client = instance.client;
-			if (instance.starting) {
-				// Invalidate the pending handshake before reaping. Its catch/finally can
-				// no longer change this instance, even if a new startup begins immediately.
-				bumpGeneration(instance);
-				instance.starting = false;
-				if (client) {
-					needsReap.add(client);
-					currentPool.finishAbortedStartup(instance, client);
-				}
+			const startup = starts.get(instance);
+			if (startup) {
+				// The startup owner is responsible for both the installer and the RPC tree.
+				// Keep its reservation until both have actually stopped, not just until abort().
+				startup.cancel.abort(new Error("Subagent startup was aborted before dispatch."));
+				await startup.done;
+				if (startup.cleanupFailure) throw startup.cleanupFailure;
 				return {
 					content: [{ type: "text" as const, text: `Aborted startup of "${instance.meta.id}" before sending the task. The previous mailbox is unchanged.` }],
 					details: { instanceId: instance.meta.id, aborted: true },
@@ -952,17 +635,21 @@ export default function (pi: ExtensionAPI): void {
 			if (!instance) throw new Error(`No subagent instance "${params.instance}" in this session. Use subagent_list to inspect.`);
 			// Also verifies ownership for progress checks without consuming a running mailbox.
 			if (!instance.foreignOwner) currentPool.markRead(instance);
-			const timing = formatRunTiming(currentPool.metaWithRunTiming(instance));
+			const timing = instance.starting ? "Starting: this task has not been dispatched or timed yet."
+				: formatRunTiming(currentPool.metaWithRunTiming(instance));
+
+			const markTruncation = (body: string) => instance.meta.outputTruncated && !body.startsWith(TOKEN_LIMIT_NOTICE)
+				? `${TOKEN_LIMIT_NOTICE}\n${body}` : body;
 
 			if (instance.foreignOwner) {
 				if (instance.foreignResultUnavailable) {
 					throw new Error(`The result for "${instance.meta.id}" is temporarily unreadable. Retry subagent_check.`);
 				}
-				const output = instance.finalOutput || (
+				const output = markTruncation(instance.finalOutput || (
 					instance.meta.lastError ? `Last error: ${instance.meta.lastError}` :
 					instance.meta.status === "running" ? "The run is still in progress; there is no result to read yet." :
 					"(no local result recorded)"
-				);
+				));
 				return {
 					content: [{
 						type: "text" as const,
@@ -986,7 +673,8 @@ export default function (pi: ExtensionAPI): void {
 				return {
 					content: [{
 						type: "text" as const,
-						text: `${timing}\nSubagent "${instance.meta.id}" is still running. You will be notified when it completes; there is no result to read yet. ` +
+						text: instance.starting ? `${timing}\nSubagent "${instance.meta.id}" is preparing its process; no result is available yet.`
+							: `${timing}\nSubagent "${instance.meta.id}" is still running. You will be notified when it completes; there is no result to read yet. ` +
 							"If it is waiting for deletion approval, inspect subagent_delete_approval({ action: \"list\" }).",
 					}],
 					details: {
@@ -995,7 +683,7 @@ export default function (pi: ExtensionAPI): void {
 						displayItems: instance.displayItems,
 						finalOutput: "",
 						usage: instance.usage,
-						status: "running",
+						status: instance.starting ? "starting" : "running",
 					},
 				};
 			}
@@ -1023,8 +711,8 @@ export default function (pi: ExtensionAPI): void {
 				};
 			}
 
-			const output = instance.finalOutput
-				|| (instance.meta.lastError ? `No result was produced. ${instance.meta.lastError}` : "(subagent produced no text output)");
+			const output = markTruncation(instance.finalOutput
+				|| (instance.meta.lastError ? `No result was produced. ${instance.meta.lastError}` : "(subagent produced no text output)"));
 			return {
 				content: [{ type: "text" as const, text: `${timing}\n${output}` + decisionInstruction(instance.meta.id) }],
 				details: {
@@ -1071,107 +759,25 @@ export default function (pi: ExtensionAPI): void {
 						return `  ${i.meta.id} [${i.meta.status}, ${live}${unread}] agent=${i.meta.agent} ` +
 							`task="${truncate(i.meta.task, 80)}"\n    ${formatRunTiming(currentPool.metaWithRunTiming(i), now)}`;
 					})];
+			const legacy = currentPool.legacyListStatus();
+			if (legacy.blocked.length) {
+				lines.push("Verified legacy mailboxes not imported (retry with the full ID):");
+				for (const row of legacy.blocked) lines.push(`  ${row.id} [${row.state}]`);
+			}
+			if (legacy.unverified) lines.push("Some legacy storage could not be verified and was not imported.");
 			return { content: [{ type: "text" as const, text: lines.join("\n") }], details: {} };
 		},
 	});
 
 	// ---- Session lifecycle: recovery scan, reminder injection, sweep, cleanup ----
 
-	// Compaction-in-flight notice guard. Pi's sendCustomMessage triggerTurn path
-	// calls _runAgentPrompt directly and, unlike prompt(), never checks
-	// isCompacting — so a completion notice landing while a compaction is
-	// running would start an agent run DURING compaction. The compaction_end
-	// full chat rebuild then destroys that run's streaming component, leaving
-	// the session visibly "running" with nothing on screen. Hold notices from
-	// session_before_compact until the compaction settles, then flush them.
-	let compactionInFlight = false;
-	const compactionHeldNotices: string[] = [];
-	let compactionFlushTimer: ReturnType<typeof setTimeout> | undefined;
-
-	const sendNotice = (content: string) => {
-		try {
-			pi.sendMessage(
-				{ customType: "mpep-subagent-notice", display: false, content },
-				{ triggerTurn: true, deliverAs: "steer" },
-			);
-		} catch {
-			// During reload/shutdown the old extension context is already
-			// invalidated; the instance stays discoverable via subagent_list.
-		}
-	};
-
-	// All notice sources, including a settled compaction's batch, re-enter this policy.
-	const queueNotice = (content: string) => {
-		if (compactionInFlight) {
-			compactionHeldNotices.push(content);
-			return;
-		}
-		// A compaction request is queued and waiting for the session to go idle
-		// (flag published by the compact-forewarn plugin). triggerTurn would start
-		// a fresh run and postpone that idle state indefinitely, starving the
-		// queued compaction. Deliver silently instead: the notice still enters
-		// the context (and thus the upcoming compaction summary) without
-		// starting a run.
-		if ((globalThis as unknown as Record<symbol, unknown>)[Symbol.for("mpep.compact-forewarn.pending")]) {
-			try {
-				pi.sendMessage(
-					{ customType: "mpep-subagent-notice", display: false, content },
-					{ triggerTurn: false },
-				);
-			} catch {
-				// Same invalidation caveat as sendNotice.
-			}
-			return;
-		}
-		sendNotice(content);
-	};
-
-	pi.on("session_before_compact", () => {
-		compactionInFlight = true;
-		// A new compaction supersedes any flush scheduled by the previous one.
-		if (compactionFlushTimer) {
-			clearTimeout(compactionFlushTimer);
-			compactionFlushTimer = undefined;
-		}
-	});
+	const { queue: queueNotice, clear: resetNoticeQueue } = installSubagentNotices(pi, () => closed ? undefined : ctx);
 
 	function clearSessionNotices(): void {
-		if (compactionFlushTimer) clearTimeout(compactionFlushTimer);
-		compactionFlushTimer = undefined;
-		compactionInFlight = false;
-		compactionHeldNotices.length = 0;
+		resetNoticeQueue();
 		pendingReminders.clear();
+		projectedRequest.clear();
 	}
-
-	function probeSettlement(resumed = false): void {
-		compactionFlushTimer = undefined;
-		if (!compactionInFlight || closed || !ctx) return;
-		if (!resumed && !ctx.isIdle()) {
-			// session_compact precedes controller teardown. Elapsed time is not
-			// evidence of settlement: the timer schedules only another state probe.
-			compactionFlushTimer = setTimeout(probeSettlement, 250);
-			compactionFlushTimer.unref?.();
-			return;
-		}
-		compactionInFlight = false;
-		const notices = compactionHeldNotices.splice(0);
-		if (notices.length) queueNotice(notices.join("\n"));
-	}
-
-	const scheduleNoticeFlush = () => {
-		if (!compactionInFlight || compactionFlushTimer) return;
-		compactionFlushTimer = setTimeout(probeSettlement, 0);
-		compactionFlushTimer.unref?.();
-	};
-	pi.on("session_compact", scheduleNoticeFlush);
-	pi.on("session_compact_failed", scheduleNoticeFlush);
-	pi.on("agent_start", () => {
-		// The terminal compaction event armed this timer. An intervening new
-		// compaction cancels it; an actual resumed run can already accept a steer.
-		if (!compactionFlushTimer) return;
-		clearTimeout(compactionFlushTimer);
-		probeSettlement(true);
-	});
 
 	function stageRecoveryReminder(instance: Instance): void {
 		const { meta } = instance;
@@ -1183,7 +789,6 @@ export default function (pi: ExtensionAPI): void {
 	}
 
 	pi.on("session_start", (_event, context) => {
-		if (disposed) return;
 		closed = false;
 		deleteApprovals.closeAll("Main session started or switched.");
 		const currentPool = ensurePool(context);
@@ -1205,6 +810,7 @@ export default function (pi: ExtensionAPI): void {
 		if (closed || !current || sessionKey(context) !== current.sessionKey) return;
 		retryRetiredLeaseReleases(current.sessionKey);
 		current.retryDiscoveryForContext();
+		projectedRequest.clear();
 		const actionable: Instance[] = [];
 		for (const [childSessionId, { instance, mailbox, unreadOnly }] of pendingReminders) {
 			// A tool can read, drop or replace this mailbox before the next context.
@@ -1216,8 +822,11 @@ export default function (pi: ExtensionAPI): void {
 			}
 			const ownership = current.ownershipState(instance);
 			if (ownership === "retry") continue;
-			pendingReminders.delete(childSessionId);
-			if (ownership !== "owned" || !markRecoveryReminderProjected(current.sessionKey, childSessionId, mailbox)) continue;
+			if (ownership !== "owned" || hasProjectedRecoveryReminder(current.sessionKey, childSessionId, mailbox)) {
+				pendingReminders.delete(childSessionId);
+				continue;
+			}
+			projectedRequest.set(childSessionId, mailbox);
 			actionable.push(instance);
 		}
 		if (!actionable.length) return;
@@ -1230,6 +839,21 @@ export default function (pi: ExtensionAPI): void {
 			role: "custom" as const, customType: "mpep-subagent-recovery", display: false,
 			timestamp: Date.now(), content,
 		}] };
+	});
+
+	pi.on("message_end", (event, context) => {
+		const message = event.message;
+		if (!pool || closed || !projectedRequest.size || message.role !== "assistant" ||
+			sessionKey(context) !== pool.sessionKey) return;
+		if (message.stopReason !== "error" && message.stopReason !== "aborted") {
+			for (const [id, mailbox] of projectedRequest) {
+				const entry = pendingReminders.get(id);
+				if (entry?.mailbox !== mailbox || recoveryMailbox(entry.instance.meta) !== mailbox) continue;
+				markRecoveryReminderProjected(pool.sessionKey, id, mailbox);
+				pendingReminders.delete(id);
+			}
+		}
+		projectedRequest.clear();
 	});
 
 	// A new run means queued follow-up notifications have been consumed: from
@@ -1250,6 +874,7 @@ export default function (pi: ExtensionAPI): void {
 	// be ruled out by the lease before another host can resume its session.
 	const retireSession = () => {
 		closed = true;
+		cancelStarts();
 		stopObservingReleases?.();
 		stopObservingReleases = undefined;
 		pool?.retire();
@@ -1258,58 +883,18 @@ export default function (pi: ExtensionAPI): void {
 		clearSessionNotices();
 		deleteApprovals.closeAll("Main session shut down or reloaded.");
 	};
-	const finishProcess = () => {
-		retireSession();
-		flushRetiredPoolsBeforeExit();
-	};
-	process.on("exit", finishProcess);
-	// Signals: coordinate SIGINT across MPEP plugins so sibling cleanups run
-	// before re-raising SIGINT to terminate cleanly.
-	const unregisterSigint = registerSigintCleanup(finishProcess);
-	const onSigterm = () => {
-		process.off("SIGTERM", onSigterm);
-		retireSession();
-		// If the host (e.g. Pi interactive/rpc/print mode) owns SIGTERM shutdown, let
-		// its handler complete gracefully instead of re-raising a second SIGTERM.
-		const hasExternalHandler = process.listeners("SIGTERM").some(
-			(fn) => fn !== onSigterm && !isSignalExitListener(fn as (...args: never[]) => void),
-		);
-		if (!hasExternalHandler) {
-			flushRetiredPoolsBeforeExit();
-			process.kill(process.pid, "SIGTERM");
-		}
-	};
-	process.on("SIGTERM", onSigterm);
-
-	// TUI reload / session replacement invalidates this context right after; all
-	// UI teardown must happen here while the context is still valid.
-	pi.on("session_shutdown", () => {
+	// Session replacement may reuse this factory's hooks. Unregister process
+	// membership now; the next session_start reattaches only this runner.
+	pi.on("session_shutdown", async () => {
+		closed = true;
+		cancelStarts();
 		try {
+			await Promise.all([...starts.values()].map(startup => startup.done));
 			widget?.dispose();
-		} catch {
-			// UI teardown must never block process cleanup.
-		}
-		widget = undefined;
-		retireSession();
-	});
-
-	installations[SLOT] = () => {
-		disposed = true;
-		process.off("exit", finishProcess);
-		unregisterSigint();
-		process.off("SIGTERM", onSigterm);
-		if (compactionFlushTimer) {
-			clearTimeout(compactionFlushTimer);
-			compactionFlushTimer = undefined;
-		}
-		try {
-			widget?.dispose();
-		} catch {
-			// The context may already be invalidated (reload ordering).
 		} finally {
 			widget = undefined;
-			retireSession();
+			try { retireSession(); }
+			finally { detachRunner?.(); detachRunner = undefined; }
 		}
-		if (installations[SLOT] !== undefined) delete installations[SLOT];
-	};
+	});
 }

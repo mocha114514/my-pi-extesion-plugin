@@ -162,7 +162,7 @@ export class DiscoveryRetry {
 	trackedKeys(): Set<string> {
 		return new Set([
 			...this.observedIds.keys(), ...this.exactOnly, ...this.keys,
-			...this.unregistered, ...this.unpublished.keys(),
+			...this.unregistered, ...this.unpublished.keys(), ...this.unresolvedBindings,
 		]);
 	}
 
@@ -182,15 +182,6 @@ export class DiscoveryRetry {
 
 	hasObservedId(key: string, id: string): boolean {
 		return this.observedIds.get(key)?.has(id) === true;
-	}
-
-	hasObservedKey(key: string): boolean { return this.observedIds.has(key); }
-
-	needsKey(key: string): boolean {
-		// A registered foreign row may outlive its last retry. Its canonical slot
-		// still needs a targeted read when an explicit lookup uses a new spelling.
-		return this.hasObservedKey(key) || this.exactOnly.has(key) || this.keys.has(key) || this.unregistered.has(key) ||
-			this.unpublished.has(key) || this.ambiguousMoves.has(key) || !this.enumerated;
 	}
 
 	/** Spend at most two follow-up probes on an empty slot. An exact lookup or
@@ -232,7 +223,7 @@ export class DiscoveryRetry {
 
 	defer(key: string, identity: Generation): void {
 		if (this.skipExhausted(key, identity)) return;
-		this.reserveIdentity(key);
+		this.reserveIdentity(key, identity);
 		this.keys.add(key);
 	}
 
@@ -255,7 +246,12 @@ export class DiscoveryRetry {
 		if (!registered) this.unresolvedBindings.add(key);
 	}
 
-	reserveIdentity(key: string): void {
+	/** Pass only the identity verified by this attempt, not the last cached row. */
+	reserveIdentity(key: string, identity?: Generation & { readonly registered?: boolean }): void {
+		if (identity) {
+			this.noteQualifiedBinding(key, identity.registered === true);
+			return;
+		}
 		this.unresolvedBindings.delete(key);
 		this.unregistered.add(key);
 	}
@@ -292,8 +288,7 @@ export class DiscoveryRetry {
 			if (!moves) this.ambiguousMoves.set(key, moves = new Map());
 			const count = Math.min((moves.get(generation) ?? 0) + 1, MAX_FOLLOW_UPS + 1);
 			moves.set(generation, count);
-			if (identity) this.noteQualifiedBinding(key, identity.registered);
-			else this.reserveIdentity(key);
+			this.reserveIdentity(key, identity);
 			if (count > MAX_FOLLOW_UPS) {
 				this.keys.delete(key);
 				return false;
@@ -301,8 +296,8 @@ export class DiscoveryRetry {
 		} else {
 			// Even a different error cannot queue an already exhausted generation.
 			if (identity && this.skipExhausted(key, identity, identity.registered)) return false;
-			if (identity?.registered) this.clearUnresolved(key);
-			else this.reserveIdentity(key);
+			// Error classification controls scheduling, not what the read proved.
+			this.reserveIdentity(key, identity);
 			if (!isTransientStorageError(error)) return false;
 		}
 		this.keys.add(key);
