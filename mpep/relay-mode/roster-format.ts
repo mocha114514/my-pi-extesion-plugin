@@ -1,7 +1,7 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { formatCompactDuration } from "../shared/duration.ts";
-import { t } from "../shared/i18n/index.ts";
+import { getLocale, t } from "../shared/i18n/index.ts";
 import type { RelayRosterRow } from "./roster-types.ts";
 
 export function sanitizeRelayText(text: string): string {
@@ -14,15 +14,21 @@ export function sanitizeRelayText(text: string): string {
 export type RelayRosterTheme = Pick<Theme, "fg">;
 
 function workerStatus(row: RelayRosterRow, now: number): [Parameters<Theme["fg"]>[0], string] {
-	// Lifecycle transitions trump stale worker snapshots. In particular, a
-	// released worker must not appear to still be running its last tool.
+	// The roster owns confirmed lifecycle outcomes and in-flight transitions.
+	// Don't surface a previous process's tool, navigation, or shutdown state
+	// while a slot is parked, starting, or releasing.
 	switch (row.state) {
 		case "released": return ["dim", t("relay.roster.released")];
 		case "starting": return ["dim", t("relay.status.starting")];
-		case "crashed": return ["error", t("relay.roster.crashed")];
 		case "releasing": return ["warning", t("relay.roster.releasing")];
 	}
 	const snapshot = row.snapshot;
+	// An unconfirmed shutdown still occupies capacity, even though the slot
+	// is otherwise reported as crashed.
+	if (snapshot?.shutdownUncertain) {
+		return ["warning", getLocale() === "zh-CN" ? "关闭状态未确认" : "Shutdown unconfirmed"];
+	}
+	if (row.state === "crashed") return ["error", t("relay.roster.crashed")];
 	if (!snapshot) return ["dim", t("relay.roster.unavailable")];
 
 	// Idle and previous-turn errors can coexist with maintenance. Genuine

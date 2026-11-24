@@ -3,15 +3,21 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { childStatus } from "./release-children.ts";
-import { configuredMcpSpecs, snapshotMcpFiles } from "./release-mcp.ts";
-import { readSessionHeader } from "./session-files.ts";
+import { workerReleaseRuntime, type ReleaseRuntime } from "./release-runtime.ts";
+import { fsyncDirectoryBestEffort, verifyCompleteWorkerArchive } from "./session-files.ts";
 import { isPathInsideDir, isSamePath } from "./types.ts";
 
 export const RELEASE_COMMAND = "mpep-relay-release-idle";
-export const RELEASE_PREFIX = "mpep-relay-release:v1:";
+export const RELEASE_PREFIX = "mpep-relay-release:v2:";
+export const RELEASE_CAPABILITY = "Internal relay-mode command: verify quiescence and request clean shutdown (release proof v2).";
+export const RELEASE_IDENTITY_FENCE = ".release-identity-unresolved";
+export const RELEASE_IDENTITY_UNRESOLVED = "Worker session identity could not be verified after an idle release attempt. Keep the existing worker/session or explicitly reset; refusing to reopen an unverified archive.";
 
 export const RELEASE_REFUSALS = {
 	busy: "Worker became busy or has pending messages",
+	next_turn: "Worker has pending extension messages for the next turn",
+	next_turn_unverified: "Worker could not verify whether extension messages are queued for the next turn",
+	leaf: "Worker's active session leaf would not be restored from its archive. Return to the last saved leaf or continue on the selected branch before retrying",
 	children: "Worker still has live child processes (including possible resident subagents). Check the worker's subagents/background processes and let them finish or shut them down before retrying",
 	unverified: "Worker could not verify that there are no live child processes. Leave it running until its process state can be verified",
 	identity: "The worker's session changed or is not safely archived in its slot. Restore a saved in-slot session before retrying",
@@ -26,7 +32,7 @@ export interface ReleaseIdentity {
 }
 
 /** Require the exact, unambiguous transcript the slot can reopen, not just a filename containing the ID. */
-export function validateReleaseIdentity(dir: string, state: Record<string, unknown>): ReleaseIdentity {
+export function validateReleaseIdentity(dir: string, state: { sessionId?: unknown; sessionFile?: unknown }): ReleaseIdentity {
 	const { sessionId, sessionFile } = state;
 	if (typeof sessionId !== "string" || !/^[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?$/.test(sessionId) ||
 		typeof sessionFile !== "string" || !path.isAbsolute(sessionFile) ||
@@ -34,14 +40,13 @@ export function validateReleaseIdentity(dir: string, state: Record<string, unkno
 		throw new Error(RELEASE_REFUSALS.identity);
 	}
 	const base = path.basename(sessionFile);
-	if (base !== `${sessionId}.jsonl` && !base.endsWith(`_${sessionId}.jsonl`)) {
-		throw new Error(RELEASE_REFUSALS.identity);
-	}
-	if (fs.readdirSync(dir).some(name => name !== base && name.endsWith(".jsonl") && name.includes(sessionId))) {
-		throw new Error("Multiple session files match the worker identity; cannot determine which archive would wake");
-	}
 	const info = fs.lstatSync(sessionFile, { throwIfNoEntry: false });
-	if (info && (!info.isFile() || info.nlink !== 1 || readSessionHeader(sessionFile)?.id !== sessionId)) {
+	// Existing files are identified by the full archive and its header, not by
+	// their names (recovered prefixes are intentionally named independently).
+	// For a lazy session, require the intended Pi session filename instead.
+	if (!base.endsWith(".jsonl") || (info
+		? !info.isFile() || info.nlink !== 1 || !verifyCompleteWorkerArchive(sessionFile, sessionId)
+		: base !== `${sessionId}.jsonl` && !base.endsWith(`_${sessionId}.jsonl`))) {
 		throw new Error(RELEASE_REFUSALS.identity);
 	}
 	return { sessionId, sessionFile, empty: !info };
@@ -49,6 +54,71 @@ export function validateReleaseIdentity(dir: string, state: Record<string, unkno
 
 export function releaseCommand(nonce: string, identity: ReleaseIdentity): string {
 	return `/${RELEASE_COMMAND} ${Buffer.from(JSON.stringify({ nonce, ...identity }), "utf8").toString("base64url")}`;
+}
+
+export const sameReleaseIdentity = (left: ReleaseIdentity, right: ReleaseIdentity): boolean =>
+	left.sessionId === right.sessionId && isSamePath(left.sessionFile, right.sessionFile) && left.empty === right.empty;
+
+export function releaseIdentityUnresolved(dir: string): boolean {
+	try {
+		return !!fs.lstatSync(path.join(dir, RELEASE_IDENTITY_FENCE), { throwIfNoEntry: false });
+	} catch { return true; }
+}
+
+export function setReleaseIdentityUnresolved(dir: string, unresolved: boolean): void {
+	const marker = path.join(dir, RELEASE_IDENTITY_FENCE);
+	if (unresolved) {
+		try { fs.writeFileSync(marker, "", { flag: "wx", flush: true }); }
+		catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+		if (!fsyncDirectoryBestEffort(dir)) throw new Error("Could not durably fence the provisional worker archive identity.");
+	} else {
+		try { fs.unlinkSync(marker); }
+		catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+	}
+}
+
+export type ReleaseRefusal = { reason: keyof typeof RELEASE_REFUSALS; actualIdentity?: ReleaseIdentity };
+
+export function decodeReleaseRefusal(receipt: string): ReleaseRefusal | undefined {
+	const [reason, evidence, extra] = receipt.split(":");
+	if (!reason || !Object.hasOwn(RELEASE_REFUSALS, reason) || extra !== undefined) return;
+	if (!evidence) return { reason: reason as ReleaseRefusal["reason"] };
+	if (reason !== "identity" || evidence.length > 16_384) return;
+	try {
+		const value = JSON.parse(Buffer.from(evidence, "base64url").toString("utf8"));
+		if (typeof value.sessionId === "string" && typeof value.sessionFile === "string" && typeof value.empty === "boolean") {
+			return { reason, actualIdentity: value };
+		}
+	} catch { /* Malformed evidence cannot authorize a metadata update. */ }
+}
+
+/** Pi's loader sets its cursor to the last non-header entry, or null for a header-only file. */
+function persistedLeaf(file: string): string | null | undefined {
+	const fd = fs.openSync(file, "r");
+	try {
+		const size = fs.fstatSync(fd).size;
+		// Read only the final record, not the whole conversation. The cap is a
+		// refusal boundary for an unusually large record, not a partial parse.
+		for (let span = 16 * 1024; span <= 8 * 1024 * 1024; span *= 2) {
+			const start = Math.max(0, size - span);
+			const tail = Buffer.allocUnsafe(size - start);
+			if (fs.readSync(fd, tail, 0, tail.length, start) !== tail.length) return;
+			let last = tail.length - 1;
+			while (last >= 0 && (tail[last] === 10 || tail[last] === 13 || tail[last] === 32 || tail[last] === 9)) last--;
+			if (last >= 0) {
+				const split = tail.lastIndexOf(10, last);
+				if (split >= 0 || start === 0) {
+					const entry = JSON.parse(tail.toString("utf8", split + 1, last + 1));
+					if (entry?.type === "session" && split < 0 && start === 0) return null;
+					if (entry?.type !== "session" && typeof entry?.id === "string" && entry.id) return entry.id;
+					return;
+				}
+			}
+			if (start === 0) return;
+		}
+	} finally {
+		fs.closeSync(fd);
+	}
 }
 
 /** Publish a complete Pi JSONL archive without ever overwriting the live transcript. */
@@ -95,10 +165,8 @@ function checkpointLazySession(session: ExtensionContext["sessionManager"], iden
 }
 
 /** Register only in the relay RPC worker. A release asks Pi to shut itself down, never sends EOF on a stale sample. */
-export function registerWorkerReleaseGuard(pi: ExtensionAPI): void {
+export function registerWorkerReleaseGuard(pi: ExtensionAPI, runtime: ReleaseRuntime = workerReleaseRuntime()): void {
 	let committed: string | undefined;
-	let sessionMcpFiles: ReturnType<typeof snapshotMcpFiles>;
-	pi.on("session_start", (_event, ctx) => { sessionMcpFiles = snapshotMcpFiles(ctx); });
 	pi.on("session_shutdown", (event, ctx) => {
 		if (committed && event.reason === "quit") ctx.ui.notify(`${RELEASE_PREFIX}${committed}:shutdown`, "info");
 	});
@@ -106,7 +174,7 @@ export function registerWorkerReleaseGuard(pi: ExtensionAPI): void {
 		if (committed) return { block: true, reason: "Relay worker is shutting down after idle release." };
 	});
 	pi.registerCommand(RELEASE_COMMAND, {
-		description: "Internal relay-mode command: verify quiescence and request clean shutdown.",
+		description: RELEASE_CAPABILITY,
 		handler: async (args, ctx) => {
 			let request: ReleaseIdentity & { nonce: string };
 			try {
@@ -116,29 +184,49 @@ export function registerWorkerReleaseGuard(pi: ExtensionAPI): void {
 			} catch {
 				return;
 			}
-			const refuse = (reason: keyof typeof RELEASE_REFUSALS) => ctx.ui.notify(`${RELEASE_PREFIX}${request.nonce}:${reason}`, "info");
-			if (committed || !ctx.isIdle() || ctx.hasPendingMessages()) return refuse("busy");
+			const refuse = (reason: keyof typeof RELEASE_REFUSALS, actualIdentity?: ReleaseIdentity) => {
+				const evidence = actualIdentity ? `:${Buffer.from(JSON.stringify(actualIdentity), "utf8").toString("base64url")}` : "";
+				ctx.ui.notify(`${RELEASE_PREFIX}${request.nonce}:${reason}${evidence}`, "info");
+			};
+			if (committed) return refuse("busy");
+			if (typeof request.sessionId !== "string" || typeof request.sessionFile !== "string" || typeof request.empty !== "boolean") return;
 			const session = ctx.sessionManager;
 			let identity: ReleaseIdentity;
 			try {
-				const file = session.getSessionFile();
-				if (session.getSessionId() !== request.sessionId || !file || file !== request.sessionFile) return refuse("identity");
-				identity = validateReleaseIdentity(session.getSessionDir(), { sessionId: request.sessionId, sessionFile: file });
-				if (identity.empty !== request.empty) return refuse("identity");
+				identity = validateReleaseIdentity(session.getSessionDir(), {
+					sessionId: session.getSessionId(), sessionFile: session.getSessionFile(),
+				});
+				if (!sameReleaseIdentity(identity, request)) return refuse("identity", identity);
 			} catch {
 				return refuse("identity");
 			}
-			const children = childStatus(() => configuredMcpSpecs(pi, ctx, sessionMcpFiles));
+			if (!ctx.isIdle() || ctx.hasPendingMessages()) return refuse("busy");
+			const children = childStatus(runtime.ownsMcpChild);
 			if (children !== "clear") return refuse(children);
 			// No await between the last checks and handing off to Pi's graceful
 			// shutdown. The manager has fenced RPC work and does not close stdin.
 			if (!ctx.isIdle() || ctx.hasPendingMessages()) return refuse("busy");
+			let pendingNextTurn: boolean | undefined;
+			try { pendingNextTurn = runtime.pendingNextTurn(ctx); } catch { /* No queue proof. */ }
+			if (pendingNextTurn !== false) return refuse(pendingNextTurn ? "next_turn" : "next_turn_unverified");
+			try {
+				const leaf = session.getLeafId();
+				if (leaf !== (session.getEntries().at(-1)?.id ?? null) ||
+					(!identity.empty && leaf !== persistedLeaf(identity.sessionFile))) return refuse("leaf");
+			} catch { return refuse("leaf"); }
 			let discard: (() => boolean) | undefined;
 			try {
 				// Even before the first turn, Pi may have unflushed model, thinking,
 				// or extension entries. Copy its public header and entire entry tree.
-				if (identity.empty) discard = checkpointLazySession(session, identity);
-			} catch {
+				if (identity.empty) {
+					discard = checkpointLazySession(session, identity);
+					if (!verifyCompleteWorkerArchive(identity.sessionFile, identity.sessionId) ||
+						!fsyncDirectoryBestEffort(path.dirname(identity.sessionFile))) {
+						throw new Error("The published checkpoint did not verify.");
+					}
+				}
+			} catch (error) {
+				if (discard && !discard()) throw error; // Unverified checkpoint could not be rolled back.
 				return refuse("checkpoint");
 			}
 			committed = request.nonce;

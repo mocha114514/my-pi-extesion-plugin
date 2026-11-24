@@ -7,13 +7,14 @@
  * EPIPE safety, UI request retention, and Windows/Unix process-tree cleanup.
  */
 
-import { type ChildProcess, execFile, execFileSync, spawn, spawnSync } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import { homedir } from "node:os";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { isPidAlive } from "./worker/types.ts";
+import { launchRelayProcess, type RelayProcessContainment } from "./process-containment.ts";
+import { parseTreeChannel, readTreeChannel, TREE_CHANNEL_PREFIX, TreeInspectionError, type TreeChannel, type VerifiedTree } from "./worker/tree-protocol.ts";
 
 function anchorAgentDir(raw: string): string {
 	const home = homedir();
@@ -30,13 +31,11 @@ export interface RpcEvent {
 	[key: string]: unknown;
 }
 
-interface UnixProcessSnapshot {
-	rootPid: number;
-	rootStartId?: string;
-	pids: Map<number, string>;
-	/** Monotonic `unixSnapshotVersion` when each PID was directly observed by a scan. */
-	pidVersions?: Map<number, number>;
-	pgids: Map<number, Set<number>>;
+type LatePromptRejection = (error: Error) => void;
+
+interface RemoteCommand {
+	command: string;
+	onLatePromptRejection?: LatePromptRejection;
 }
 
 interface PendingRequest {
@@ -44,8 +43,23 @@ interface PendingRequest {
 	reject: (error: Error) => void;
 }
 
+// An unknown command is treated as a mutation. Read probes must not fence a worker
+// after timing out because they cannot change its session or queue.
+const READ_ONLY_COMMANDS = new Set([
+	"get_state", "get_tree", "get_entries", "get_messages", "get_session_stats", "get_commands",
+]);
+const UI_WRITE_TIMEOUT_MS = 5_000;
+
+export class RpcDeliveryUnknownError extends Error {
+	constructor(message: string, cause?: unknown) {
+		super(message, { cause });
+		this.name = "RpcDeliveryUnknownError";
+	}
+}
+
 export type RpcUIResponse = { value: string } | { cancelled: true };
-export type RpcUIResponder = (response: RpcUIResponse) => boolean;
+/** True confirms the local stdin write only. Pi does not acknowledge UI responses. */
+export type RpcUIResponder = (response: RpcUIResponse) => Promise<boolean>;
 export type RpcUIRequestHandler = (request: Record<string, unknown>, respond: RpcUIResponder) => boolean;
 
 /** Locate the current Pi binary/entrypoint using the host argv[1] first. */
@@ -65,19 +79,6 @@ export function getPiInvocation(extraArgs: string[]): { command: string; args: s
 	return { command: process.execPath, args: [path.resolve(root, bin), ...extraArgs] };
 }
 
-function taskkillTree(pid: number, force: boolean): void {
-	try {
-		const root = process.env.SystemRoot || "C:\\Windows";
-		const exe = path.join(root, "System32", "taskkill.exe");
-		const args = force ? ["/pid", String(pid), "/T", "/F"] : ["/pid", String(pid), "/T"];
-		const killer = spawn(exe, args, { stdio: "ignore" });
-		killer.on("error", () => {});
-		killer.unref();
-	} catch {
-		// Best effort only.
-	}
-}
-
 export class RelayRpcClient {
 	private proc: ChildProcess | null = null;
 	private buffer = "";
@@ -85,7 +86,9 @@ export class RelayRpcClient {
 	private stderrDecoder = new StringDecoder("utf-8");
 	private nextId = 0;
 	private pending = new Map<string, PendingRequest>();
+	private remoteCommands = new Map<string, RemoteCommand>();
 	private listeners = new Set<(event: RpcEvent) => void>();
+	private treeChannel?: { capability: TreeChannel; proc: ChildProcess | null };
 	private exitListeners = new Set<(code: number | null) => void>();
 	private processExitListeners = new Set<() => void>();
 	private uiRequestHandler: RpcUIRequestHandler | undefined;
@@ -93,10 +96,9 @@ export class RelayRpcClient {
 	private stderrTail: string[] = [];
 	private processExited = false;
 	private stopPromise: Promise<void> | undefined;
-	private lastUnixSnapshot: UnixProcessSnapshot | undefined;
-	private unixSnapshotVersion = 0;
-	private rootStartId: string | undefined;
-	private snapshotRefreshInFlight = false;
+	private containment: RelayProcessContainment | undefined;
+	private writerPid: number | undefined;
+	private writerReleased = false;
 
 	alive = false;
 	private readonly cwd: string;
@@ -119,7 +121,7 @@ export class RelayRpcClient {
 		return () => this.exitListeners.delete(listener);
 	}
 
-	/** Fires only when the underlying OS child process actually exits. */
+	/** Fires when the guardian exits and the managed Job/group is confirmed drained. */
 	onProcessExit(listener: () => void): () => void {
 		this.processExitListeners.add(listener);
 		return () => this.processExitListeners.delete(listener);
@@ -137,7 +139,7 @@ export class RelayRpcClient {
 	}
 
 	pid(): number | undefined {
-		return this.proc?.pid;
+		return this.writerPid;
 	}
 
 	hasExited(): boolean {
@@ -145,11 +147,13 @@ export class RelayRpcClient {
 		return this.processExited || !proc || proc.exitCode !== null || proc.signalCode !== null;
 	}
 
-	/** An RPC failure alone is not proof that the OS child exited. */
+	/** In-memory drain evidence; the cross-host lease still records only the Pi writer PID. */
 	isProcessConfirmedDead(): boolean {
-		const proc = this.proc;
-		if (!proc || proc.exitCode !== null || proc.signalCode !== null) return true;
-		return proc.pid === undefined || !isPidAlive(proc.pid);
+		try {
+			return this.containment?.confirmed() ?? true;
+		} catch {
+			return false;
+		}
 	}
 
 	async start(onSpawn?: (pid: number) => void): Promise<void> {
@@ -158,35 +162,25 @@ export class RelayRpcClient {
 		if (spawnEnv.PI_CODING_AGENT_DIR) {
 			spawnEnv.PI_CODING_AGENT_DIR = anchorAgentDir(spawnEnv.PI_CODING_AGENT_DIR);
 		}
-		const proc = spawn(invocation.command, invocation.args, {
-			cwd: this.cwd,
-			shell: false,
-			stdio: ["pipe", "pipe", "pipe"],
-			env: spawnEnv,
-			detached: process.platform !== "win32",
-		});
-		this.proc = proc;
-		this.rootStartId = undefined;
-		this.lastUnixSnapshot = undefined;
-		this.unixSnapshotVersion += 1;
-		if (typeof proc.pid === "number") {
-			onSpawn?.(proc.pid);
-			this.refreshUnixSnapshotAsync();
-		}
-		this.alive = true;
+		if (!this.hasExited() || !this.isProcessConfirmedDead()) throw new Error("Previous relay containment is still active.");
+		const containment = launchRelayProcess({ ...invocation, cwd: this.cwd, env: spawnEnv });
+		const proc = this.proc = containment.proc;
+		this.containment = containment;
+		this.writerPid = undefined;
+		this.writerReleased = false;
 		this.processExited = false;
 		this.stopPromise = undefined;
 		let drainTimer: ReturnType<typeof setTimeout> | undefined;
 
-		proc.stdout?.on("data", (chunk: Buffer) => this.handleData(this.stdoutDecoder.write(chunk)));
 		proc.stderr?.on("data", (chunk: Buffer) => {
 			this.stderrTail.push(this.stderrDecoder.write(chunk));
 			if (this.stderrTail.length > 20) this.stderrTail.shift();
 		});
 		proc.stdin?.on("error", () => {
-			if (this.alive) this.handleClose(null);
+			if (this.proc === proc && this.alive) this.handleClose(null);
 		});
 		proc.on("error", () => {
+			if (this.proc !== proc) return;
 			this.processExited = true;
 			if (drainTimer) {
 				clearTimeout(drainTimer);
@@ -195,20 +189,28 @@ export class RelayRpcClient {
 			this.handleClose(null);
 		});
 		proc.on("exit", (code) => {
+			if (this.proc !== proc) return;
 			this.processExited = true;
-			if (process.platform !== "win32" && this.lastUnixSnapshot) {
-				// Reap any verified detached descendants (e.g. Bash tool process groups)
-				// that survived an unexpected worker crash or external termination.
-				this.reapUnixSnapshot(this.lastUnixSnapshot);
-			}
-			for (const listener of [...this.processExitListeners]) {
-				try {
-					listener();
-				} catch {
-					// Ignore listener errors.
+			const notifyDrain = () => {
+				if (this.proc !== proc) return;
+				const listeners = [...this.processExitListeners];
+				this.processExitListeners.clear();
+				for (const listener of listeners) {
+					try {
+						listener();
+					} catch {
+						// Ignore listener errors.
+					}
 				}
+			};
+			if (this.isProcessConfirmedDead()) notifyDrain();
+			else {
+				// An escalated POSIX group can take longer to become empty
+				// than its guardian takes to exit. Do not notify on exit alone.
+				void containment.stop().then(notifyDrain, error => {
+					if (this.proc === proc) this.recordContainmentError(error);
+				});
 			}
-			this.processExitListeners.clear();
 			// If a grandchild retains stdout/stderr, `close` may be delayed
 			// indefinitely after both unexpected exit AND deliberate shutdown.
 			// Allow a brief 250ms drain, then settle pending requests and close
@@ -216,6 +218,7 @@ export class RelayRpcClient {
 			if (!drainTimer) {
 				drainTimer = setTimeout(() => {
 					drainTimer = undefined;
+					if (this.proc !== proc) return;
 					if (this.alive) this.handleClose(code);
 					this.disposePipes(proc);
 				}, 250);
@@ -223,6 +226,7 @@ export class RelayRpcClient {
 			}
 		});
 		proc.on("close", (code) => {
+			if (this.proc !== proc) return;
 			this.processExited = true;
 			if (drainTimer) {
 				clearTimeout(drainTimer);
@@ -232,10 +236,17 @@ export class RelayRpcClient {
 			this.disposePipes(proc);
 		});
 
-		// Wait until the RPC loop answers before unreffing child streams so
-		// awaiting startup never looks idle to Node's event loop.
-		const deadline = Date.now() + 60_000;
 		try {
+			// Publish only the PID that will execute Pi while its containment
+			// gate is closed. The Pi lease preload still checks the record at exec.
+			this.writerPid = await containment.waitForWriter();
+			onSpawn?.(this.writerPid);
+			proc.stdout?.on("data", (chunk: Buffer) => this.handleData(this.stdoutDecoder.write(chunk)));
+			containment.authorizeWriter();
+			this.writerReleased = true;
+			this.alive = true;
+			// Keep the transport referenced until the RPC loop answers.
+			const deadline = Date.now() + 60_000;
 			for (;;) {
 				try {
 					await this.sendWithTimeout({ type: "get_state" }, 5_000);
@@ -244,13 +255,18 @@ export class RelayRpcClient {
 					if (!this.alive) {
 						throw new Error(`Worker RPC process exited during startup. ${this.stderrText()}`.trim());
 					}
-					if (Date.now() > deadline) {
-						this.kill();
-						throw error;
-					}
+					if (Date.now() > deadline) throw error;
 					await new Promise((resolve) => setTimeout(resolve, 250));
 				}
 			}
+		} catch (error) {
+			// Clean up this exact launch, including a throwing PID publisher or
+			// cancellation before authorization. Preserve the original failure.
+			await containment.stop().catch(cleanupError => {
+				if (this.proc === proc) this.recordContainmentError(cleanupError);
+			});
+			if (this.proc === proc) this.handleClose(null);
+			throw error;
 		} finally {
 			// Unref child streams once started (or failed) so an idle resident
 			// worker never holds the parent's event loop open on exit.
@@ -283,11 +299,14 @@ export class RelayRpcClient {
 	}
 
 	private handleClose(code: number | null): void {
+		const exited = this.hasExited();
+		if (exited) this.remoteCommands.clear();
 		if (!this.alive) return;
 		this.alive = false;
 		this.uiRequestHandler = undefined;
 		this.seenUIRequests.clear();
-		const error = new Error(`Worker RPC process exited (code ${code}). ${this.stderrText()}`.trim());
+		const detail = exited ? `Worker RPC process exited (code ${code}).` : "Worker RPC disconnected.";
+		const error = new RpcDeliveryUnknownError(`${detail} ${this.stderrText()}`.trim());
 		for (const { reject } of this.pending.values()) reject(error);
 		this.pending.clear();
 		this.syncStdoutRef();
@@ -311,27 +330,48 @@ export class RelayRpcClient {
 
 	private handleLine(line: string): void {
 		if (!this.alive) return;
-		let message: Record<string, unknown>;
+		let parsed: unknown;
 		try {
-			message = JSON.parse(line) as Record<string, unknown>;
+			parsed = JSON.parse(line);
 		} catch {
 			return;
 		}
+		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return;
+		const message = parsed as Record<string, unknown>;
 
 		if (message.type === "response") {
-			const id = typeof message.id === "string" ? message.id : "";
+			if (typeof message.id !== "string" || typeof message.success !== "boolean") return;
+			const id = message.id;
 			const entry = this.pending.get(id);
-			if (!entry) return;
-			this.pending.delete(id);
+			const remote = this.remoteCommands.get(id);
+			const command = remote?.command;
+			if (!command || message.command !== command) return;
+			// Even a rejected command is terminal. If the prompt waiter timed out or was
+			// cancelled, notify its owner only after clearing the remote fence.
+			this.remoteCommands.delete(id);
 			if (message.success) {
-				entry.resolve(message.data);
+				entry?.resolve(message.data);
 			} else {
-				entry.reject(new Error(typeof message.error === "string" ? message.error : "RPC command failed"));
+				const error = new Error(typeof message.error === "string" ? message.error : "RPC command failed");
+				if (entry) entry.reject(error);
+				else if (command === "prompt") {
+					try { remote.onLatePromptRejection?.(error); }
+					catch { /* A callback must not interrupt parsing subsequent RPC messages. */ }
+				}
 			}
 			return;
 		}
 
 		if (message.type === "extension_ui_request" && typeof message.id === "string") {
+			if (message.method === "notify" && typeof message.message === "string") {
+				if (message.message.startsWith(TREE_CHANNEL_PREFIX)) {
+					// The local channel capability is private and never forwarded as worker activity.
+					const channel = parseTreeChannel(message.message);
+					if (channel) this.treeChannel = { capability: channel, proc: this.proc };
+					return;
+				}
+				if (message.message.startsWith("MPEP_RELAY_TREE_PROOF:")) return; // Private legacy receipts.
+			}
 			if (this.seenUIRequests.has(message.id)) return;
 			this.seenUIRequests.add(message.id);
 			if (this.seenUIRequests.size > 500) {
@@ -340,31 +380,35 @@ export class RelayRpcClient {
 			}
 			const proc = this.proc;
 			let answered = false;
-			const respond: RpcUIResponder = (response) => {
-				if (
-					answered ||
-					!this.alive ||
-					!proc?.stdin ||
-					this.proc !== proc ||
-					proc.stdin.destroyed ||
-					proc.stdin.writableEnded
-				) {
-					return false;
-				}
+			const respond: RpcUIResponder = async (response) => {
+				const stdin = proc?.stdin;
+				if (answered || !this.alive || this.hasExited() || this.proc !== proc || !stdin?.writable) return false;
 				answered = true;
-				try {
-					proc.stdin.write(`${JSON.stringify({ type: "extension_ui_response", id: message.id, ...response })}\n`);
-					return true;
-				} catch {
-					return false;
-				}
+				const line = `${JSON.stringify({ type: "extension_ui_response", id: message.id, ...response })}\n`;
+				return await new Promise<boolean>((resolve, reject) => {
+					const timer = setTimeout(() => {
+						reject(new RpcDeliveryUnknownError("Timed out waiting for the local UI response write."));
+					}, UI_WRITE_TIMEOUT_MS);
+					try {
+						stdin.write(line, (error) => {
+							clearTimeout(timer);
+							if (error) reject(new RpcDeliveryUnknownError("The local UI response write failed.", error));
+							else resolve(true);
+						});
+					} catch (error) {
+						clearTimeout(timer);
+						reject(new RpcDeliveryUnknownError("The local UI response write failed.", error));
+					}
+				});
 			};
 			try {
 				if (this.uiRequestHandler?.(message, respond)) return;
 			} catch {
 				// Never leave an unclaimed dialog hanging.
 			}
-			respond({ cancelled: true });
+			if (message.method === "select" || message.method === "confirm" || message.method === "input" || message.method === "editor") {
+				void respond({ cancelled: true }).catch(() => undefined);
+			}
 			return;
 		}
 
@@ -384,16 +428,39 @@ export class RelayRpcClient {
 		);
 	}
 
-	send(command: Record<string, unknown>, timeoutMs?: number, signal?: AbortSignal): Promise<unknown> {
-		const proc = this.proc;
-		if (!proc?.stdin || !this.alive || this.processExited) return Promise.reject(new Error("Worker RPC process is not running"));
+	/** Local cancellation is not a remote terminal event and does not release this fence. */
+	hasOutstandingRemoteCommands(): boolean {
+		if (this.hasExited()) return false;
+		for (const { command } of this.remoteCommands.values()) {
+			if (!READ_ONLY_COMMANDS.has(command)) return true;
+		}
+		return false;
+	}
+
+	/** Legacy Pi can re-enter shutdown even when a read-only handler returns. */
+	hasOutstandingRemoteRequests(): boolean {
+		return !this.hasExited() && this.remoteCommands.size > 0;
+	}
+
+	send(command: Record<string, unknown>, timeoutMs?: number, signal?: AbortSignal, onLatePromptRejection?: LatePromptRejection): Promise<unknown> {
+		const stdin = this.proc?.stdin;
+		if (!stdin?.writable || !this.alive || this.hasExited()) return Promise.reject(new Error("Worker RPC process is not running"));
 		if (signal?.aborted) return Promise.reject(new Error("Operation aborted."));
+		if (this.remoteCommands.size >= 4096) {
+			return Promise.reject(new Error("Worker has too many unacknowledged requests; inspect or restart it."));
+		}
 		const id = `req-${++this.nextId}`;
+		const type = typeof command.type === "string" && command.type ? command.type : "unknown";
 		return new Promise((resolve, reject) => {
+			const line = `${JSON.stringify({ ...command, id })}\n`;
+			if (signal?.aborted) {
+				reject(new Error("Operation aborted."));
+				return;
+			}
 			let settled = false;
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			const onAbort = () => {
-				finish(() => reject(new Error("Operation aborted.")));
+				finish(() => reject(new RpcDeliveryUnknownError("Operation aborted while waiting for an RPC response.")));
 			};
 			const finish = (fn: () => void) => {
 				if (settled) return;
@@ -409,21 +476,24 @@ export class RelayRpcClient {
 			}
 			if (timeoutMs && timeoutMs > 0) {
 				timer = setTimeout(() => {
-					finish(() => reject(new Error(`RPC command "${String(command.type ?? "unknown")}" timed out after ${timeoutMs}ms`)));
+					finish(() => reject(new RpcDeliveryUnknownError(`RPC command "${type}" timed out after ${timeoutMs}ms`)));
 				}, timeoutMs);
 			}
 			this.pending.set(id, {
 				resolve: (data) => finish(() => resolve(data)),
 				reject: (err) => finish(() => reject(err)),
 			});
+			this.remoteCommands.set(id, { command: type, onLatePromptRejection });
 			this.syncStdoutRef();
 			try {
-				proc.stdin!.write(`${JSON.stringify({ id, ...command })}\n`, (error) => {
+				stdin.write(line, (error) => {
 					if (error) {
-						finish(() => reject(error));
+						// An async write failure does not prove the worker read no bytes.
+						finish(() => reject(new RpcDeliveryUnknownError("The RPC command write failed.", error)));
 					}
 				});
 			} catch (error) {
+				this.remoteCommands.delete(id);
 				finish(() => reject(error instanceof Error ? error : new Error(String(error))));
 			}
 		});
@@ -433,10 +503,16 @@ export class RelayRpcClient {
 		return this.send(command, ms, signal);
 	}
 
-	prompt(message: string, streamingBehavior?: "steer" | "followUp", signal?: AbortSignal): Promise<unknown> {
+	prompt(
+		message: string,
+		streamingBehavior?: "steer" | "followUp",
+		signal?: AbortSignal,
+		timeoutMs?: number,
+		onLateRejection?: LatePromptRejection,
+	): Promise<unknown> {
 		const cmd: Record<string, unknown> = { type: "prompt", message };
 		if (streamingBehavior) cmd.streamingBehavior = streamingBehavior;
-		return this.send(cmd, undefined, signal);
+		return this.send(cmd, timeoutMs, signal, onLateRejection);
 	}
 
 	steer(message: string, signal?: AbortSignal): Promise<unknown> {
@@ -467,8 +543,34 @@ export class RelayRpcClient {
 		return this.sendWithTimeout({ type: "get_state" }, 5_000) as Promise<Record<string, unknown>>;
 	}
 
-	getTree(): Promise<{ tree: unknown[]; leafId: string | null }> {
-		return this.sendWithTimeout({ type: "get_tree" }, 10_000) as Promise<{ tree: unknown[]; leafId: string | null }>;
+	async getVerifiedTree(signal?: AbortSignal): Promise<VerifiedTree> {
+		if (signal?.aborted) throw new Error("Worker tree inspection was cancelled.");
+		const proc = this.proc;
+		if (this.alive && this.isProcessRunning(proc) && this.treeChannel?.proc !== proc) {
+			// The startup notice arrives before the first native reply. This probe
+			// only waits for startup, never supplies the tree's session identity.
+			try { await this.sendWithTimeout({ type: "get_state" }, 5_000, signal); }
+			catch { /* The capability check below is authoritative. */ }
+		}
+		if (signal?.aborted) throw new Error("Worker tree inspection was cancelled.");
+		const channel = this.treeChannel;
+		if (!this.alive || !channel || proc !== this.proc || channel.proc !== proc) {
+			throw new Error("Worker read-only tree channel is unavailable. Reload or restart the worker before reading its tree.");
+		}
+		try {
+			const tree = await readTreeChannel(channel.capability, signal);
+			if (!this.alive || proc !== this.proc || channel !== this.treeChannel) {
+				throw new TreeInspectionError("Worker tree channel changed during inspection. Read the current tree again.");
+			}
+			return tree;
+		} catch (error) {
+			if (error instanceof TreeInspectionError) throw error;
+			throw new Error("Worker read-only tree channel is unavailable or was interrupted. Read the current tree again or restart the worker.");
+		}
+	}
+
+	getTree(signal?: AbortSignal): Promise<{ tree: unknown[]; leafId: string | null }> {
+		return this.sendWithTimeout({ type: "get_tree" }, 10_000, signal) as Promise<{ tree: unknown[]; leafId: string | null }>;
 	}
 
 	getEntries(since?: string): Promise<{ entries: unknown[]; leafId: string | null }> {
@@ -486,9 +588,9 @@ export class RelayRpcClient {
 		return this.sendWithTimeout({ type: "get_session_stats" }, 10_000) as Promise<Record<string, unknown>>;
 	}
 
-	getCommands(): Promise<{ commands?: Array<{ name?: unknown; source?: unknown }> }> {
-		return this.sendWithTimeout({ type: "get_commands" }, 5_000) as Promise<{
-			commands?: Array<{ name?: unknown; source?: unknown }>;
+	getCommands(signal?: AbortSignal): Promise<{ commands?: Array<{ name?: unknown; source?: unknown; description?: unknown }> }> {
+		return this.sendWithTimeout({ type: "get_commands" }, 5_000, signal) as Promise<{
+			commands?: Array<{ name?: unknown; source?: unknown; description?: unknown }>;
 		}>;
 	}
 
@@ -514,23 +616,20 @@ export class RelayRpcClient {
 
 	private async performGracefulStop(responsiveTimeoutMs: number, unresponsiveTimeoutMs: number): Promise<void> {
 		const proc = this.proc;
+		const containment = this.containment;
+		const stopManaged = async () => {
+			try {
+				await containment?.stop();
+			} catch (error) {
+				if (this.proc === proc) this.recordContainmentError(error);
+				throw error;
+			}
+		};
 		this.exitListeners.clear();
-		if (!this.isProcessRunning(proc)) {
-			if (process.platform !== "win32" && this.lastUnixSnapshot) {
-				this.reapUnixSnapshot(this.lastUnixSnapshot);
-			}
-			this.handleClose(null);
+		if (!this.writerReleased || !this.isProcessRunning(proc)) {
+			if (this.proc === proc) this.handleClose(null);
+			await stopManaged();
 			return;
-		}
-		const preAbortSnapshot =
-			process.platform !== "win32" && proc.pid !== undefined
-				? this.collectUnixDescendants(proc.pid)
-				: undefined;
-		if (preAbortSnapshot) {
-			if (!this.rootStartId && preAbortSnapshot.rootStartId) {
-				this.rootStartId = preAbortSnapshot.rootStartId;
-			}
-			this.installUnixSnapshot(preAbortSnapshot);
 		}
 
 		let responsive = false;
@@ -551,19 +650,10 @@ export class RelayRpcClient {
 			await this.send({ type: "abort" }, abortBudgetMs).catch(() => undefined);
 		}
 
-		// Take a fresh post-abort snapshot right before closing stdin so tools
-		// spawned during abort are also captured, with stable start-time identity.
-		const postAbortSnapshot =
-			process.platform !== "win32" && proc.pid !== undefined && this.isProcessRunning(proc)
-				? this.collectUnixDescendants(proc.pid)
-				: undefined;
-		const mergedSnapshot = postAbortSnapshot
-			? this.installUnixSnapshot(postAbortSnapshot)
-			: this.lastUnixSnapshot;
-
+		if (this.proc !== proc) return;
 		this.handleClose(null);
 		if (!this.isProcessRunning(proc)) {
-			if (mergedSnapshot) this.reapUnixSnapshot(mergedSnapshot);
+			await stopManaged();
 			return;
 		}
 		const remainingWaitMs = Math.max(250, deadline - Date.now());
@@ -575,447 +665,42 @@ export class RelayRpcClient {
 				clearTimeout(timer);
 				proc.removeListener("close", done);
 				proc.removeListener("exit", done);
-				if (mergedSnapshot) this.reapUnixSnapshot(mergedSnapshot);
 				resolve();
 			};
-			const timer = setTimeout(() => {
-				this.killSync();
-				done();
-			}, remainingWaitMs);
+			const timer = setTimeout(done, remainingWaitMs);
 			proc.once("close", done);
 			proc.once("exit", done);
 			try {
 				proc.stdin?.end();
 			} catch {
-				this.killSync();
 				done();
 			}
 		});
+		await stopManaged();
 	}
 
 	kill(): void {
-		const proc = this.proc;
-		if (this.isProcessRunning(proc)) {
+		if (this.writerReleased && this.isProcessRunning(this.proc)) {
 			void this.send({ type: "abort" }, 1_000).catch(() => undefined);
-			const pid = proc.pid;
-			try {
-				if (process.platform === "win32") {
-					if (pid !== undefined) taskkillTree(pid, false);
-				} else if (pid !== undefined) {
-					process.kill(-pid, "SIGTERM");
-				}
-			} catch {
-				// Already gone.
-			}
-			const cancelTimer = () => clearTimeout(timer);
-			const timer = setTimeout(() => {
-				proc.removeListener("close", cancelTimer);
-				proc.removeListener("exit", cancelTimer);
-				if (!this.isProcessRunning(proc)) return;
-				try {
-					if (process.platform === "win32") {
-						if (pid !== undefined) taskkillTree(pid, true);
-					} else if (pid !== undefined) {
-						process.kill(-pid, "SIGKILL");
-					}
-				} catch {
-					// Already gone.
-				}
-			}, 1_500);
-			timer.unref?.();
-			proc.once("close", cancelTimer);
-			proc.once("exit", cancelTimer);
 		}
+		void this.containment?.stop().catch((error: unknown) => this.recordContainmentError(error));
 		this.handleClose(null);
 	}
 
-	/**
-	 * Non-blocking Unix process-tree snapshot refresh so detached tool subtrees
-	 * (e.g. Bash commands) can still be verified and reaped if the worker exits
-	 * unexpectedly before `gracefulStop()` runs.
-	 */
-	refreshUnixSnapshotAsync(): void {
-		if (process.platform === "win32" || this.snapshotRefreshInFlight) return;
-		const proc = this.proc;
-		if (!this.isProcessRunning(proc) || proc.pid === undefined) return;
-		const rootPid = proc.pid;
-		const expectedRootStartId = this.rootStartId;
-		const startedVersion = this.unixSnapshotVersion;
-		const psBin = ["/bin/ps", "/usr/bin/ps"].find((p) => fs.existsSync(p));
-		if (!psBin) return;
-		this.snapshotRefreshInFlight = true;
-		execFile(
-			psBin,
-			["-eo", "pid=,ppid=,pgid=,lstart="],
-			{ encoding: "utf-8", timeout: 500, env: { ...process.env, PATH: "/bin:/usr/bin" } },
-			(err, stdout) => {
-				this.snapshotRefreshInFlight = false;
-				if (err || typeof stdout !== "string" || this.proc !== proc) return;
-				const rows = this.parseUnixProcessTable(stdout);
-				if (rows.length === 0) return;
-				const snap = this.buildUnixDescendantsSnapshot(rootPid, rows);
-				const stillLive = this.isProcessRunning(proc);
-				// Consult the latest verified root identity learned for this exact child
-				// handle (including synchronous pre-abort scans completed while this
-				// async `ps` call was in flight) before rejecting a late scan.
-				const verifiedRootStartId =
-					this.rootStartId ?? expectedRootStartId ?? this.lastUnixSnapshot?.rootStartId;
-				if (verifiedRootStartId) {
-					if (snap.rootStartId && snap.rootStartId !== verifiedRootStartId) return;
-				} else if (snap.rootStartId) {
-					if (!stillLive) return;
-					this.rootStartId = snap.rootStartId;
-				}
-				// Prune exited historical PIDs ONLY when no newer snapshot was installed
-				// while this async scan was in flight; on a version mismatch, pass
-				// `staleStartedVersion` so we only defer to PIDs actually observed by a
-				// newer scan (`observedVersion > startedVersion`), while still updating
-				// stale historical carry-overs from older scans.
-				const isStale = this.unixSnapshotVersion !== startedVersion;
-				const merged = this.installUnixSnapshot(snap, {
-					pruneRows: isStale ? undefined : rows,
-					staleStartedVersion: isStale ? startedVersion : undefined,
-				});
-				// If the worker exited while this verified scan was in flight, reap
-				// any surviving verified descendants that `proc.on("exit")` missed.
-				if (!stillLive && merged && (merged.pids.size > 0 || merged.pgids.size > 0)) {
-					this.reapUnixSnapshot(merged);
-				}
-			},
-		);
-	}
+	/** Legacy manager hook: containment is active continuously without snapshots. */
+	refreshUnixSnapshotAsync(): void {}
 
-	private parseUnixProcessTable(out: string): Array<{ pid: number; ppid: number; pgid: number; startId: string }> {
-		const rows: Array<{ pid: number; ppid: number; pgid: number; startId: string }> = [];
-		for (const line of out.split("\n")) {
-			const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(.+)$/);
-			if (!m) continue;
-			const pid = Number(m[1]);
-			const ppid = Number(m[2]);
-			const pgid = Number(m[3]);
-			const startId = m[4]!.trim();
-			if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(ppid) || !startId) continue;
-			rows.push({ pid, ppid, pgid: Number.isInteger(pgid) && pgid > 0 ? pgid : 0, startId });
-		}
-		return rows;
-	}
-
-	private readUnixProcessTable(): Array<{ pid: number; ppid: number; pgid: number; startId: string }> {
-		const psBin = ["/bin/ps", "/usr/bin/ps"].find((p) => fs.existsSync(p));
-		if (!psBin) return [];
-		try {
-			const out = execFileSync(psBin, ["-eo", "pid=,ppid=,pgid=,lstart="], {
-				encoding: "utf-8",
-				timeout: 500,
-				env: { ...process.env, PATH: "/bin:/usr/bin" },
-			});
-			return this.parseUnixProcessTable(out);
-		} catch {
-			return [];
-		}
-	}
-
-	private collectUnixDescendants(
-		rootPid: number,
-	): { rootPid: number; rootStartId?: string; pids: Map<number, string>; pgids: Map<number, Set<number>> } {
-		return this.buildUnixDescendantsSnapshot(rootPid, this.readUnixProcessTable());
-	}
-
-	private buildUnixDescendantsSnapshot(
-		rootPid: number,
-		rows: Array<{ pid: number; ppid: number; pgid: number; startId: string }>,
-	): { rootPid: number; rootStartId?: string; pids: Map<number, string>; pgids: Map<number, Set<number>> } {
-		const pids = new Map<number, string>();
-		const pgids = new Map<number, Set<number>>();
-		const rootRow = rows.find((r) => r.pid === rootPid);
-		const rootStartId = rootRow?.startId;
-		const ownPgid = rows.find((r) => r.pid === process.pid)?.pgid;
-		const byParent = new Map<number, Array<{ pid: number; pgid: number; startId: string }>>();
-		for (const row of rows) {
-			let list = byParent.get(row.ppid);
-			if (!list) {
-				list = [];
-				byParent.set(row.ppid, list);
-			}
-			list.push({ pid: row.pid, pgid: row.pgid, startId: row.startId });
-		}
-		const queue: number[] = [];
-		if (rootRow) {
-			queue.push(rootPid);
-			if (rootPid !== process.pid && (ownPgid === undefined || rootPid !== ownPgid)) {
-				let rootGroup = pgids.get(rootPid);
-				if (!rootGroup) {
-					rootGroup = new Set<number>();
-					pgids.set(rootPid, rootGroup);
-				}
-				rootGroup.add(rootPid);
-				// Capture already-reparented helpers still belonging to the
-				// detached worker's process group before rootPid exits.
-				for (const row of rows) {
-					if (row.pgid === rootPid && row.pid !== process.pid && row.pid !== rootPid && !pids.has(row.pid)) {
-						pids.set(row.pid, row.startId);
-						rootGroup.add(row.pid);
-						queue.push(row.pid);
-					}
-				}
-			}
-		}
-		while (queue.length > 0) {
-			const cur = queue.shift()!;
-			for (const child of byParent.get(cur) ?? []) {
-				if (child.pid === process.pid || pids.has(child.pid)) continue;
-				pids.set(child.pid, child.startId);
-				if (child.pgid > 0 && child.pgid !== process.pid && (ownPgid === undefined || child.pgid !== ownPgid)) {
-					let members = pgids.get(child.pgid);
-					if (!members) {
-						members = new Set<number>();
-						pgids.set(child.pgid, members);
-					}
-					members.add(child.pid);
-				}
-				queue.push(child.pid);
-			}
-		}
-		return { rootPid, rootStartId, pids, pgids };
-	}
-
-	private installUnixSnapshot(
-		incoming: UnixProcessSnapshot,
-		options?: {
-			pruneRows?: Array<{ pid: number; ppid: number; pgid: number; startId: string }>;
-			staleStartedVersion?: number;
-		},
-	): UnixProcessSnapshot | undefined {
-		const nextVersion = this.unixSnapshotVersion + 1;
-		const incomingObservedVersion =
-			options?.staleStartedVersion !== undefined ? options.staleStartedVersion : nextVersion;
-		const merged = this.mergeUnixSnapshots(
-			this.lastUnixSnapshot,
-			incoming,
-			options?.pruneRows,
-			options?.staleStartedVersion,
-			incomingObservedVersion,
-		);
-		if (merged && (merged.rootStartId || merged.pids.size > 0 || merged.pgids.size > 0)) {
-			this.lastUnixSnapshot = merged;
-			this.unixSnapshotVersion = nextVersion;
-			return merged;
-		}
-		return this.lastUnixSnapshot;
-	}
-
-	private mergeUnixSnapshots(
-		a?: UnixProcessSnapshot,
-		b?: UnixProcessSnapshot,
-		liveRows?: Array<{ pid: number; ppid: number; pgid: number; startId: string }>,
-		staleStartedVersion?: number,
-		bObservedVersion = this.unixSnapshotVersion + 1,
-	): UnixProcessSnapshot | undefined {
-		if (!a) {
-			if (!b) return undefined;
-			const pidVersions = new Map<number, number>();
-			for (const k of b.pids.keys()) {
-				pidVersions.set(k, b.pidVersions?.get(k) ?? bObservedVersion);
-			}
-			return { ...b, pidVersions };
-		}
-		if (!b) return a;
-		// When a fresh process table is available, prune already-exited entries from
-		// prior scans so long-lived workers do not accumulate dead PIDs unboundedly,
-		// while preserving still-living reparented descendants with verified startIds.
-		const liveByPid = liveRows ? new Map(liveRows.map((r) => [r.pid, r])) : undefined;
-		const pids = new Map<number, string>();
-		const pidVersions = new Map<number, number>();
-		for (const [k, v] of a.pids) {
-			if (!liveByPid || liveByPid.get(k)?.startId === v) {
-				pids.set(k, v);
-				pidVersions.set(k, a.pidVersions?.get(k) ?? 0);
-			}
-		}
-		for (const [k, v] of b.pids) {
-			// When merging a late async scan `b` (started at `staleStartedVersion`)
-			// into a newer snapshot `a`, preserve `a`'s startId ONLY if a scan newer
-			// than `staleStartedVersion` directly observed PID `k`. Historical PIDs
-			// carried over from scans at or before `staleStartedVersion` must yield
-			// to `b`'s fresher observation (e.g. a reused PID that then reparented).
-			if (staleStartedVersion !== undefined && pids.has(k)) {
-				const existingVersion = pidVersions.get(k) ?? 0;
-				if (existingVersion > staleStartedVersion) {
-					continue;
-				}
-			}
-			pids.set(k, v);
-			pidVersions.set(k, b.pidVersions?.get(k) ?? bObservedVersion);
-		}
-		const pgids = new Map<number, Set<number>>();
-		for (const [pgid, set] of a.pgids) {
-			for (const p of set) {
-				if (p === a.rootPid || pids.has(p)) {
-					let target = pgids.get(pgid);
-					if (!target) {
-						target = new Set<number>();
-						pgids.set(pgid, target);
-					}
-					target.add(p);
-				}
-			}
-		}
-		for (const [pgid, set] of b.pgids) {
-			const target = pgids.get(pgid) ?? new Set<number>();
-			for (const p of set) target.add(p);
-			pgids.set(pgid, target);
-		}
-		return {
-			rootPid: a.rootPid,
-			rootStartId: a.rootStartId ?? b.rootStartId,
-			pids,
-			pidVersions,
-			pgids,
-		};
-	}
-
-	private reapUnixSnapshot(snapshot: {
-		rootPid: number;
-		rootStartId?: string;
-		pids: Map<number, string>;
-		pgids: Map<number, Set<number>>;
-	}): void {
-		if (!snapshot.rootStartId && snapshot.pids.size === 0 && snapshot.pgids.size === 0) return;
-		// Re-verify process start times before signaling so recycled PIDs/PGIDs
-		// are never killed by mistake, and expand verified survivors (including
-		// the verified root worker itself!) to any new children spawned after the scan.
-		const liveRows = this.readUnixProcessTable();
-		if (liveRows.length === 0) return;
-		const liveByPid = new Map<number, { ppid: number; pgid: number; startId: string }>();
-		const liveByParent = new Map<number, Array<{ pid: number; pgid: number; startId: string }>>();
-		const liveByPgid = new Map<number, number[]>();
-		for (const row of liveRows) {
-			liveByPid.set(row.pid, { ppid: row.ppid, pgid: row.pgid, startId: row.startId });
-			let children = liveByParent.get(row.ppid);
-			if (!children) {
-				children = [];
-				liveByParent.set(row.ppid, children);
-			}
-			children.push({ pid: row.pid, pgid: row.pgid, startId: row.startId });
-			if (row.pgid > 0) {
-				let list = liveByPgid.get(row.pgid);
-				if (!list) {
-					list = [];
-					liveByPgid.set(row.pgid, list);
-				}
-				list.push(row.pid);
-			}
-		}
-
-		// Seed verified survivor set with snapshotted PIDs AND the verified root PID.
-		const verifiedSurvivors = new Map<number, string>();
-		const verifiedPgids = new Set<number>();
-		const queue: number[] = [];
-		if (snapshot.rootStartId) {
-			const liveRoot = liveByPid.get(snapshot.rootPid);
-			if (liveRoot && liveRoot.startId === snapshot.rootStartId) {
-				queue.push(snapshot.rootPid);
-			}
-		}
-		for (const [pid, expectedStart] of snapshot.pids) {
-			const live = liveByPid.get(pid);
-			if (live && live.startId === expectedStart) {
-				verifiedSurvivors.set(pid, live.startId);
-				queue.push(pid);
-			}
-		}
-		while (queue.length > 0) {
-			const cur = queue.shift()!;
-			for (const child of liveByParent.get(cur) ?? []) {
-				if (child.pid === process.pid || verifiedSurvivors.has(child.pid)) continue;
-				verifiedSurvivors.set(child.pid, child.startId);
-				if (child.pgid > 0 && child.pgid !== process.pid) {
-					verifiedPgids.add(child.pgid);
-				}
-				queue.push(child.pid);
-			}
-		}
-		for (const [pgid] of snapshot.pgids) {
-			verifiedPgids.add(pgid);
-		}
-
-		const ownPgid = liveByPid.get(process.pid)?.pgid;
-		for (const pgid of verifiedPgids) {
-			if (pgid === process.pid || (ownPgid !== undefined && pgid === ownPgid)) continue;
-			const currentMembers = liveByPgid.get(pgid) ?? [];
-			if (currentMembers.length === 0) continue;
-			const allVerified = currentMembers.every((memberPid) => {
-				const expectedStart = verifiedSurvivors.get(memberPid);
-				const live = liveByPid.get(memberPid);
-				return Boolean(expectedStart && live && live.startId === expectedStart);
-			});
-			// Also allow killing the group when at least one identity-verified
-			// original snapshot member (or verified rootPid) currently belongs to
-			// `pgid`, catching late reparented descendants in that process group.
-			const hasVerifiedGroupMember = currentMembers.some((memberPid) => {
-				const live = liveByPid.get(memberPid);
-				if (!live || live.pgid !== pgid) return false;
-				const expectedStart =
-					snapshot.pids.get(memberPid) ??
-					(memberPid === snapshot.rootPid ? snapshot.rootStartId : undefined);
-				return Boolean(expectedStart && live.startId === expectedStart);
-			});
-			if (allVerified || hasVerifiedGroupMember) {
-				try {
-					process.kill(-pgid, "SIGKILL");
-				} catch {
-					// Already gone.
-				}
-			}
-		}
-		for (const [pid, expectedStart] of verifiedSurvivors) {
-			const live = liveByPid.get(pid);
-			if (!live || live.startId !== expectedStart) continue;
-			try {
-				process.kill(pid, "SIGKILL");
-			} catch {
-				// Already gone.
-			}
-		}
-	}
-
-	private reapUnixProcessTree(rootPid: number): void {
-		const snapshot = this.installUnixSnapshot(this.collectUnixDescendants(rootPid));
-		if (snapshot) {
-			this.reapUnixSnapshot(snapshot);
-		}
-		try {
-			process.kill(-rootPid, "SIGKILL");
-		} catch {
-			try {
-				process.kill(rootPid, "SIGKILL");
-			} catch {
-				// Already gone.
-			}
-		}
+	private recordContainmentError(error: unknown): void {
+		this.stderrTail.push(error instanceof Error ? error.message : String(error));
+		if (this.stderrTail.length > 20) this.stderrTail.shift();
 	}
 
 	killSync(): void {
-		const proc = this.proc;
-		if (this.isProcessRunning(proc)) {
-			const pid = proc.pid;
-			try {
-				if (process.platform === "win32") {
-					if (pid !== undefined) {
-						const root = process.env.SystemRoot || "C:\\Windows";
-						spawnSync(path.join(root, "System32", "taskkill.exe"), ["/pid", String(pid), "/T", "/F"], {
-							stdio: "ignore",
-							timeout: 3_000,
-						});
-					}
-				} else if (pid !== undefined) {
-					this.reapUnixProcessTree(pid);
-				}
-			} catch {
-				// Already gone.
-			}
-		} else if (process.platform !== "win32" && this.lastUnixSnapshot) {
-			this.reapUnixSnapshot(this.lastUnixSnapshot);
+		try {
+			this.containment?.force();
+		} catch (error) {
+			// Keep an unproven drain distinct from a confirmed stop.
+			this.recordContainmentError(error);
 		}
 		this.handleClose(null);
 	}

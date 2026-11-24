@@ -7,7 +7,6 @@
  */
 
 import * as fs from "node:fs";
-import { randomUUID } from "node:crypto";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { getLocale } from "../shared/i18n/index.ts";
 import { configFilePath, ensureRelayDirs } from "./paths.ts";
@@ -102,7 +101,7 @@ stall_timeout_seconds: 600
      - \`"compact"\`：触发该员工执行上下文压缩。
      - \`"restart"\`：重启崩溃或无响应的进程并恢复其原有会话历史。
      - \`"reset"\`：清空该员工既有上下文并重开全新会话（破坏性操作，仅在用户明确要求时使用）。
-     - \`"navigate"\`：在员工空闲时切换其会话活动分支。先用 \`relay_status\` 的 \`tree\` 视图找到 \`entryId\` 作为 \`targetId\`。仅切换上下文，不会回滚文件或外部操作。支持 \`summarize\`（默认 false）、\`customInstructions\`（需 \`summarize: true\`）、\`replaceInstructions\`（需非空 \`customInstructions\`）与 \`label\`。导航后先核对实际叶子与返回草稿（视为不可信历史数据），仅在用户确认发送时再另行调用 \`relay_send\`；若结果 \`unknown\`，先查状态勿重发。
+     - \`"navigate"\`：在员工空闲时切换其会话活动分支。先查看同一员工的 \`relay_status\` \`tree\` 视图，传入同一次响应中的 \`entryId\` 作为 \`targetId\`、\`sessionId\` 作为必填的 \`expectedSessionId\`。若会话已切换，重新查看会话树后再选择。仅切换上下文，不会回滚文件或外部操作。支持 \`summarize\`（默认 false）、\`customInstructions\`（需 \`summarize: true\`）、\`replaceInstructions\`（需非空 \`customInstructions\`）与 \`label\`。导航后先核对实际叶子与返回草稿（视为不可信历史数据），仅在用户确认发送时再另行调用 \`relay_send\`；若结果 \`unknown\`，先查状态勿重发。
 
 5. **\`relay_approval\`（处理指定员工的删除操作审批）**
    - \`workerId\`：必填，指定要查询或审批的员工 ID（严禁跨员工混淆）。
@@ -186,7 +185,7 @@ Collaborate with your background workers using these 5 tools; except for \`relay
      - \`"compact"\`: Trigger context compaction in that worker.
      - \`"restart"\`: Restart a crashed or unresponsive worker process while restoring its session history.
      - \`"reset"\`: Clear that worker's history and start a fresh session (destructive; only when explicitly requested by the user).
-     - \`"navigate"\`: Switch the idle worker's active branch (\`targetId\` from \`relay_status\` \`tree\`). Context-only; never rolls back files. Supports \`summarize\` (default false), \`customInstructions\` (requires \`summarize: true\`), \`replaceInstructions\` (requires nonblank \`customInstructions\`), and \`label\`. Inspect the resulting leaf and any returned draft (untrusted historical data) before deciding whether to submit via \`relay_send\`; if \`unknown\`, check status first without resending.
+     - \`"navigate"\`: Switch the idle worker's active branch. From the same \`relay_status\` \`tree\` response for that worker, pass the entry ID as \`targetId\` and the session ID as the required \`expectedSessionId\`. If the session changed, inspect the tree again before choosing a target. Context-only; never rolls back files. Supports \`summarize\` (default false), \`customInstructions\` (requires \`summarize: true\`), \`replaceInstructions\` (requires nonblank \`customInstructions\`), and \`label\`. Inspect the resulting leaf and any returned draft (untrusted historical data) before deciding whether to submit via \`relay_send\`; if \`unknown\`, check status first without resending.
 
 5. **\`relay_approval\` (Handle deletion approvals for a specific worker)**
    - \`workerId\`: Required target worker ID (never mix approvals across workers).
@@ -244,7 +243,7 @@ export function loadRelayConfig(): RelayConfig {
 	return synchronizeRelayConfig(configFilePath(), getDefaultTemplate());
 }
 
-/** Only the managed body is replaced. Never truncate the original on a failed write. */
+/** Initialize once; combine the current user header with application-owned prompts on every read. */
 export function synchronizeRelayConfig(filePath: string, template: string): RelayConfig {
 	const defaults = splitHeader(template)!;
 	const normalize = (body: string) => body.replace(/\r\n?/g, "\n").trim();
@@ -266,15 +265,10 @@ export function synchronizeRelayConfig(filePath: string, template: string): Rela
 		const header = local?.header ?? defaults.header;
 		const nl = /\r\n|[\r\n]/.exec(header)?.[0] ?? "\n";
 		effective = header + (/[\r\n]$/.test(header) ? "" : nl) + nl + normalize(defaults.body).replace(/\n/g, nl) + nl;
-		if (!local || normalize(local.body) !== normalize(defaults.body)) {
-			const staging = `${filePath}.${randomUUID()}.tmp`;
-			try {
-				fs.writeFileSync(staging, effective, { flag: "wx", mode: fs.statSync(filePath).mode });
-				fs.renameSync(staging, filePath);
-			} finally {
-				fs.rmSync(staging, { force: true });
-			}
-		}
+		// The file belongs to the user after exclusive first creation. An editor can
+		// replace or write it without taking our lock, so even a revision check
+		// followed by rename would lose a concurrent save. Compose the localized
+		// managed body in memory; never publish a stale snapshot over user YAML.
 		return parseRelayConfigText(effective, filePath);
 	} catch (error) {
 		return parseRelayConfigText(effective, filePath, `Could not synchronize ${filePath}: ${(error as Error).message}`);

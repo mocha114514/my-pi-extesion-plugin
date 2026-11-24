@@ -4,7 +4,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test, { type TestContext } from "node:test";
-import { legacyWorkerDir, mainSessionDir, rosterLockDir, workerDir } from "../../mpep/relay-mode/paths.ts";
+import { setTimeout as wait } from "node:timers/promises";
+import { buildWorkerSessionKey, legacyWorkerDir, mainSessionDir, rosterLockDir, workerDir } from "../../mpep/relay-mode/paths.ts";
 import { RelayRosterStore } from "../../mpep/relay-mode/roster-store.ts";
 import { RelayLifecycleLock, WorkerDirectoryLock } from "../../mpep/relay-mode/worker/locks.ts";
 import { isPidAlive, LEGACY_LOCK_FILE, LOCK_FILE, META_FILE, WORKER_LEASE_DIR } from "../../mpep/relay-mode/worker/types.ts";
@@ -51,16 +52,25 @@ test("local adoption checks the foreground file and all known cwd evidence", (t)
 	const foreignMain = path.join(f.root, "Main.jsonl");
 	const foreignTranscript = writeLegacy(foreign, f.root, foreignMain);
 	const original = fs.readFileSync(foreignTranscript, "utf8");
-	const independent = f.open(foreignKey);
-	assert.deepEqual(independent.ids(), []);
-	assert.equal(independent.allocate(), "w1");
+	if (process.platform === "win32") {
+		assert.throws(() => f.open(foreignKey), /Windows legacy singleton/);
+		assert.equal(fs.existsSync(workerDir(foreignKey, "w1", f.root)), false);
+		// Even a roster from an older build must not reopen without a fence.
+		fs.mkdirSync(workerDir(foreignKey, "w1", f.root), { recursive: true });
+		assert.throws(() => f.open(foreignKey), /Windows legacy singleton/);
+	} else {
+		const independent = f.open(foreignKey);
+		assert.deepEqual(independent.ids(), []);
+		assert.equal(independent.allocate(), "w1");
+	}
 	assert.equal(fs.readFileSync(foreignTranscript, "utf8"), original);
 	assert.equal(fs.existsSync(path.join(foreign, LEGACY_LOCK_FILE)), false);
 
 	const wrongCwdKey = "wrong-header-cwd";
 	const wrongCwd = legacyWorkerDir(wrongCwdKey, f.root);
 	const orphan = writeLegacy(wrongCwd, f.root, f.mainSessionFile, path.join(f.root, "unrelated-cwd"));
-	assert.deepEqual(f.open(wrongCwdKey).ids(), []);
+	if (process.platform === "win32") assert.throws(() => f.open(wrongCwdKey), /Windows legacy singleton/);
+	else assert.deepEqual(f.open(wrongCwdKey).ids(), []);
 	assert.equal(fs.existsSync(orphan), true);
 });
 
@@ -77,10 +87,9 @@ test("ambiguous legacy history at the local lowercased key is not adopted", { sk
 	});
 	syncBuiltinESMExports();
 	try {
-		const ambiguous = f.open(key);
-		assert.deepEqual(ambiguous.ids(), []);
+		assert.throws(() => f.open(key), /Windows legacy singleton/);
 		assert.equal(fs.existsSync(path.join(old, "legacy.jsonl")), true);
-		ambiguous.close();
+		assert.equal(fs.existsSync(workerDir(key, "w1", f.root)), false);
 
 		writeLegacy(old, f.root, f.mainSessionFile);
 		assert.deepEqual(f.open(key).ids(), ["w1"]);
@@ -161,9 +170,13 @@ test("a downgrade can only write its preserved singleton and divergent history g
 	fs.writeFileSync(transcript, divergent);
 	assert.equal(fs.readFileSync(path.join(w1, "legacy.jsonl"), "utf8"), original);
 
-	const whileOldIsLive = f.open(key);
-	assert.deepEqual(whileOldIsLive.ids(), ["w1"]);
-	whileOldIsLive.close();
+	if (process.platform === "win32") {
+		assert.throws(() => f.open(key), /Cannot claim legacy relay worker/);
+	} else {
+		const whileOldIsLive = f.open(key);
+		assert.deepEqual(whileOldIsLive.ids(), ["w1"]);
+		whileOldIsLive.close();
+	}
 	assert.equal(oldWriter.releaseOwnership(), true);
 	const recovered = f.open(key);
 	assert.deepEqual(recovered.ids(), ["w1", "w2"]);
@@ -219,7 +232,7 @@ test("a dead reclaim GC guard no longer permanently blocks legacy acquisition", 
 	assert.equal(fs.existsSync(gc), false);
 });
 
-test("a failed roster and compatibility release can be retried without touching a successor", (t) => {
+test("roster and compatibility releases keep retrying without touching a successor", async (t) => {
 	const f = fixture(t);
 	const key = "transient-release-error";
 	const old = legacyWorkerDir(key, f.root);
@@ -230,12 +243,20 @@ test("a failed roster and compatibility release can be retried without touching 
 	const originalUnlink = fs.unlinkSync;
 	const originalRename = fs.renameSync;
 	const denied = () => Object.assign(new Error("simulated transient release failure"), { code: "EACCES" });
+	let legacyAttempts = 0;
+	let rosterAttempts = 0;
 	const unlink = t.mock.method(fs, "unlinkSync", (file: fs.PathLike) => {
-		if (file === primary) throw denied();
+		if (file === primary) {
+			legacyAttempts++;
+			throw denied();
+		}
 		return originalUnlink(file);
 	});
 	const rename = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
-		if (String(to).startsWith(leasePath) && String(to).endsWith("owner.json")) throw denied();
+		if (String(to).startsWith(leasePath) && String(to).endsWith("owner.json")) {
+			rosterAttempts++;
+			throw denied();
+		}
 		return originalRename(from, to);
 	});
 	syncBuiltinESMExports();
@@ -243,15 +264,109 @@ test("a failed roster and compatibility release can be retried without touching 
 		first.close();
 		assert.equal(fs.existsSync(primary), true);
 		assert.equal(new RelayLifecycleLock(leasePath).activePid(), process.pid);
+		const deadline = Date.now() + 4000;
+		while ((legacyAttempts < 3 || rosterAttempts < 3) && Date.now() < deadline) await wait(25);
+		assert.ok(legacyAttempts >= 3 && rosterAttempts >= 3, "both releases retry more than once");
 	} finally {
 		unlink.mock.restore();
 		rename.mock.restore();
 		syncBuiltinESMExports();
 	}
 
+	const lease = new RelayLifecycleLock(leasePath);
+	const deadline = Date.now() + 4000;
+	while ((fs.existsSync(primary) || lease.activePid() !== undefined) && Date.now() < deadline) await wait(25);
+	assert.equal(fs.existsSync(primary), false);
+	assert.equal(lease.activePid(), undefined);
+	assert.equal(Reflect.get(first, "legacyGuard"), undefined, "timer success clears the closed store's guard reference");
 	const second = f.open(key);
 	const owner = fs.readFileSync(primary, "utf8");
 	first.close();
 	assert.equal(fs.readFileSync(primary, "utf8"), owner);
 	assert.deepEqual(second.ids(), ["w1"]);
+});
+
+test("reload transfers v2 pending releases without dropping their safety predicate", async (t) => {
+	const f = fixture(t);
+	const key = "previous-pending-release";
+	const guard = new WorkerDirectoryLock(mainSessionDir(key, f.root), legacyWorkerDir(key, f.root));
+	assert.ok(guard.acquireOwnership().ok);
+	const mark = Symbol.for("mpep.relay-mode.pending-roster-lock-releases.v2");
+	const globals = globalThis as typeof globalThis & { [mark]?: Map<WorkerDirectoryLock, () => boolean> };
+	const previous = globals[mark];
+	let safe = false;
+	const oldQueue = new Map([[guard, () => safe]]);
+	globals[mark] = oldQueue;
+	t.after(() => {
+		safe = true;
+		guard.releaseOwnership();
+		if (previous) globals[mark] = previous;
+		else delete globals[mark];
+	});
+	await import(new URL("../../mpep/relay-mode/roster-store.ts?v2-lock-reload", import.meta.url).href);
+	assert.equal(oldQueue.has(guard), false);
+	assert.ok(guard.verifyCurrentOwnership().ok);
+	safe = true;
+	assert.ok(f.open("reload-drain").close());
+	assert.equal(fs.existsSync(guard.lockPath), false);
+});
+
+test("conflicting split adoption does not attach a different transcript to staged metadata", (t) => {
+	const f = fixture(t);
+	const key = "conflicting-split";
+	const old = legacyWorkerDir(key, f.root);
+	const transcript = writeLegacy(old, f.root, f.mainSessionFile);
+	const staged = path.join(mainSessionDir(key, f.root), "workers", ".adopting-w1");
+	fs.mkdirSync(staged, { recursive: true });
+	const metadata = path.join(staged, META_FILE);
+	fs.renameSync(path.join(old, META_FILE), metadata);
+	const conflicting = fs.readFileSync(transcript, "utf8").replace('"legacy"', '"unrelated"');
+	fs.writeFileSync(transcript, conflicting);
+	assert.deepEqual(f.open(key).ids(), []);
+	assert.equal(fs.readFileSync(transcript, "utf8"), conflicting);
+	assert.equal(JSON.parse(fs.readFileSync(metadata, "utf8")).sessionId, "legacy");
+	assert.equal(fs.existsSync(path.join(old, META_FILE)), false);
+});
+
+test("POSIX trimmed keys import only slots with an exact foreground owner and relocate proved pins", { skip: process.platform === "win32" }, (t) => {
+	const f = fixture(t);
+	const plain = f.mainSessionFile;
+	const spaced = `${plain} `;
+	fs.writeFileSync(plain, "");
+	fs.writeFileSync(spaced, "");
+	const oldKey = buildWorkerSessionKey("foreground.with.dot", plain);
+	const key = buildWorkerSessionKey("foreground.with.dot", spaced);
+	const oldSlot = workerDir(oldKey, "w3", f.root);
+	const owned = writeLegacy(oldSlot, f.root, spaced);
+	fs.writeFileSync(path.join(oldSlot, META_FILE), JSON.stringify({ sessionId: "legacy", cwd: f.root, mainSessionFile: spaced, sessionFile: owned }));
+	const foreign = writeLegacy(workerDir(oldKey, "w1", f.root), f.root, plain);
+	const unproved = writeLegacy(workerDir(oldKey, "w2", f.root), f.root);
+	writeLegacy(legacyWorkerDir(oldKey, f.root), f.root);
+	const writer = new RelayLifecycleLock(path.join(oldSlot, WORKER_LEASE_DIR));
+	assert.ok(writer.acquireOwnership().ok);
+	try { assert.throws(() => f.open(key, { mainSessionFile: spaced }), /active writer/); }
+	finally { assert.ok(writer.releaseOwnership()); }
+	const store = f.open(key, { mainSessionFile: spaced });
+	assert.deepEqual(store.ids(), ["w1"]);
+	const imported = workerDir(key, "w1", f.root);
+	assert.equal(JSON.parse(fs.readFileSync(path.join(imported, META_FILE), "utf8")).sessionFile, path.join(imported, "legacy.jsonl"));
+	assert.equal(fs.readFileSync(path.join(imported, "legacy.jsonl"), "utf8"), fs.readFileSync(owned, "utf8"));
+	assert.equal(fs.existsSync(path.join(imported, WORKER_LEASE_DIR)), false);
+	assert.ok(fs.existsSync(foreign) && fs.existsSync(unproved));
+	assert.ok(store.close());
+	assert.deepEqual(f.open(key, { mainSessionFile: spaced }).ids(), ["w1"]);
+});
+
+test("a matching adoption stage cannot authorize a root whose live singleton is foreign", { skip: process.platform !== "win32" }, (t) => {
+	const f = fixture(t);
+	const key = "foreign-singleton-overlap";
+	const old = legacyWorkerDir(key, f.root);
+	const staged = path.join(mainSessionDir(key, f.root), "workers", ".adopting-w1");
+	const foreign = writeLegacy(old, f.root, path.join(f.root, "unrelated.jsonl"));
+	const related = writeLegacy(staged, f.root, f.mainSessionFile);
+	assert.throws(() => f.open(key), /Windows legacy singleton/);
+	assert.ok(fs.existsSync(foreign));
+	assert.ok(fs.existsSync(related));
+	assert.equal(fs.existsSync(workerDir(key, "w1", f.root)), false);
+	assert.equal(fs.existsSync(path.join(old, LEGACY_LOCK_FILE)), false);
 });

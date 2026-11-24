@@ -12,8 +12,8 @@ import { RelayRosterStore } from "../../mpep/relay-mode/roster-store.ts";
 import { cleanupPreservedEphemeralWorkerDir } from "../../mpep/relay-mode/worker/disposal.ts";
 import { RelayLifecycleLock } from "../../mpep/relay-mode/worker/locks.ts";
 import { RelayWorkerManager } from "../../mpep/relay-mode/worker/manager.ts";
-import { RELEASE_COMMAND, RELEASE_PREFIX } from "../../mpep/relay-mode/worker/release-guard.ts";
-import { LEGACY_LOCK_FILE, LOCK_FILE, META_FILE, WORKER_LEASE_DIR } from "../../mpep/relay-mode/worker/types.ts";
+import { RELEASE_CAPABILITY, RELEASE_COMMAND, RELEASE_PREFIX } from "../../mpep/relay-mode/worker/release-guard.ts";
+import { isSamePath, LEGACY_LOCK_FILE, LOCK_FILE, META_FILE, WORKER_LEASE_DIR } from "../../mpep/relay-mode/worker/types.ts";
 import { encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
 
 const repo = fileURLToPath(new URL("../../", import.meta.url));
@@ -26,6 +26,7 @@ function fixture(t: TestContext) {
 	const sessionFile = path.join(root, "main.jsonl");
 	const stores: RelayRosterStore[] = [];
 	const managers: RelayWorkerManager[] = [];
+	const wakeups: string[] = [];
 	t.after(async () => {
 		try {
 			for (const manager of managers) await manager.disposeAsync({ preserveEphemeralDir: true });
@@ -40,6 +41,7 @@ function fixture(t: TestContext) {
 	return {
 		root,
 		sessionFile,
+		wakeups,
 		open(key: string, legacyWindowsKey?: string, ephemeral = false) {
 			const store = RelayRosterStore.open(key, root, {
 				cwd: root,
@@ -53,7 +55,7 @@ function fixture(t: TestContext) {
 			const config: RelayConfig = { relayPrompt: "", remindPrompt: "", filePath: "", remindIntervalPercent: 0, stallTimeoutSeconds: 0 };
 			const manager = new RelayWorkerManager(
 				"main", key, root, root, config, undefined, "off", false, ephemeral,
-				{ onWakeup() {}, onStateChange() {} },
+				{ onWakeup(message) { wakeups.push(message); }, onStateChange() {} },
 				undefined, undefined, [], undefined, undefined, ephemeral ? undefined : sessionFile, id,
 			);
 			managers.push(manager);
@@ -80,6 +82,7 @@ const sessionId = arg("--session-id") ?? JSON.parse(fs.readFileSync(arg("--sessi
 const sessionFile = arg("--session") ?? path.join(dir, sessionId + ".jsonl");
 const put = (name) => fs.writeFileSync(path.join(dir, name), "");
 const has = (name) => fs.existsSync(path.join(dir, name));
+fs.writeFileSync(path.join(dir, "opened-session"), sessionFile);
 const emit = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
 if (!fs.existsSync(sessionFile)) fs.writeFileSync(sessionFile, JSON.stringify({ type: "session", id: sessionId, cwd: process.cwd() }) + "\\n");
 const input = readline.createInterface({ input: process.stdin });
@@ -103,9 +106,9 @@ input.on("line", (line) => {
 		sessionId, sessionFile, isStreaming: has("streaming"), isCompacting: false,
 		pendingMessageCount: has("queued-remotely") ? 1 : 0,
 	} : type === "get_messages" ? { messages: [] } : type === "get_commands" ? {
-		commands: [{ name: "${RELEASE_COMMAND}", source: "extension" }],
+		commands: [{ name: "${RELEASE_COMMAND}", source: "extension", description: ${JSON.stringify(RELEASE_CAPABILITY)} }],
 	} : {};
-	const response = () => emit({ type: "response", id, success: true, data });
+	const response = () => emit({ type: "response", id, command: type, success: true, data });
 	if (has("delay") && (type === "get_state" || type === "get_messages")) setTimeout(response, 60);
 	else response();
 });
@@ -288,6 +291,91 @@ test("starts, sleeps, wakes, and resets workers without touching a sibling archi
 	assert.deepEqual(store.ids(), ["w1", "w2"]);
 });
 
+test("wake uses the saved exact transcript and refuses another same-ID copy when it is missing", async (t) => {
+	const f = fixture(t);
+	fakePi(f.root);
+	const key = "exact-wake";
+	const store = f.open(key);
+	const id = store.allocate();
+	const dir = workerDir(key, id, f.root);
+	const saved = path.join(dir, "older_abc.jsonl");
+	const copy = path.join(dir, "newer_abc.jsonl");
+	legacyHistory(dir, f.root, f.sessionFile);
+	const header = `${JSON.stringify({ type: "session", id: "abc", cwd: f.root })}\n`;
+	fs.writeFileSync(path.join(dir, META_FILE), JSON.stringify({ sessionId: "abc", sessionFile: saved, cwd: f.root, mainSessionFile: f.sessionFile }));
+	fs.writeFileSync(copy, header);
+	const manager = f.manager(key, id);
+	await assert.rejects(manager.startReady(), /exact path/);
+	assert.equal(fs.existsSync(path.join(dir, "opened-session")), false);
+	assert.equal(fs.readFileSync(copy, "utf8"), header);
+
+	fs.writeFileSync(saved, header);
+	const past = new Date("2020-01-01T00:00:00Z");
+	fs.utimesSync(saved, past, past);
+	await manager.startReady();
+	assert.equal(fs.readFileSync(path.join(dir, "opened-session"), "utf8"), saved);
+});
+
+test("wake warns, preserves a torn transcript, and pins the valid prefix before starting Pi", async (t) => {
+	const f = fixture(t);
+	fakePi(f.root);
+	const key = "torn-wake";
+	const store = f.open(key);
+	const id = store.allocate();
+	const dir = workerDir(key, id, f.root);
+	const saved = path.join(dir, "abc.jsonl");
+	const prefix = `${JSON.stringify({ type: "session", version: 3, id: "abc", cwd: f.root })}\n`;
+	const torn = prefix + '{"type":"message","id":';
+	fs.writeFileSync(saved, torn);
+	fs.writeFileSync(path.join(dir, META_FILE), JSON.stringify({ sessionId: "abc", sessionFile: saved, cwd: f.root, mainSessionFile: f.sessionFile }));
+	const manager = f.manager(key, id);
+	await manager.startReady();
+	const recovered = fs.readFileSync(path.join(dir, "opened-session"), "utf8");
+	assert.notEqual(recovered, saved);
+	assert.equal(path.dirname(recovered), dir);
+	assert.equal(fs.readFileSync(saved, "utf8"), torn);
+	assert.equal(fs.readFileSync(recovered, "utf8"), prefix);
+	assert.equal(JSON.parse(fs.readFileSync(path.join(dir, META_FILE), "utf8")).sessionFile, recovered);
+	assert.ok(f.wakeups.some((message) => message.includes(saved) && message.includes("preserved the original unchanged")));
+	await manager.control("restart");
+	assert.equal(fs.readFileSync(path.join(dir, "opened-session"), "utf8"), recovered);
+	assert.equal(f.wakeups.filter((message) => message.includes("Incomplete final record")).length, 1);
+	// The preserved original must not make release of the verified prefix ambiguous.
+	await manager.releaseIdle();
+	const again = f.manager(key, id);
+	await again.startReady();
+	assert.equal(fs.readFileSync(path.join(dir, "opened-session"), "utf8"), recovered);
+	assert.equal(fs.readFileSync(saved, "utf8"), torn);
+});
+
+test("exact foreground identity permits legacy adoption from a consistent vanished cwd", async (t) => {
+	const f = fixture(t);
+	fakePi(f.root);
+	const key = "moved-legacy-cwd";
+	const oldCwd = path.join(f.root, "vanished project");
+	const legacy = legacyWorkerDir(key, f.root);
+	legacyHistory(legacy, oldCwd, f.sessionFile);
+	const timestamp = "2026-01-01T00:00:00Z";
+	const entries = [
+		{ type: "custom", id: "first", parentId: null, timestamp, customType: "archive-test", data: 1 },
+		{ type: "custom", id: "left", parentId: "first", timestamp, customType: "archive-test", data: 2 },
+		{ type: "custom", id: "right", parentId: "first", timestamp, customType: "archive-test", data: 3 },
+	];
+	const original = [ { type: "session", version: 3, id: "old", cwd: oldCwd, timestamp }, ...entries ]
+		.map((entry) => JSON.stringify(entry) + "\n").join("");
+	fs.writeFileSync(path.join(legacy, "old.jsonl"), original);
+	const store = f.open(key);
+	assert.deepEqual(store.ids(), ["w1"]);
+	const manager = f.manager(key, "w1");
+	await manager.startReady();
+	const resumed = fs.readFileSync(path.join(manager.dir, "opened-session"), "utf8");
+	assert.equal(resumed, path.join(manager.dir, "old.jsonl"));
+	const [header, ...rebasedEntries] = fs.readFileSync(resumed, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
+	assert.ok(isSamePath(header.cwd, f.root), "the rebased header uses the current project directory");
+	assert.deepEqual(rebasedEntries, entries);
+	assert.equal(fs.readFileSync(path.join(legacy, "old.jsonl"), "utf8"), original);
+});
+
 test("idle release refuses local, remote and racing work, and retains the lock on an unclean exit", async (t) => {
 	const f = fixture(t);
 	fakePi(f.root);
@@ -315,7 +403,7 @@ test("idle release refuses local, remote and racing work, and retains the lock o
 	}));
 	const approvalCall = /relay_approval\(\{ workerId: "w1", action: "list"/;
 	await assert.rejects(worker.releaseIdle(), (error: Error) => {
-		assert.match(error.message, /became busy/);
+		assert.match(error.message, /became busy|state changed before release/);
 		assert.match(error.message, approvalCall);
 		return true;
 	});
@@ -340,4 +428,22 @@ test("idle release refuses local, remote and racing work, and retains the lock o
 	assert.equal(new RelayLifecycleLock(path.join(unclean.dir, WORKER_LEASE_DIR)).activePid(), process.pid);
 	assert.equal(fs.existsSync(path.join(unclean.dir, "abort-observed")), false);
 	await assert.rejects(unclean.startReady(), /shutdown is uncertain/);
+});
+
+test("a verified reset clears a cached transcript conflict and creates an exact new archive", async t => {
+	const f = fixture(t);
+	fakePi(f.root);
+	const key = "reset-cached-conflict";
+	const store = f.open(key);
+	const slot = store.allocate();
+	const dir = workerDir(key, slot, f.root);
+	fs.writeFileSync(path.join(dir, META_FILE), JSON.stringify({
+		sessionId: "old", sessionFile: 33, cwd: f.root, mainSessionFile: f.sessionFile,
+	}));
+	const manager = f.manager(key, slot);
+	await assert.rejects(manager.startReady(), /no verifiable file and session ID pair/);
+	assert.match(await manager.control("reset"), /history reset; started fresh session/);
+	const persisted = JSON.parse(fs.readFileSync(path.join(dir, META_FILE), "utf8"));
+	assert.notEqual(persisted.sessionId, "old");
+	assert.equal(persisted.sessionFile, fs.readFileSync(path.join(dir, "opened-session"), "utf8"));
 });

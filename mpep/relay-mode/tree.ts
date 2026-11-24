@@ -1,7 +1,7 @@
 /**
  * Session-tree and conversation-history formatters for relay_status.
  *
- * Pi's RPC `get_tree` returns the full SessionTreeNode[] hierarchy with stable
+ * The worker returns the full SessionTreeNode[] hierarchy with stable
  * entry IDs. Rendering that entire payload verbatim would quickly blow up the
  * foreground relay agent's context window, so we provide:
  *   1. `formatTreeIndex`: a compact one-line-per-node outline across the whole
@@ -24,6 +24,8 @@ export interface TreeEntryLike {
 	customType?: unknown;
 	content?: unknown;
 	name?: unknown;
+	targetId?: unknown;
+	replacement?: unknown;
 }
 
 export interface TreeNodeLike {
@@ -35,9 +37,10 @@ export interface TreeNodeLike {
 const DEFAULT_PREVIEW_CHARS = 90;
 
 function singleLine(text: string, maxChars = DEFAULT_PREVIEW_CHARS): string {
-	const collapsed = text.replace(/\s+/g, " ").trim();
+	const head = text.slice(0, maxChars * 8);
+	const collapsed = head.replace(/\s+/g, " ").trim();
 	if (!collapsed) return "";
-	if (collapsed.length <= maxChars) return collapsed;
+	if (head.length === text.length && collapsed.length <= maxChars) return collapsed;
 	return `${collapsed.slice(0, maxChars - 3)}...`;
 }
 
@@ -54,6 +57,66 @@ export function extractTextBlocks(content: unknown): string {
 		}
 	}
 	return parts.join("\n");
+}
+
+/** Show attachments as placeholders, never by serializing the original content. */
+function formatMessageContent(content: unknown): string {
+	if (typeof content === "string") return String(redactAttachmentFields("", content));
+	if (content == null) return "";
+	if (!Array.isArray(content)) return "[Non-text content omitted]";
+	const parts: string[] = [];
+	for (const block of content) {
+		const item = block as Record<string, unknown> | null;
+		switch (item?.type) {
+			case "text":
+				if (typeof item.text === "string" && item.text.trim()) parts.push(String(redactAttachmentFields("", item.text)));
+				break;
+			case "thinking":
+			case "toolCall":
+				// Rendered separately where appropriate.
+				break;
+			case "image":
+				parts.push("[Image omitted]");
+				break;
+			default:
+				parts.push("[Non-text content omitted]");
+		}
+	}
+	return parts.join("\n");
+}
+
+/** Bound what can appear when inspecting arbitrary tool/extension JSON metadata. */
+function redactAttachmentFields(key: string, value: unknown): unknown {
+	if (typeof value === "string") {
+		if (/base64$/iu.test(key) || /^data:[^;,]{0,128};base64,/iu.test(value)) return "[Base64 data omitted]";
+		return value;
+	}
+	if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+	const record = value as Record<string, unknown>;
+	if (record.type === "image") return "[Image omitted]";
+	if (record.type === "audio" || record.type === "video" || record.type === "file" || record.type === "document") return "[Non-text content omitted]";
+	if (record.encoding === "base64") return "[Base64 data omitted]";
+	return value;
+}
+
+/** Only inspect enough text for an outline, even when one record is very large. */
+function outlineContent(content: unknown): string {
+	if (typeof content === "string") return singleLine(String(redactAttachmentFields("", content)));
+	if (!Array.isArray(content)) return "";
+	let text = "";
+	let attachment: string | undefined;
+	const budget = DEFAULT_PREVIEW_CHARS * 8;
+	for (const block of content) {
+		if (!block || typeof block !== "object") continue;
+		if (block.type === "text" && typeof block.text === "string") {
+			const safe = String(redactAttachmentFields("", block.text));
+			text += ` ${safe.slice(0, budget - text.length)}`;
+			if (text.length >= budget) break;
+		} else if (block.type !== "toolCall" && block.type !== "thinking") {
+			attachment ??= block.type === "image" ? "[Image omitted]" : "[Non-text content omitted]";
+		}
+	}
+	return singleLine(text) || attachment || "";
 }
 
 /** Extract thinking blocks from an assistant message's content array. */
@@ -104,8 +167,8 @@ function formatDetailedToolCalls(content: unknown, fullArgs = false): string[] {
 		if (rec.arguments !== undefined) {
 			try {
 				argsPreview = fullArgs
-					? JSON.stringify(rec.arguments, null, 2)
-					: singleLine(JSON.stringify(rec.arguments), 220);
+					? JSON.stringify(rec.arguments, redactAttachmentFields, 2)
+					: singleLine(JSON.stringify(rec.arguments, redactAttachmentFields), 220);
 			} catch {
 				argsPreview = "[unserializable arguments]";
 			}
@@ -126,7 +189,7 @@ function isIncludedInOutline(node: TreeNodeLike, leafId: string | null, includeT
 	if ((node.children?.length ?? 0) > 1) return true;
 
 	const entryType = typeof entry.type === "string" ? entry.type : "";
-	if (entryType === "compaction" || entryType === "branch_summary" || entryType === "custom_message") {
+	if (entryType === "compaction" || entryType === "branch_summary" || entryType === "custom_message" || entryType === "context_edit") {
 		return true;
 	}
 	if (entryType !== "message") {
@@ -170,7 +233,7 @@ function collapseTree(nodes: TreeNodeLike[], leafId: string | null, includeTools
 		if (isIncludedInOutline(frame.node, leafId, includeTools)) {
 			frame.target.push({ node: frame.node, children: frame.childrenTarget });
 		} else {
-			frame.target.push(...frame.childrenTarget);
+			for (const child of frame.childrenTarget) frame.target.push(child);
 		}
 	}
 	return rootTarget;
@@ -193,9 +256,14 @@ function summarizeEntryLine(node: TreeNodeLike, leafId: string | null): string {
 		const preview = singleLine(String(entry.summary ?? ""));
 		return `[${id}] branch_summary${label}: ${preview || "(branch summary)"}${leafMark}`;
 	}
+	if (entryType === "context_edit") {
+		const target = typeof entry.targetId === "string" ? entry.targetId : "?";
+		const action = entry.replacement === null ? "omit from context" : "replace context content";
+		return `[${id}] context_edit${label}: ${action} for [${target}]${leafMark}`;
+	}
 	if (entryType === "custom_message") {
 		const customType = typeof entry.customType === "string" ? entry.customType : "custom";
-		const preview = singleLine(extractTextBlocks(entry.content));
+		const preview = outlineContent(entry.content);
 		return `[${id}] custom(${customType})${label}: ${preview || "(empty)"}${leafMark}`;
 	}
 	if (entryType !== "message") {
@@ -206,7 +274,7 @@ function summarizeEntryLine(node: TreeNodeLike, leafId: string | null): string {
 	const role = typeof msg.role === "string" ? msg.role : "message";
 
 	if (role === "user") {
-		const preview = singleLine(extractTextBlocks(msg.content));
+		const preview = outlineContent(msg.content);
 		return `[${id}] user${label}: ${preview || "(empty)"}${leafMark}`;
 	}
 	if (role === "assistant") {
@@ -214,28 +282,28 @@ function summarizeEntryLine(node: TreeNodeLike, leafId: string | null): string {
 		const stopReason = typeof msg.stopReason === "string" && msg.stopReason !== "stop" && msg.stopReason !== "toolUse"
 			? ` [${msg.stopReason}]`
 			: "";
-		const text = extractTextBlocks(msg.content);
 		const errorText = typeof msg.errorMessage === "string" ? msg.errorMessage : "";
-		const preview = singleLine(errorText || text);
+		const preview = errorText ? singleLine(errorText) : outlineContent(msg.content);
 		const tag = tools ? ` (${tools})` : "";
 		return `[${id}] assistant${tag}${stopReason}${label}: ${preview || "(no text)"}${leafMark}`;
 	}
 	if (role === "toolResult") {
 		const toolName = typeof msg.toolName === "string" ? msg.toolName : "tool";
 		const err = msg.isError ? " ERROR" : "";
-		const preview = singleLine(extractTextBlocks(msg.content));
+		const preview = outlineContent(msg.content);
 		return `[${id}] toolResult(${toolName}${err})${label}: ${preview || "(empty)"}${leafMark}`;
 	}
 	if (role === "bashExecution") {
-		const cmd = typeof msg.command === "string" ? singleLine(msg.command, 60) : "";
+		const cmd = singleLine(readBashField(msg, "command"), 60);
 		return `[${id}] bash${label}: $ ${cmd}${leafMark}`;
 	}
 
-	const preview = singleLine(extractTextBlocks(msg.content));
+	const preview = outlineContent(msg.content);
 	return `[${id}] ${role}${label}: ${preview || "(empty)"}${leafMark}`;
 }
 
 export function formatTreeIndex(
+	workerId: string,
 	tree: unknown[],
 	leafId: string | null,
 	includeTools = false,
@@ -253,6 +321,10 @@ export function formatTreeIndex(
 	}
 
 	const lines: string[] = [];
+	const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+	const start = Math.max(0, Math.floor(offset));
+	let count = 0;
+	let leafLine: string | undefined;
 	// Keep linear chains flush at the current indent; only indent when a parent
 	// actually forks into multiple sibling branches. Iterative stack avoids recursion limits.
 	const renderStack: Array<{
@@ -274,7 +346,14 @@ export function formatTreeIndex(
 	while (renderStack.length > 0) {
 		const frame = renderStack.pop()!;
 		const connector = frame.isBranchChild ? (frame.isLast ? "└─ " : "├─ ") : "";
-		lines.push(`${frame.prefix}${connector}${summarizeEntryLine(frame.item.node, leafId)}`);
+		const inPage = count >= start && count < start + safeLimit;
+		const isLeaf = leafId !== null && frame.item.node.entry?.id === leafId;
+		if (inPage || isLeaf) {
+			const line = `${frame.prefix}${connector}${summarizeEntryLine(frame.item.node, leafId)}`;
+			if (inPage) lines.push(line);
+			else leafLine = line;
+		}
+		count++;
 		const childPrefix = frame.isBranchChild
 			? `${frame.prefix}${frame.isLast ? "   " : "│  "}`
 			: frame.prefix;
@@ -290,26 +369,23 @@ export function formatTreeIndex(
 		}
 	}
 
-	const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
-	const safeOffset = Math.max(0, Math.min(lines.length, Math.floor(offset)));
-	if (safeOffset === 0 && lines.length <= safeLimit) {
-		return [`Worker session tree (${lines.length} entries):`, ...beforeRoot, ...lines].join("\n");
+	const safeOffset = Math.min(start, count);
+	if (safeOffset === 0 && count <= safeLimit) {
+		return [`Worker session tree (${count} entries):`, ...beforeRoot, ...lines].join("\n");
 	}
 
-	const slice = lines.slice(safeOffset, safeOffset + safeLimit);
-	const nextOffset = safeOffset + slice.length;
-	const leafLine = leafId === null ? undefined : lines.find((line) => line.endsWith("  <-- current"));
+	const nextOffset = safeOffset + lines.length;
 	const header =
-		`Worker session tree (${lines.length} entries; showing ${safeOffset + 1}..${nextOffset}` +
+		`Worker session tree (${count} entries; showing ${lines.length ? safeOffset + 1 : safeOffset}..${nextOffset}` +
 		`${leafId ? `, current leaf: ${leafId}` : ""}):`;
-	const footer = nextOffset < lines.length
-		? `--- [More tree entries available: call relay_status({ view: "tree", offset: ${nextOffset}, limit: ${safeLimit} })]`
+	const footer = nextOffset < count
+		? `--- [More tree entries available: call relay_status({ workerId: ${JSON.stringify(workerId)}, view: "tree", includeTools: ${includeTools}, offset: ${nextOffset}, limit: ${safeLimit} })]`
 		: "--- [End of session tree]";
 
-	const includeLeafHint = leafLine && !slice.includes(leafLine)
+	const includeLeafHint = leafLine
 		? [`Current leaf node: ${leafLine.trim()}`]
 		: [];
-	return [header, ...beforeRoot, ...includeLeafHint, ...slice, footer].join("\n");
+	return [header, ...beforeRoot, ...includeLeafHint, ...lines, footer].join("\n");
 }
 
 function findNode(nodes: TreeNodeLike[], targetId: string): TreeNodeLike | undefined {
@@ -349,11 +425,28 @@ function renderEntryBody(node: TreeNodeLike): string {
 	}
 	if (entry.type === "custom_message") {
 		lines.push(`Custom Type: ${String(entry.customType ?? "")}`);
-		lines.push("", extractTextBlocks(entry.content) || "(empty)");
+		lines.push("", formatMessageContent(entry.content) || "(empty)");
+		return lines.join("\n");
+	}
+	if (entry.type === "context_edit") {
+		lines.push(`Target Entry ID: ${typeof entry.targetId === "string" ? entry.targetId : "(unknown)"}`);
+		if (entry.replacement === null) lines.push("Effect: omitted from model context; original entry remains in history.");
+		else {
+			const replacement = (entry.replacement as { content?: unknown } | undefined)?.content;
+			const content = formatMessageContent(replacement);
+			const thinking = extractThinkingBlocks(replacement);
+			const calls = formatDetailedToolCalls(replacement, true);
+			lines.push("Effect: replaced in model context; original entry remains in history.");
+			if (thinking) lines.push("", "--- Replacement Thinking ---", thinking);
+			if (calls.length) lines.push("", "--- Replacement Tool Calls ---", ...calls);
+			if (content || (!thinking && !calls.length)) lines.push("", "--- Replacement Content ---", content || "(empty)");
+		}
 		return lines.join("\n");
 	}
 	if (entry.type !== "message") {
-		lines.push("", JSON.stringify(entry, null, 2));
+		const { content, ...metadata } = entry;
+		lines.push("", JSON.stringify(metadata, redactAttachmentFields, 2));
+		if (content !== undefined) lines.push("", formatMessageContent(content) || "(empty)");
 		return lines.join("\n");
 	}
 
@@ -375,9 +468,9 @@ function renderEntryBody(node: TreeNodeLike): string {
 		if (toolLines.length > 0) {
 			lines.push("", "--- Tool Calls ---", ...toolLines);
 		}
-		const text = extractTextBlocks(msg.content);
-		if (text) {
-			lines.push("", "--- Assistant Text ---", text);
+		const content = formatMessageContent(msg.content);
+		if (content) {
+			lines.push("", "--- Assistant Content ---", content);
 		}
 		return lines.join("\n");
 	}
@@ -385,19 +478,47 @@ function renderEntryBody(node: TreeNodeLike): string {
 	if (role === "toolResult") {
 		lines.push(`Tool: ${String(msg.toolName ?? "unknown")}`);
 		if (msg.isError) lines.push("Status: ERROR");
-		lines.push("", "--- Tool Output ---", extractTextBlocks(msg.content) || "(empty)");
+		lines.push("", "--- Tool Output ---", formatMessageContent(msg.content) || "(empty)");
 		return lines.join("\n");
 	}
 
-	lines.push("", extractTextBlocks(msg.content) || JSON.stringify(msg, null, 2));
+	lines.push("", formatMessageBody(msg));
 	return lines.join("\n");
 }
 
-export function formatNodeDetail(tree: unknown[], entryId: string, offset = 0, maxChars = 8_000): string {
-	if (!Array.isArray(tree)) return `Entry "${entryId}" not found (worker session tree is unavailable).`;
-	const node = findNode(tree as TreeNodeLike[], entryId.trim());
+function readBashField(msg: Record<string, unknown>, field: "command" | "output"): string {
+	const value = msg[field];
+	if (typeof msg[`${field}Base64`] === "string" || msg[`${field}Encoding`] === "base64" ||
+		(field === "output" && msg.encoding === "base64") || redactAttachmentFields(field, value) !== value) {
+		return "[Base64 data omitted]";
+	}
+	return typeof value === "string" ? value : "";
+}
+
+function formatMessageBody(msg: Record<string, unknown>): string {
+	if (msg.role === "bashExecution") {
+		const command = readBashField(msg, "command");
+		const output = readBashField(msg, "output");
+		return [
+			command ? `$ ${command}` : "",
+			output,
+			typeof msg.exitCode === "number" ? `Exit code: ${msg.exitCode}` : "",
+			msg.cancelled === true ? "Cancelled by worker." : "",
+			msg.truncated === true ? "Output truncated by worker." : "",
+			typeof msg.fullOutputPath === "string" ? `Full output path (not read): ${redactAttachmentFields("", msg.fullOutputPath)}` : "",
+			msg.excludeFromContext === true ? "Excluded from model context." : "",
+		].filter(Boolean).join("\n") || "(empty)";
+	}
+	if (typeof msg.summary === "string" && (msg.role === "compactionSummary" || msg.role === "branchSummary")) {
+		return msg.summary || "(empty)";
+	}
+	return formatMessageContent(msg.content) || "(empty)";
+}
+
+export function formatNodeDetail(workerId: string, tree: unknown[], entryId: string, offset = 0, maxChars = 8_000): string {
+	const node = Array.isArray(tree) ? findNode(tree as TreeNodeLike[], entryId.trim()) : undefined;
 	if (!node) {
-		return `Entry "${entryId}" not found in worker session tree. Call relay_status({ view: "tree" }) to list valid entry IDs.`;
+		return `Entry ${JSON.stringify(entryId)} not found in worker session tree. Call relay_status({ workerId: ${JSON.stringify(workerId)}, view: "tree" }) to list valid entry IDs.`;
 	}
 
 	const fullText = renderEntryBody(node);
@@ -414,7 +535,7 @@ export function formatNodeDetail(tree: unknown[], entryId: string, offset = 0, m
 		"",
 		`--- [Showing chars ${safeOffset}..${nextOffset} of ${fullText.length}` +
 			(nextOffset < fullText.length
-				? `; call relay_status({ view: "node", entryId: "${entryId}", offset: ${nextOffset} }) for more]`
+				? `; call relay_status({ workerId: ${JSON.stringify(workerId)}, view: "node", entryId: ${JSON.stringify(entryId)}, offset: ${nextOffset} }) for more]`
 				: "; end of entry]"),
 	].join("\n");
 }
@@ -422,14 +543,14 @@ export function formatNodeDetail(tree: unknown[], entryId: string, offset = 0, m
 function formatMessageForLatest(msg: Record<string, unknown>): string {
 	const role = typeof msg.role === "string" ? msg.role : "unknown";
 	if (role === "user") {
-		return `[USER]\n${extractTextBlocks(msg.content) || "(empty)"}`;
+		return `[USER]\n${formatMessageContent(msg.content) || "(empty)"}`;
 	}
 	if (role === "assistant") {
 		const parts: string[] = [];
 		const toolLines = formatDetailedToolCalls(msg.content);
 		if (toolLines.length > 0) parts.push(...toolLines);
-		const text = extractTextBlocks(msg.content);
-		if (text) parts.push(text);
+		const content = formatMessageContent(msg.content);
+		if (content) parts.push(content);
 		if (typeof msg.errorMessage === "string" && msg.errorMessage) {
 			parts.push(`[ERROR: ${msg.errorMessage}]`);
 		}
@@ -437,14 +558,14 @@ function formatMessageForLatest(msg: Record<string, unknown>): string {
 	}
 	if (role === "toolResult") {
 		const toolName = typeof msg.toolName === "string" ? msg.toolName : "tool";
-		const output = extractTextBlocks(msg.content);
+		const output = formatMessageContent(msg.content);
 		const clipped = output.length > 1200 ? `${output.slice(0, 1200)}\n... (${output.length - 1200} chars omitted)` : output;
 		return `[TOOL RESULT: ${toolName}${msg.isError ? " ERROR" : ""}]\n${clipped || "(empty)"}`;
 	}
 	if (role === "compactionSummary") {
 		return `[COMPACTION SUMMARY]\n${String(msg.summary ?? "")}`;
 	}
-	return `[${role.toUpperCase()}]\n${extractTextBlocks(msg.content) || singleLine(JSON.stringify(msg), 400)}`;
+	return `[${role.toUpperCase()}]\n${formatMessageBody(msg)}`;
 }
 
 function isVisibleInLatest(msg: Record<string, unknown>): boolean {
@@ -454,7 +575,7 @@ function isVisibleInLatest(msg: Record<string, unknown>): boolean {
 	return true;
 }
 
-export function formatLatestTurns(messages: unknown[], limit = 2, maxChars = 12_000): string {
+export function formatLatestTurns(workerId: string, messages: unknown[], limit = 2, maxChars = 12_000): string {
 	if (!Array.isArray(messages) || messages.length === 0) {
 		return "Worker has no conversation messages yet.";
 	}
@@ -482,5 +603,6 @@ export function formatLatestTurns(messages: unknown[], limit = 2, maxChars = 12_
 
 	if (formatted.length <= maxChars) return formatted;
 	const tail = formatted.slice(formatted.length - maxChars);
-	return `... (${formatted.length - maxChars} earlier chars omitted; use relay_status({ view: "tree" }) + view: "node" for full history) ...\n\n${tail}`;
+	const workerArg = `workerId: ${JSON.stringify(workerId)}`;
+	return `... (${formatted.length - maxChars} earlier chars omitted; see relay_status({ ${workerArg}, view: "tree" }), then relay_status({ ${workerArg}, view: "node", entryId: "<entry ID>" }) for full history) ...\n\n${tail}`;
 }

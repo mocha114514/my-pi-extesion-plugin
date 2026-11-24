@@ -25,10 +25,16 @@ import {
 // Locale lookup is read-only and must not consult a real Pi/MPEP cache.
 const isolatedAgentDir = join(tmpdir(), `relay-ui-test-${randomUUID()}`);
 process.env.PI_CODING_AGENT_DIR = isolatedAgentDir;
+process.env.LANGUAGE = "en";
 process.env.LC_ALL = "en_US.UTF-8";
 const { CustomEditor, getAgentDir } = await import("@earendil-works/pi-coding-agent");
+const { createChatViewport } = await import(new URL(
+	"./modes/interactive/chat-viewport.js",
+	import.meta.resolve("@earendil-works/pi-coding-agent"),
+).href);
 assert.equal(getAgentDir(), isolatedAgentDir);
 const { createEditorBorder } = await import("../../mpep/shared/editor-border.ts");
+const { findRelayEditorFrame } = await import("../../mpep/relay-mode/editor-layout.ts");
 const { RelayModePanel } = await import("../../mpep/relay-mode/panel.ts");
 const { formatRelayRosterRow } = await import("../../mpep/relay-mode/roster-format.ts");
 const { createRelayBorderBadge } = await import("../../mpep/relay-mode/widget.ts");
@@ -107,6 +113,10 @@ function tuiFixture(fullscreen: boolean, width = 72) {
 		selectList: { selectedPrefix: identity, selectedText: identity, description: identity, scrollInfo: identity, noMatch: identity },
 	}, appKeys);
 	let underlyingClicks = 0;
+	let dockMeasurements = 0;
+	let dockPrefixHeight = 1;
+	const editorContainer = new Container();
+	const nested = new Container();
 	const transcript: Component = {
 		render: () => Array.from({ length: terminal.rows }, () => "Transcript"),
 		invalidate() {},
@@ -115,13 +125,40 @@ function tuiFixture(fullscreen: boolean, width = 72) {
 			return e.type === "press" || e.type === "click" ? { handled: true, focus: false } : undefined;
 		},
 	};
-	const root = new VStack([
-		{ component: transcript, grow: 1, basis: 0 },
-		{ component: widgetContainer },
-		{ component: editor, minSize: 3 },
-	]);
-	tui.addChild(root);
-	if (tui instanceof TuiAltScreen) tui.setLayoutRoot(root);
+	if (tui instanceof TuiAltScreen) {
+		editorContainer.addChild({
+			render() {
+				dockMeasurements++;
+				return Array.from({ length: dockPrefixHeight }, () => "Dock prefix");
+			},
+			invalidate() {},
+		});
+		editorContainer.addChild(nested);
+		nested.addChild(editor);
+		const pendingMessages = new Container();
+		const status = new Container();
+		const footer = new Container();
+		const { root } = createChatViewport({
+			document: transcript,
+			pendingMessages,
+			status,
+			widgetsAbove: widgetContainer,
+			editor: editorContainer,
+			footer,
+			scrollbar: "hidden",
+		});
+		// InteractiveMode mounts the linear components and sets a distinct layout root.
+		for (const component of [transcript, pendingMessages, status, widgetContainer, editorContainer, footer]) {
+			tui.addChild(component);
+		}
+		tui.setLayoutRoot(root);
+	} else {
+		tui.addChild(new VStack([
+			{ component: transcript, grow: 1, basis: 0 },
+			{ component: widgetContainer },
+			{ component: editor, minSize: 3 },
+		]));
+	}
 	tui.setFocus(editor);
 
 	const overlays: { options: OverlayOptions | undefined; handle: OverlayHandle }[] = [];
@@ -145,10 +182,15 @@ function tuiFixture(fullscreen: boolean, width = 72) {
 	const screen = () => (Reflect.get(tui, "previousScreen") as string[]).map(stripTerminalSequences);
 	const label = () => {
 		const y = screen().findIndex((line) => line.includes(" relay mode ──"));
-		assert.ok(y >= 0, "badge is painted in this frame");
+		assert.ok(y >= 0, `badge is painted in this frame:\n${screen().join("\n")}`);
 		return { y, x: screen()[y]!.indexOf("relay mode") };
 	};
-	return { tui, terminal, editor, ctx, overlays, screen, label, underlyingClicks: () => underlyingClicks };
+	return {
+		tui, terminal, editor, editorContainer, nested, ctx, overlays, screen, label,
+		underlyingClicks: () => underlyingClicks,
+		dockMeasurements: () => dockMeasurements,
+		setDockPrefixHeight: (height: number) => { dockPrefixHeight = height; },
+	};
 }
 
 test("shared formatter distinguishes lifecycle, navigation, and running details without terminal controls", () => {
@@ -161,6 +203,11 @@ test("shared formatter distinguishes lifecycle, navigation, and running details 
 	assert.equal(formatRelayRosterRow({ ...row, state: "releasing" }, theme), "worker A — Releasing…");
 	assert.equal(formatRelayRosterRow({ ...row, state: "starting" }, theme), "worker A — Starting…");
 	assert.equal(formatRelayRosterRow({ ...row, state: "crashed" }, theme), "worker A — Crashed");
+	const uncertain = snapshot("crashed", { shutdownUncertain: true });
+	assert.equal(formatRelayRosterRow({ ...row, state: "crashed", snapshot: uncertain }, theme), "worker A — Shutdown unconfirmed");
+	assert.equal(formatRelayRosterRow({ ...row, state: "released", snapshot: uncertain }, theme), "worker A — Released");
+	assert.equal(formatRelayRosterRow({ ...row, state: "starting", snapshot: uncertain }, theme), "worker A — Starting…");
+	assert.equal(formatRelayRosterRow({ ...row, state: "releasing", snapshot: uncertain }, theme), "worker A — Releasing…");
 	assert.equal(formatRelayRosterRow({ ...row, snapshot: snapshot("error", { navigation: "unknown" }) }, theme),
 		"worker A — Tree navigation unconfirmed");
 });
@@ -201,6 +248,90 @@ test("inactive narrow panel scrolls a tall roster without moving or disabling it
 	assert.equal(f.closed(), true);
 });
 
+test("the 23 x 8 empty-roster panel preserves the one-way warning with overlay margins", () => {
+	const f = tuiFixture(true, 23);
+	f.terminal.rows = 8;
+	const { panel } = panelFixture(f.terminal.rows, () => []);
+	try {
+		const overlay = f.tui.showOverlay(panel, { width: 68, maxHeight: "80%", margin: { left: 1, right: 1 } });
+		f.tui.renderNow();
+		assert.equal(overlay.getBounds()?.width, 21);
+		assert.ok(overlay.getBounds()!.height <= 6);
+		const text = f.screen().join("\n");
+		assert.match(text, /cannot turn off/);
+		assert.match(text, /Default/);
+		assert.match(text, /Done/);
+		assert.match(text, /No relay workers/);
+	} finally {
+		f.tui.stop();
+	}
+});
+
+test("roster pagination honors remapped Pi selection keys before local aliases", () => {
+	const keys = new KeybindingsManager(TUI_KEYBINDINGS, {
+		"tui.select.pageUp": "k",
+		"tui.select.pageDown": "space",
+		"tui.select.confirm": "y",
+		"tui.select.cancel": "q",
+	});
+	let toggles = 0;
+	let rows = 24;
+	const panel = new RelayModePanel({
+		theme, rows: () => rows,
+		matches: (data, action) => keys.matches(data, action),
+		getKeys: (action) => keys.getKeys(action),
+		readRoster: () => Array.from({ length: 30 }, (_, n) => ({ workerId: `r${n + 1}`, state: "released" })),
+		getSessionEnabled: () => false, getDefaultEnabled: () => false, isBusy: () => false,
+		onToggleSession: () => toggles++, onToggleDefault: () => toggles++, close() {},
+	});
+	const hints = panel.render(68).join("\n");
+	assert.match(hints, /Click\/Y activate · Q close/);
+	assert.match(hints, /Wheel\/K\/Space scroll workers/);
+	assert.doesNotMatch(hints, /PgUp|PgDn|Enter|Esc/);
+	rows = 9;
+	assert.match(panel.render(30).join("\n"), /r1 — Released/);
+	panel.handleInput("\x1b[6~");
+	assert.match(panel.render(30).join("\n"), /r1 — Released/);
+	panel.handleInput(" ");
+	assert.doesNotMatch(panel.render(30).join("\n"), /r1 — Released/);
+	panel.handleInput("k");
+	assert.match(panel.render(30).join("\n"), /r1 — Released/);
+	assert.equal(toggles, 0);
+});
+
+test("fullscreen uses the host's rendered Container dock cache and never measures during a hover hit", () => {
+	const f = tuiFixture(true);
+	const badge = createRelayBorderBadge(f.ctx, {
+		isActive: () => true, isPanelOpen: () => false, readRoster: () => [], onClick() {},
+	})!;
+	try {
+		f.setDockPrefixHeight(3);
+		f.tui.renderNow();
+		const layout = () => (Reflect.get(f.tui, "currentLayout") as { root: Parameters<typeof findRelayEditorFrame>[0] }).root;
+		const { x, y } = f.label();
+		const cached = Reflect.get(f.editorContainer, "childLines");
+		if (process.env.RELAY_TEST_EXPECT_CHILD_LINES === "1" || "childLines" in f.editorContainer) {
+			assert.equal(Reflect.get(f.editorContainer, "mouseLayout"), undefined);
+			assert.deepEqual(cached.children, f.editorContainer.children);
+			assert.equal(cached.parts[0].length, 3);
+			assert.equal(Reflect.get(f.nested, "childLines").children[0], f.editor);
+		} else {
+			assert.equal(Reflect.get(f.editorContainer, "mouseLayout").children[0].height, 3);
+		}
+		const measurements = f.dockMeasurements();
+		assert.equal(findRelayEditorFrame(layout())?.y, y - 2);
+		assert.equal(f.dockMeasurements(), measurements);
+		f.terminal.mouse(35, x, y);
+		assert.equal(f.tui.hasOverlay(), true);
+		// Same width and number of children, but no longer the same painted dock.
+		f.editorContainer.children[0] = { render: () => [], invalidate() {} };
+		assert.equal(findRelayEditorFrame(layout()), undefined);
+	} finally {
+		badge.dispose();
+		f.tui.stop();
+	}
+});
+
 test("regular mode can show the panel roster and never mounts a hover hook", () => {
 	const f = tuiFixture(false);
 	const nativeInput = Reflect.get(f.tui, "handleTerminalInput");
@@ -231,6 +362,8 @@ test("fullscreen hover uses the painted label cells, yields clicks, and hides ac
 		{ workerId: "run", state: "live", snapshot: snapshot("running", { activeTool: "read" }) },
 		{ workerId: "parked", state: "released" },
 		{ workerId: "new", state: "starting" },
+		// The bottom three preview rows overlap the dock, not the transcript.
+		{ workerId: "closing", state: "releasing" },
 	];
 	const badge = createRelayBorderBadge(f.ctx, {
 		isActive: () => active, isPanelOpen: () => panelOpen, readRoster: () => roster,
@@ -378,6 +511,66 @@ test("hover fills the usable height and yields to open settings without losing s
 	} finally {
 		badge.dispose();
 		f.tui.stop();
+	}
+});
+
+test("hover follows the renderer facade when settings switches between regular and fullscreen", () => {
+	const first = tuiFixture(true);
+	const regular = tuiFixture(false);
+	const second = tuiFixture(true);
+	const nativeFirst = Reflect.get(first.tui, "handleTerminalInput");
+	const nativeRegular = Reflect.get(regular.tui, "handleTerminalInput");
+	const nativeSecond = Reflect.get(second.tui, "handleTerminalInput");
+	let current: TUI = first.tui;
+	const facade = new Proxy({} as TUI, {
+		get(_target, key) {
+			if (key === "valueOf") return () => current;
+			const value = Reflect.get(current, key);
+			return typeof value === "function" ? value.bind(current) : value;
+		},
+	});
+	const ctx = { ...first.ctx, ui: {
+		...first.ctx.ui,
+		setWidget(key: string, factory?: (host: TUI) => Component) {
+			const widget = factory?.(facade);
+			for (const fixture of [first, regular, second]) {
+				fixture.ctx.ui.setWidget(key, widget ? () => widget : undefined);
+			}
+		},
+	} } as ExtensionContext;
+	const badge = createRelayBorderBadge(ctx, {
+		isActive: () => true, isPanelOpen: () => false,
+		readRoster: () => [{ workerId: "moved", state: "released" }], onClick() {},
+	})!;
+	try {
+		first.tui.renderNow();
+		const originalBadge = first.label();
+		first.terminal.mouse(35, originalBadge.x, originalBadge.y);
+		first.tui.renderNow();
+		assert.equal(first.tui.hasOverlay(), true);
+
+		const oldRender = first.tui.renderNow.bind(first.tui);
+		let staleRedraws = 0;
+		first.tui.renderNow = (...args) => { staleRedraws++; oldRender(...args); };
+		current = regular.tui;
+		regular.tui.renderNow(); // no extension-side notification from settings
+		assert.equal(first.tui.hasOverlay(), false);
+		assert.equal(Reflect.get(first.tui, "handleTerminalInput"), nativeFirst);
+		assert.equal(Reflect.get(regular.tui, "handleTerminalInput"), nativeRegular);
+		assert.equal(staleRedraws, 0);
+
+		current = second.tui;
+		second.tui.renderNow();
+		const movedBadge = second.label();
+		second.terminal.mouse(35, movedBadge.x, movedBadge.y);
+		second.tui.renderNow();
+		assert.match(second.screen().join("\n"), /moved — Released/);
+		badge.dispose();
+		assert.doesNotMatch(second.screen().join("\n"), /moved — Released|relay mode/);
+	} finally {
+		badge.dispose();
+		assert.equal(Reflect.get(second.tui, "handleTerminalInput"), nativeSecond);
+		for (const fixture of [first, regular, second]) fixture.tui.stop();
 	}
 });
 

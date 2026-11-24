@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test, { type TestContext } from "node:test";
-import { legacyWorkerDir, mainSessionDir, sessionsDir, workerDir } from "../../mpep/relay-mode/paths.ts";
+import { legacyWorkerDir, mainSessionDir, rosterLockDir, sessionsDir, workerDir } from "../../mpep/relay-mode/paths.ts";
 import { RelayRosterStore } from "../../mpep/relay-mode/roster-store.ts";
+import { RelayLifecycleLock, WorkerDirectoryLock } from "../../mpep/relay-mode/worker/locks.ts";
 import {
 	cleanupPreservedEphemeralWorkerDir,
 	recordEphemeralRosterCleanupOnExit,
@@ -131,6 +133,7 @@ test("a new foreground recovers an exited roster only after every published slot
 	assert.ok(fs.existsSync(mainSessionDir(key, f.cwd)));
 	recoverEphemeralRosterCleanup(f.cwd);
 	assert.equal(fs.existsSync(mainSessionDir(key, f.cwd)), false);
+	assert.deepEqual(new RelayLifecycleLock(rosterLockDir(key, f.cwd)).generation(), { activity: null, activityEpoch: 0 });
 	for (const file of [unrelated, saved, unclaimedArchive, projectFile]) {
 		assert.equal(fs.readFileSync(file, "utf8"), "history");
 	}
@@ -148,8 +151,9 @@ test("a failed archive removal is durable and only retries the exact detached pa
 	const rmSync = mutableFs.rmSync;
 	const attempts: string[] = [];
 	mutableFs.rmSync = (file, options) => {
-		if (typeof file === "string" && path.basename(file).startsWith(".retired-")) {
+		if (typeof file === "string" && path.basename(file).startsWith(".archive-")) {
 			attempts.push(file);
+			if (attempts.length === 1) return; // A successful call alone is not proof of removal.
 			throw Object.assign(new Error("archive temporarily busy"), { code: "EBUSY" });
 		}
 		return rmSync(file, options);
@@ -159,6 +163,7 @@ test("a failed archive removal is durable and only retries the exact detached pa
 		assert.equal(cleanupPreservedEphemeralWorkerDir(key, f.cwd), false);
 		assert.equal(fs.existsSync(mainSessionDir(key, f.cwd)), false);
 		assert.equal(attempts.length, 1);
+		assert.ok(new RelayLifecycleLock(rosterLockDir(key, f.cwd)).generation().activity, "failed deletion must not retire the old generation");
 		assert.ok(fs.existsSync(path.join(attempts[0], "workers", id, "history.jsonl")));
 		const replacement = f.open(key);
 		const replacementFile = writeHistory(workerDir(key, replacement.allocate(), f.cwd));
@@ -220,4 +225,200 @@ test("cleanup does not follow a substituted sessions directory outside the cache
 	assert.equal(cleanupPreservedEphemeralWorkerDir(key, f.cwd), false);
 	recoverEphemeralRosterCleanup(f.cwd);
 	assert.equal(fs.readFileSync(history, "utf8"), "history");
+});
+
+test("a cleanup claim blocked by a legacy owner does not invalidate its shutdown intent", (t) => {
+	const f = fixture(t);
+	const key = "ephemeral-legacy-blocked";
+	const root = mainSessionDir(key, f.cwd);
+	const lease = rosterLockDir(key, f.cwd);
+	const store = f.open(key);
+	const history = writeHistory(workerDir(key, store.allocate(), f.cwd));
+	assert.ok(recordEphemeralRosterCleanupOnExit(key, f.cwd));
+	store.close();
+	const legacy = new WorkerDirectoryLock(root, legacyWorkerDir(key, f.cwd));
+	assert.ok(legacy.acquireOwnership().ok);
+	recoverEphemeralRosterCleanup(f.cwd);
+	assert.ok(fs.existsSync(history));
+	assert.deepEqual(fs.readdirSync(lease).filter((name) => /^\d+$/.test(name)), ["2"]);
+	assert.ok(legacy.releaseOwnership());
+
+	recoverEphemeralRosterCleanup(f.cwd);
+	assert.equal(fs.existsSync(root), false);
+	assert.deepEqual(new RelayLifecycleLock(lease).generation(), { activity: null, activityEpoch: 0 });
+});
+
+test("external lease retirement retries only after the physical archive is gone", (t) => {
+	const f = fixture(t);
+	const key = "ephemeral-lease-retry";
+	const root = mainSessionDir(key, f.cwd);
+	const lease = rosterLockDir(key, f.cwd);
+	const store = f.open(key);
+	writeHistory(workerDir(key, store.allocate(), f.cwd));
+	store.close();
+
+	const mutableFs = createRequire(import.meta.url)("node:fs") as typeof fs;
+	const rename = mutableFs.renameSync;
+	let attempted = false;
+	const deny = t.mock.method(mutableFs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+		if (path.dirname(path.dirname(String(to))) === lease && path.basename(String(to)) === "owner.json" &&
+			JSON.parse(fs.readFileSync(from, "utf8")).activity === null) {
+			attempted = true;
+			const queue = path.join(sessionsDir(f.cwd), ".ephemeral-cleanup", key);
+			assert.equal(fs.readdirSync(queue).some((name) => name.startsWith(".archive-")), false);
+			throw Object.assign(new Error("lease temporarily busy"), { code: "EBUSY" });
+		}
+		assert.notEqual(from, lease, "retirement must not rename the lease into the archive filesystem");
+		return rename(from, to);
+	});
+	syncBuiltinESMExports();
+	try {
+		assert.equal(cleanupPreservedEphemeralWorkerDir(key, f.cwd), false);
+		assert.equal(fs.existsSync(root), false);
+		assert.ok(attempted);
+		assert.ok(new RelayLifecycleLock(lease).generation().activity);
+	} finally {
+		deny.mock.restore();
+		syncBuiltinESMExports();
+	}
+
+	f.foreground(`${disposalImport} recoverEphemeralRosterCleanup(process.argv[1]);`);
+	assert.deepEqual(new RelayLifecycleLock(lease).generation(), { activity: null, activityEpoch: 0 });
+	assert.equal(cleanupPreservedEphemeralWorkerDir(key, f.cwd), true);
+});
+
+test("a delayed lease publication cannot cross retirement and pathname reuse", (t) => {
+	const f = fixture(t);
+	const key = "ephemeral-lease-aba";
+	const lease = rosterLockDir(key, f.cwd);
+	const first = f.open(key);
+	writeHistory(workerDir(key, first.allocate(), f.cwd));
+	first.close();
+
+	const mutableFs = createRequire(import.meta.url)("node:fs") as typeof fs;
+	const rename = mutableFs.renameSync;
+	let replacement: RelayRosterStore | undefined;
+	let replacementFile: string | undefined;
+	const pause = t.mock.method(mutableFs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+		if (!replacement && to === path.join(lease, "2") && path.basename(String(from)).startsWith(".claim-")) {
+			pause.mock.restore();
+			syncBuiltinESMExports();
+			assert.ok(cleanupPreservedEphemeralWorkerDir(key, f.cwd));
+			assert.deepEqual(new RelayLifecycleLock(lease).generation(), { activity: null, activityEpoch: 0 });
+			replacement = f.open(key);
+			replacementFile = writeHistory(workerDir(key, replacement.allocate(), f.cwd));
+		}
+		return rename(from, to);
+	});
+	syncBuiltinESMExports();
+	try {
+		const stalled = new RelayLifecycleLock(lease);
+		assert.equal(stalled.acquireOwnership().ok, false);
+		assert.ok(stalled.releaseOwnership());
+	} finally {
+		pause.mock.restore();
+		syncBuiltinESMExports();
+	}
+	assert.ok(replacement);
+	assert.ok(replacementFile);
+	assert.equal(fs.readFileSync(replacementFile, "utf8"), "history");
+	assert.deepEqual(replacement.ids(), ["w1"]);
+	assert.equal(Math.max(...fs.readdirSync(lease).filter((name) => /^\d+$/.test(name)).map(Number)), 3);
+});
+
+test("a legacy epoch-only cleanup intent still retires its original physical root", (t) => {
+	const f = fixture(t);
+	const key = "ephemeral-v1-intent";
+	const root = mainSessionDir(key, f.cwd);
+	const lease = rosterLockDir(key, f.cwd);
+	const initial = f.open(key);
+	writeHistory(workerDir(key, initial.allocate(), f.cwd));
+	assert.ok(initial.close());
+	const { dev, ino, birthtimeNs } = fs.lstatSync(root, { bigint: true });
+	const queue = path.join(sessionsDir(f.cwd), ".ephemeral-cleanup", key);
+	fs.mkdirSync(queue, { recursive: true });
+	fs.writeFileSync(path.join(queue, `pending-${randomUUID()}`), JSON.stringify({ identity: `${dev}:${ino}:${birthtimeNs}`, epoch: 1 }));
+	recoverEphemeralRosterCleanup(f.cwd);
+	assert.equal(fs.existsSync(root), false);
+	assert.deepEqual(new RelayLifecycleLock(lease).generation(), { activity: null, activityEpoch: 0 });
+});
+
+test("a reloaded v1 direct retry cannot retarget after another cleaner drains its queue", (t) => {
+	const f = fixture(t);
+	const key = "ephemeral-v1-retry";
+	const queue = path.join(sessionsDir(f.cwd), ".ephemeral-cleanup", key);
+	const mark = Symbol.for("mpep.relay-mode.ephemeral-cleanup-retries.v1");
+	const globals = globalThis as typeof globalThis & { [mark]?: Set<string> };
+	const previous = globals[mark];
+	globals[mark] = new Set([queue]);
+	t.after(() => {
+		if (previous) globals[mark] = previous;
+		else delete globals[mark];
+	});
+
+	const replacement = f.open(key);
+	const history = writeHistory(workerDir(key, replacement.allocate(), f.cwd));
+	replacement.close();
+	assert.ok(cleanupPreservedEphemeralWorkerDir(key, f.cwd));
+	assert.equal(fs.readFileSync(history, "utf8"), "history");
+	assert.equal(globals[mark]?.has(queue), false);
+});
+
+test("a legacy claimant that stages after retirement cannot overtake the successor", (t) => {
+	const f = fixture(t);
+	const key = "ephemeral-old-staging";
+	const lease = rosterLockDir(key, f.cwd);
+	const first = f.open(key);
+	writeHistory(workerDir(key, first.allocate(), f.cwd));
+	assert.ok(first.close());
+	const readHead = () => Math.max(...fs.readdirSync(lease).filter((name) => /^\d+$/.test(name)).map(Number));
+	const delayedEpoch = readHead() + 1;
+
+	assert.ok(cleanupPreservedEphemeralWorkerDir(key, f.cwd));
+	const replacement = f.open(key);
+	const held = readHead();
+	assert.ok(held > delayedEpoch);
+	assert.ok(replacement.allocate());
+	// HEAD 5477dec chose its numeric epoch before creating the staging directory.
+	const staged = fs.mkdtempSync(path.join(lease, ".claim-"));
+	fs.writeFileSync(path.join(staged, "owner.json"), JSON.stringify({ ownerId: randomUUID(), pid: process.pid, createdAt: 0 }));
+	try { fs.renameSync(staged, path.join(lease, String(delayedEpoch))); } catch (error) {
+		assert.ok(["EEXIST", "ENOTEMPTY", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? ""));
+	}
+	assert.equal(readHead(), held, "the legacy reader's highest numeric record remains the successor");
+	replacement.assertOpen();
+	assert.ok(replacement.close());
+	const later = f.open(key);
+	assert.deepEqual(fs.readdirSync(lease).filter((name) => /^\d+$/.test(name)), [String(held + 1)]);
+	assert.ok(later.close());
+});
+
+test("a direct cleanup retry uses its original intent even if marker publication initially failed", (t) => {
+	const f = fixture(t);
+	const key = "ephemeral-marker-retry";
+	const initial = f.open(key);
+	const id = initial.allocate();
+	initial.close();
+
+	const mutableFs = createRequire(import.meta.url)("node:fs") as typeof fs;
+	const rename = mutableFs.renameSync;
+	const deny = t.mock.method(mutableFs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+		if (path.basename(String(to)).startsWith("pending-")) {
+			throw Object.assign(new Error("intent temporarily unwritable"), { code: "EACCES" });
+		}
+		return rename(from, to);
+	});
+	syncBuiltinESMExports();
+	try {
+		assert.equal(cleanupPreservedEphemeralWorkerDir(key, f.cwd), false);
+	} finally {
+		deny.mock.restore();
+		syncBuiltinESMExports();
+	}
+	const replacement = f.open(key);
+	const history = writeHistory(workerDir(key, id, f.cwd));
+	replacement.close();
+	assert.ok(cleanupPreservedEphemeralWorkerDir(key, f.cwd));
+	assert.equal(fs.readFileSync(history, "utf8"), "history");
+	assert.ok(fs.existsSync(rosterLockDir(key, f.cwd)));
 });

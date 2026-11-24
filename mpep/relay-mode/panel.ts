@@ -21,16 +21,19 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 	type Component,
+	type KeyId,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
-import { t } from "../shared/i18n/index.ts";
+import { getLocale, t } from "../shared/i18n/index.ts";
 import { formatRelayRosterRow } from "./roster-format.ts";
 import type { RelayRosterRow } from "./roster-types.ts";
 
-type PanelKey =
+export type PanelKey =
 	| "tui.select.up"
 	| "tui.select.down"
+	| "tui.select.pageUp"
+	| "tui.select.pageDown"
 	| "tui.select.confirm"
 	| "tui.select.cancel";
 
@@ -38,6 +41,7 @@ export interface RelayModePanelOptions {
 	theme: Pick<Theme, "fg" | "bold">;
 	rows(): number;
 	matches?(data: string, action: PanelKey): boolean;
+	getKeys?(action: PanelKey): readonly KeyId[];
 	getSessionEnabled(): boolean;
 	getDefaultEnabled(): boolean;
 	isBusy(): boolean;
@@ -48,6 +52,19 @@ export interface RelayModePanelOptions {
 }
 
 const OPTION_COUNT = 3; // 0: current session, 1: long-term default, 2: done
+const DEFAULT_KEYS = {
+	"tui.select.up": Key.up,
+	"tui.select.down": Key.down,
+	"tui.select.pageUp": Key.pageUp,
+	"tui.select.pageDown": Key.pageDown,
+	"tui.select.confirm": Key.enter,
+	"tui.select.cancel": Key.escape,
+} satisfies Record<PanelKey, KeyId>;
+const SHORT_KEYS: Record<string, string> = { up: "↑", down: "↓", pageUp: "PgUp", pageDown: "PgDn", escape: "Esc" };
+
+function displayKey(key: KeyId): string {
+	return key.split("+").map((part) => SHORT_KEYS[part] ?? part.charAt(0).toUpperCase() + part.slice(1)).join("+");
+}
 
 export class RelayModePanel implements Component {
 	private selectedIndex = 0;
@@ -79,16 +96,7 @@ export class RelayModePanel implements Component {
 			try {
 				return getKeybindings().matches(data, action);
 			} catch {
-				switch (action) {
-					case "tui.select.up":
-						return matchesKey(data, Key.up);
-					case "tui.select.down":
-						return matchesKey(data, Key.down);
-					case "tui.select.confirm":
-						return matchesKey(data, Key.enter);
-					case "tui.select.cancel":
-						return matchesKey(data, Key.escape);
-				}
+				return matchesKey(data, DEFAULT_KEYS[action]);
 			}
 		};
 		// Dispatch configured host keybindings and dedicated close shortcuts
@@ -104,12 +112,14 @@ export class RelayModePanel implements Component {
 			this.selectedIndex = (this.selectedIndex + OPTION_COUNT - 1) % OPTION_COUNT;
 		} else if (matches("tui.select.down")) {
 			this.selectedIndex = (this.selectedIndex + 1) % OPTION_COUNT;
-		} else if (matches("tui.select.confirm") || matchesKey(data, Key.space) || data === "\n") {
+		} else if (matches("tui.select.confirm")) {
 			this.activate();
-		} else if (matchesKey(data, Key.pageUp)) {
+		} else if (matches("tui.select.pageUp")) {
 			this.scrollRoster(-this.rosterPage);
-		} else if (matchesKey(data, Key.pageDown)) {
+		} else if (matches("tui.select.pageDown")) {
 			this.scrollRoster(this.rosterPage);
+		} else if (matchesKey(data, Key.space) || data === "\n") {
+			this.activate();
 		} else if (matchesKey(data, Key.home)) {
 			this.selectedIndex = 0;
 		} else if (matchesKey(data, Key.end)) {
@@ -168,7 +178,10 @@ export class RelayModePanel implements Component {
 			maxLines - actionRows,
 			maxLines >= 12 ? 4 : maxLines >= 5 ? 2 : 1,
 		);
-		const controlBudget = maxLines - rosterReserve;
+		// If only the title and controls fit, reclaim the empty roster's
+		// spare line so the one-way warning can have its own row.
+		const emptyRosterSpare = roster?.length === 0 && rosterReserve > 1 && maxLines - rosterReserve === actionRows + 1;
+		const controlBudget = maxLines - rosterReserve + Number(emptyRosterSpare);
 		const framed = width >= 12 && actionRows === OPTION_COUNT && controlBudget >= 7;
 		const showTitle = framed || controlBudget > actionRows;
 		const innerWidth = Math.max(1, width - (framed ? 4 : 0));
@@ -382,7 +395,13 @@ export class RelayModePanel implements Component {
 		}
 
 		if (includeHint) {
-			lines.push(frame(theme.fg("dim", t("relay.panel.hint"))));
+			const keys = this.keyLabels();
+			const zh = getLocale() === "zh-CN";
+			const select = [keys.up, keys.down].filter(Boolean).join("/");
+			const confirm = [zh ? "单击" : "Click", keys.confirm].filter(Boolean).join("/");
+			const close = keys.cancel || displayKey(Key.alt("r"));
+			const hints = [select && `${select} ${zh ? "选择" : "select"}`, `${confirm} ${zh ? "确认" : "activate"}`, `${close} ${zh ? "关闭" : "close"}`];
+			lines.push(frame(theme.fg("dim", hints.filter(Boolean).join(" · "))));
 		}
 
 		if (roster !== undefined) {
@@ -419,10 +438,37 @@ export class RelayModePanel implements Component {
 		const title = t("relay.roster.title", { count: roster.length });
 		if (!this.rosterMaxOffset) return [theme.fg("accent", title), ...visible];
 		const position = `${this.rosterOffset + 1}–${this.rosterOffset + visible.length}/${body.length}`;
-		const hint = t("relay.roster.scrollHint");
-		const heading = `${title} · ${position} · ${hint}`;
+		const keys = this.keyLabels();
+		const zh = getLocale() === "zh-CN";
+		const scroll = [zh ? "滚轮" : "Wheel", keys.pageUp, keys.pageDown].filter(Boolean).join("/");
+		const heading = `${title} · ${position} · ${scroll} ${zh ? "滚动员工列表" : "scroll workers"}`;
 		const compact = `↕ ${position} ${title}`;
 		return [theme.fg("accent", visibleWidth(heading) <= width ? heading : compact), ...visible];
+	}
+
+	private keyLabels() {
+		const configured = (action: PanelKey): readonly KeyId[] => {
+			try {
+				return this.options.getKeys?.(action) ?? getKeybindings().getKeys(action);
+			} catch {
+				return [DEFAULT_KEYS[action]];
+			}
+		};
+		// Use the same precedence as handleInput. A shortcut claimed by a
+		// higher-priority action must not be advertised for two actions.
+		const claimed = new Set<KeyId>([Key.ctrl("c"), Key.alt("r")]);
+		const label = (action: PanelKey) => configured(action).filter((key) => {
+			if (claimed.has(key)) return false;
+			claimed.add(key);
+			return true;
+		}).map(displayKey).join("/");
+		const cancel = label("tui.select.cancel");
+		const up = label("tui.select.up");
+		const down = label("tui.select.down");
+		const confirm = label("tui.select.confirm");
+		const pageUp = label("tui.select.pageUp");
+		const pageDown = label("tui.select.pageDown");
+		return { cancel, up, down, confirm, pageUp, pageDown };
 	}
 
 	private scrollRoster(delta: number): boolean {

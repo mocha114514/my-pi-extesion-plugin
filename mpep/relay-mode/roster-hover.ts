@@ -1,31 +1,15 @@
-import { CustomEditor } from "@earendil-works/pi-coding-agent";
 import {
 	sliceByColumn,
 	stripTerminalSequences,
 	truncateToWidth,
 	visibleWidth,
-	type Component,
 	type OverlayHandle,
 	type TUI,
 } from "@earendil-works/pi-tui";
-import type { EditorAnchor } from "../shared/editor-border.ts";
 import { t } from "../shared/i18n/index.ts";
+import { findRelayEditorFrame, type LayoutBox, type Rect } from "./editor-layout.ts";
 import { formatRelayRosterRow, type RelayRosterTheme } from "./roster-format.ts";
 import type { RelayRosterRow } from "./roster-types.ts";
-
-interface Rect {
-	x: number;
-	y: number;
-	width: number;
-	height: number;
-}
-
-interface LayoutBox {
-	component: Component;
-	rect: Rect;
-	clip: Rect;
-	children: readonly LayoutBox[];
-}
 
 interface FullscreenInternals {
 	currentLayout?: { root: LayoutBox; width: number; height: number };
@@ -93,32 +77,22 @@ interface BadgeHit {
 	rows: number;
 }
 
-function findEditorBox(box: LayoutBox, anchor: EditorAnchor): LayoutBox | undefined {
-	if (box.component instanceof CustomEditor && box.rect.x === anchor.col &&
-		box.rect.y === anchor.row && box.rect.width === anchor.width) return box;
-	for (const child of box.children) {
-		const found = findEditorBox(child, anchor);
-		if (found) return found;
-	}
-	return undefined;
-}
-
 function locateBadge(tui: TUI, options: HoverOptions): BadgeHit | undefined {
 	const host = tui as unknown as FullscreenInternals;
 	const frame = host.currentLayout;
 	const { columns, rows } = tui.terminal;
 	if (!frame || frame.width !== columns || frame.height !== rows) return undefined;
-	const anchor = options.getAnchor();
-	const box = anchor && findEditorBox(frame.root, anchor);
-	if (!box) return undefined;
+	const editorFrame = findRelayEditorFrame(frame.root);
+	if (!editorFrame) return undefined;
 
-	const count = Reflect.get(box.component, "renderedVisibleLineCount");
+	const { editor, x, y, width, clip } = editorFrame;
+	const count = Reflect.get(editor, "renderedVisibleLineCount");
 	if (typeof count !== "number" || !Number.isInteger(count) || count < 0) return undefined;
-	const row = box.rect.y + count + 1; // content starts below the top border, before autocomplete
-	const end = box.rect.x + box.rect.width - 3; // trailing " ──" in the shared border
+	const row = y + count + 1; // content starts below the top border, before autocomplete
+	const end = x + width - 3; // trailing " ──" in the shared border
 	const start = end - visibleWidth(options.label);
-	if (row < box.clip.y || row >= box.clip.y + box.clip.height || row < 0 || row >= rows ||
-		start < box.clip.x || end > box.clip.x + box.clip.width || start < 1 || end + 3 > columns) return undefined;
+	if (row < clip.y || row >= clip.y + clip.height || row < 0 || row >= rows ||
+		start < clip.x || end > clip.x + clip.width || start < 1 || end + 3 > columns) return undefined;
 
 	// The shared border can yield to Pi's hidden-line marker (or not fit at all).
 	// Check exactly what was painted at that position, not a competing copy of
@@ -139,17 +113,16 @@ function containsCell(rect: Rect | undefined, x: number, y: number): boolean {
 
 interface HoverOptions {
 	label: string;
-	getAnchor(): EditorAnchor | undefined;
 	isActive(): boolean;
 	isPanelOpen(): boolean;
+	isCurrentRenderer?(): boolean;
 	readRoster(): readonly RelayRosterRow[];
 	theme(): RelayRosterTheme;
 }
 
 const MAX_HOVER_WIDTH = 58;
 
-export function createRelayRosterHover(reference: TUI, options: HoverOptions): { sync(): void; dispose(): void } | undefined {
-	const tui = reference.valueOf() as TUI;
+export function createRelayRosterHover(tui: TUI, options: HoverOptions): { sync(): void; dispose(redraw?: boolean): void } | undefined {
 	if (tui.mode !== "fullscreen") return undefined;
 	const host = tui as unknown as FullscreenInternals;
 	if (host.mouseEnabled === false) return undefined;
@@ -160,8 +133,9 @@ export function createRelayRosterHover(reference: TUI, options: HoverOptions): {
 	let shownAt: BadgeHit | undefined;
 	let scheduled = false;
 	let disposed = false;
-	const allowed = () => !disposed && options.isActive() && !options.isPanelOpen() && !host.isOverlayFocused?.();
-	const hide = () => {
+	const isCurrent = () => options.isCurrentRenderer?.() ?? true;
+	const allowed = () => !disposed && isCurrent() && options.isActive() && !options.isPanelOpen() && !host.isOverlayFocused?.();
+	const hide = (repaint: boolean) => {
 		const painted = previewRendered;
 		preview?.hide();
 		preview = undefined;
@@ -171,21 +145,21 @@ export function createRelayRosterHover(reference: TUI, options: HoverOptions): {
 		// On Pi, even a removed nonCapturing overlay remains in the last mouse
 		// hit-test frame. Repaint before forwarding input so a click/scroll over
 		// the former preview reaches the component beneath it in the same event.
-		if (painted) tui.renderNow();
+		if (painted && repaint && isCurrent()) tui.renderNow();
 	};
 
 	const detach = observeInput(tui, (data) => {
 		const motion = /^\x1b\[<35;(\d+);(\d+)M$/.exec(data);
 		const hit = motion && allowed() ? locateBadge(tui, options) : undefined;
 		if (!motion || !hit || hit.row < 1) {
-			hide();
+			hide(true);
 			return;
 		}
 		const x = Number(motion[1]) - 1;
 		const y = Number(motion[2]) - 1;
 		const onBadge = y === hit.row && x >= hit.start && x < hit.end;
 		if (shownAt && sameHit(shownAt, hit) && (onBadge || containsCell(previewBounds, x, y))) return;
-		hide();
+		hide(true);
 		if (!onBadge) return;
 
 		const width = Math.min(MAX_HOVER_WIDTH, hit.end);
@@ -234,13 +208,13 @@ export function createRelayRosterHover(reference: TUI, options: HoverOptions): {
 				scheduled = false;
 				if (!shownAt) return;
 				const hit = allowed() && locateBadge(tui, options);
-				if (!hit || !sameHit(shownAt, hit)) hide();
+				if (!hit || !sameHit(shownAt, hit)) hide(true);
 			});
 		},
-		dispose() {
+		dispose(redraw = true) {
 			disposed = true;
 			detach();
-			hide();
+			hide(redraw);
 		},
 	};
 }

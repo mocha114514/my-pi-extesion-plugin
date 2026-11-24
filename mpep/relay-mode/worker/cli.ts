@@ -10,10 +10,11 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isPluginEnabled } from "../../manager/preferences.ts";
 import { getPiInvocation } from "../rpc-client.ts";
+import { resolveLaunchSettings } from "./launch-settings.ts";
+export { splitThinkingSuffix } from "./launch-settings.ts";
 import {
 	isSamePath,
 	normalizeWindowsShellPath,
-	THINKING_SUFFIXES,
 	type ModelDescriptor,
 } from "./types.ts";
 
@@ -98,72 +99,6 @@ export function detectPiRuntimeCapabilities(): PiRuntimeCapabilities {
 	}
 }
 
-export function splitThinkingSuffix(spec: string): { base: string; suffix?: string } {
-	const idx = spec.lastIndexOf(":");
-	if (idx === -1) return { base: spec.trim() };
-	const suffix = spec.slice(idx + 1).trim();
-	if (THINKING_SUFFIXES.has(suffix)) {
-		return { base: spec.slice(0, idx).trim(), suffix };
-	}
-	return { base: spec.trim() };
-}
-
-/**
- * Resolve `spec` strictly to an exact catalog entry (`provider/id` or unique `id`)
- * and format `modelArg` as `<provider>/<id>[:thinking]` so BOTH Pi 0.85.1
- * (which strips `<provider>/` once when `--provider` is also passed) and Pi 1.5.2
- * resolve the exact model even when `id` itself contains `/` (e.g. `openrouter/free`).
- */
-function resolveExactCatalogTarget(
-	spec: string,
-	explicitProvider: string | undefined,
-	availableModels: readonly ModelDescriptor[],
-): { provider: string; modelArg: string } | undefined {
-	const trimmed = spec.trim();
-	if (!trimmed || availableModels.length === 0) return undefined;
-	const { base, suffix } = splitThinkingSuffix(trimmed);
-	if (!base) return undefined;
-	const baseLower = base.toLowerCase();
-	const formatPinned = (m: ModelDescriptor) => `${m.provider}/${m.id}${suffix ? `:${suffix}` : ""}`;
-
-	if (explicitProvider) {
-		const provLower = explicitProvider.trim().toLowerCase();
-		const scoped = availableModels.filter((m) => m.provider.toLowerCase() === provLower);
-		const exact = scoped.find(
-			(m) => m.id.toLowerCase() === baseLower || `${m.provider}/${m.id}`.toLowerCase() === baseLower,
-		);
-		return exact ? { provider: exact.provider, modelArg: formatPinned(exact) } : undefined;
-	}
-
-	const fullMatches = availableModels.filter((m) => `${m.provider}/${m.id}`.toLowerCase() === baseLower);
-	const exactIdMatches = availableModels.filter((m) => m.id.toLowerCase() === baseLower);
-	if (fullMatches.length === 1 && fullMatches[0]) {
-		// Mirror Pi 0.85.1 auth-aware slash-ID resolution: if `provider/id` matches an
-		// unauthenticated provider while `exactIdMatches` has a single authenticated
-		// match (e.g. OpenRouter's `xiaomi/mimo-v2.5-pro`), Pi selects the latter.
-		if (fullMatches[0].authenticated === false) {
-			const authRawMatches = exactIdMatches.filter(
-				(m) => m.authenticated === true && `${m.provider}/${m.id}`.toLowerCase() !== baseLower,
-			);
-			if (authRawMatches.length === 1 && authRawMatches[0]) {
-				return { provider: authRawMatches[0].provider, modelArg: formatPinned(authRawMatches[0]) };
-			}
-		}
-		return { provider: fullMatches[0].provider, modelArg: formatPinned(fullMatches[0]) };
-	}
-
-	if (exactIdMatches.length === 1 && exactIdMatches[0]) {
-		return { provider: exactIdMatches[0].provider, modelArg: formatPinned(exactIdMatches[0]) };
-	}
-	if (exactIdMatches.length > 1) {
-		const authMatches = exactIdMatches.filter((m) => m.authenticated === true);
-		if (authMatches.length === 1 && authMatches[0]) {
-			return { provider: authMatches[0].provider, modelArg: formatPinned(authMatches[0]) };
-		}
-	}
-	return undefined;
-}
-
 function isCliLocalResourcePath(value: string, supportsBuiltinPrefix: boolean): boolean {
 	// Mirror Pi's `isLocalPath` (`utils/paths.ts`, case-sensitive scheme prefixes).
 	const trimmed = value.trim();
@@ -233,8 +168,6 @@ export function buildInheritedCliArgs(
 	const extensions: string[] = [];
 	let apiKey: string | undefined;
 	let cliProvider: string | undefined;
-	let cliModelArg: string | undefined;
-	let cliModelsArg: string[] | undefined;
 
 	const BUILTIN_NO_ARG_FLAGS = new Set([
 		"--help",
@@ -341,14 +274,10 @@ export function buildInheritedCliArgs(
 		} else if (arg === "--provider" && i + 1 < argv.length) {
 			const value = argv[++i];
 			if (value) cliProvider = value;
-		} else if (arg === "--model" && i + 1 < argv.length) {
-			const value = argv[++i];
-			if (value) cliModelArg = value;
-		} else if (arg === "--models" && i + 1 < argv.length) {
-			const value = argv[++i];
-			if (value) {
-				cliModelsArg = value.split(",").map((s) => s.trim()).filter(Boolean);
-			}
+		} else if ((arg === "--model" || arg === "--models") && i + 1 < argv.length) {
+			// Foreground selection is already resolved in the slot snapshot. Its
+			// cycling allowlist belongs to the UI, not to independent workers.
+			i++;
 		} else if (arg === "--print" || arg === "-p" || arg === "--list-models") {
 			const next = argv[i + 1];
 			if (next !== undefined && !next.startsWith("@") && (!next.startsWith("-") || next.startsWith("---"))) {
@@ -419,37 +348,21 @@ export function buildInheritedCliArgs(
 		args.push("-e", rmEntry);
 	}
 
-	let modelPinnedByArgs = false;
+	// A structured slot target is already resolved. Never split its ID or try
+	// another provider when its credential is absent or rejected.
+	const { provider, modelId } = resolveLaunchSettings({ model: configModel }, {
+		provider: inheritProvider,
+		modelId: inheritModelId,
+	}, availableModels);
+	const modelPinnedByArgs = Boolean(provider && modelId);
 	let apiKeyCandidate: { provider: string; apiKey: string } | undefined;
-
-	// Resolve the worker's exact target provider/model from catalog entries, or
-	// preserve the foreground's already-resolved noncatalog provider/id when
-	// inheriting `ctx.model` (never guessing fuzzy relay-mode.md strings).
-	const workerTarget = configModel
-		? resolveExactCatalogTarget(configModel, undefined, availableModels)
-		: inheritProvider && inheritModelId
-			? (resolveExactCatalogTarget(`${inheritProvider}/${inheritModelId}`, inheritProvider, availableModels) ?? {
-				provider: inheritProvider,
-				modelArg: `${inheritProvider}/${inheritModelId}`,
-			})
-			: undefined;
-
-	if (apiKey && workerTarget) {
-		// Respect explicit `--provider`, and let runtime credential verification
-		// (`getProviderAuthStatus(provider).source === "runtime"`) confirm whether Pi
-		// actually bound `--api-key` to this provider (supporting CLI flags,
-		// settings.enabledModels, and default model selection alike).
-		const cliProviderOk = !cliProvider || cliProvider.toLowerCase() === workerTarget.provider.toLowerCase();
-
-		if (cliProviderOk) {
-			apiKeyCandidate = { provider: workerTarget.provider, apiKey };
-			if (
-				verifiedApiKeyProvider &&
-				verifiedApiKeyProvider.toLowerCase() === workerTarget.provider.toLowerCase()
-			) {
-				args.push("--api-key", apiKey, "--provider", workerTarget.provider, "--model", workerTarget.modelArg);
-				modelPinnedByArgs = true;
-			}
+	if (provider && modelId) {
+		// Both supported Pi resolvers accept the qualified argument together
+		// with --provider, including IDs that themselves start with a provider prefix.
+		args.push("--provider", provider, "--model", `${provider}/${modelId}`);
+		if (apiKey && (!cliProvider || cliProvider.toLowerCase() === provider.toLowerCase())) {
+			apiKeyCandidate = { provider, apiKey };
+			if (verifiedApiKeyProvider === provider) args.push("--api-key", apiKey);
 		}
 	}
 

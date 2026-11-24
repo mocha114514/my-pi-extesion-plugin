@@ -1,143 +1,91 @@
-import { createHash } from "node:crypto";
-import { accessSync, constants, statSync } from "node:fs";
-import { createRequire } from "node:module";
-import { homedir } from "node:os";
+import { ChildProcess } from "node:child_process";
+import { readFileSync } from "node:fs";
 import * as path from "node:path";
-import { getAgentDir, getPackageDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { fileURLToPath } from "node:url";
 
-export interface ChildCommand {
-	line: string;
-	/** POSIX ps flattens argument boundaries; require independent argv evidence there. */
-	argv?: readonly string[];
-}
-export type McpSpec = (child: ChildCommand) => boolean;
-
-interface Server {
-	name: string;
-	config: { command?: string; url?: string; args?: string[]; env?: Record<string, string>; cwd?: string; enabled?: boolean };
+interface McpObserver {
+	managed: Map<number, ChildProcess>;
+	installedFor?: string;
 }
 
-function expandHome(value: string): string {
-	if (value === "~") return homedir();
-	return value.startsWith("~/") || (process.platform === "win32" && value.startsWith("~\\"))
-		? path.join(homedir(), value.slice(2)) : value;
-}
+// Keep the single spawn wrapper and already-proven children across module reload.
+const observerKey = Symbol.for("mpep.relay.release.mcp-observer.v1");
+const carrier = process as NodeJS.Process & { [observerKey]?: McpObserver };
+const observer = carrier[observerKey] ??= { managed: new Map<number, ChildProcess>() };
 
-/** Windows/libuv serialization for normal (non-verbatim) spawn arguments. */
-function quoteArg(value: string): string {
-	if (value && !/[ \t"]/.test(value)) return value;
-	return `"${value.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, '$&$&')}"`;
-}
+type Source = "transport" | "connection" | "owner";
 
-interface WindowsLaunch {
-	command: string;
-	args: string[];
-	file?: string;
-	options: { windowsVerbatimArguments?: boolean };
-}
-type ParseLaunch = (cmd: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv }) => WindowsLaunch;
-
-function windowsSpec(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, parse: ParseLaunch): McpSpec | undefined {
-	// Use Pi's own cross-spawn to reproduce shim quoting (including double escaping), not a shell tokenizer.
-	const parsed = parse(command, args, { cwd, env });
-	if (!parsed.file) return undefined;
-	const norm = (value: string) => path.win32.normalize(value).toLowerCase();
-	const verbatim = parsed.options.windowsVerbatimArguments === true;
-	const programs = new Set([norm(parsed.command)]);
-	if (!verbatim && parsed.command === command) {
-		programs.add(norm(parsed.file));
-		if (path.win32.basename(command) === command) programs.add(norm(path.win32.basename(parsed.file)));
-	}
-	const tail = parsed.args.map(arg => verbatim ? arg : quoteArg(arg)).join(" ");
-	const systemCmd = process.env.SystemRoot && path.win32.join(process.env.SystemRoot, "System32", "cmd.exe");
-	const batch = verbatim && systemCmd && norm(parsed.command) === norm(systemCmd) && /\.(cmd|bat)$/i.test(parsed.file);
-	if (batch) {
-		programs.add("cmd");
-		programs.add("cmd.exe");
-	}
-	// A plain cmd /c launch has no cross-spawn escaping. Only recognize this alternate form
-	// for an exact resolved batch file and literal tokens; never reinterpret shell operators.
-	const simpleBatch = batch && [parsed.file, ...args].every(token => /^[\w./\\:@+=,-]+$/.test(token));
-	const batchPath = norm(parsed.file);
-	return ({ line }) => {
-		const match = /^(?:"([^"\r\n]+)"|([^\s"]+))(?: (.*))?$/s.exec(line);
-		if (!match || !programs.has(norm(match[1] ?? match[2]!))) return false;
-		const actual = match[3] ?? "";
-		if (actual === tail) return true;
-		const simple = simpleBatch && /^\/c ([^\s"]+)(?: (.*))?$/i.exec(actual);
-		return !!simple && norm(simple[1]!) === batchPath && (simple[2] ?? "") === args.join(" ");
+/** Accept only the built-in Pi lifecycle, never a configured command-line look-alike. */
+function mcpSources(root: string) {
+	const cached = new Map<string, Set<Source>>();
+	return (source: string | null): Set<Source> => {
+		if (!source) return new Set();
+		let kind = cached.get(source);
+		if (kind) return kind;
+		kind = new Set();
+		try {
+			const file = source.startsWith("file:") ? fileURLToPath(source) : source;
+			const relative = path.relative(root, file).split(path.sep).join("/");
+			if (relative === "dist/extensions/mcp/index.js") kind.add("owner");
+			if (relative === "dist/extensions/mcp/runtime.js") kind.add("connection");
+			// Pi's packaged CLI code-splits its built-in extension, connection and
+			// transport. Each trusted package chunk must identify its implementation;
+			// chunk names change across builds, so they're not a contract.
+			if (/^dist\/bundle\/chunks\/chunk-[\w-]+\.js$/.test(relative)) {
+				const code = readFileSync(file, "utf8");
+				if (code.includes("MCP stdio transport already started")) kind.add("transport");
+				if (code.includes("connectOnce()") && code.includes("createDefaultTransport")) kind.add("connection");
+				if (code.includes("MCP servers need attention") && code.includes("startConnection")) kind.add("owner");
+			}
+			if (/[/\\]@earendil-works[/\\]pi-mcp[/\\]dist[/\\](?:transports[/\\])?stdio\.js$/.test(file)) {
+				kind.add("transport");
+			}
+		} catch { /* Unsupported source: never grant an exemption. */ }
+		cached.set(source, kind);
+		return kind;
 	};
 }
 
-function posixSpec(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): McpSpec | undefined {
-	const candidates = command.includes("/") ? [path.resolve(cwd, command)]
-		: (env.PATH ?? "/usr/bin:/bin").split(":").map(dir => path.resolve(cwd, dir, command));
-	const executable = candidates.find(file => {
-		try { accessSync(file, constants.X_OK); return statSync(file).isFile(); } catch { return false; }
-	});
-	if (!executable) return undefined;
-	return ({ argv, line }) => !!argv && argv.length === args.length + 1 &&
-		(argv[0] === command || argv[0] === executable) && args.every((arg, i) => argv[i + 1] === arg) &&
-		line === argv.join(" ");
-}
-
-const namespace = (server: Server) => server.name.replaceAll("-", "_");
-const hostModule = () => createRequire(path.join(getPackageDir(), "package.json"));
-
-function fileServers(ctx: ExtensionContext): Server[] {
-	// This loader is internal to Pi. An incompatible host grants no exemptions.
-	const { loadMcpConfig } = hostModule()("./dist/extensions/mcp/config.js");
-	const result = loadMcpConfig({ agentDir: getAgentDir(), cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() });
-	if (result.errors.length) throw new Error("MCP configuration unavailable");
-	return result.servers;
-}
-
-function launchKey({ config }: Server): string {
-	return createHash("sha256").update(JSON.stringify([config.command, config.args, config.cwd, config.env])).digest("hex");
-}
-
-/** Pi reads files at session_start, not when an unrelated edit lands on disk. Keep no raw credentials here. */
-export function snapshotMcpFiles(ctx: ExtensionContext): ReadonlyMap<string, string> | undefined {
-	try {
-		return new Map(fileServers(ctx).map(server => [namespace(server), launchKey(server)]));
-	} catch {
-		return undefined;
-	}
-}
-
-/** Only grant slots from the running host's built-in MCP configuration. Never log specs or config errors. */
-export function configuredMcpSpecs(
-	pi: ExtensionAPI, ctx: ExtensionContext, initial: ReadonlyMap<string, string> | undefined,
-): McpSpec[] {
-	try {
-		const registry = pi as ExtensionAPI & { getMcpServers?(): Server[] };
-		if (!initial || !registry.getMcpServers || !pi.getCommands().some(cmd => cmd.sourceInfo.path === "builtin:mcp")) return [];
-		const host = hostModule();
-		const current = fileServers(ctx);
-		const servers = [
-			...current.filter(s => initial.get(namespace(s)) === launchKey(s)),
-			...registry.getMcpServers().filter(s => !initial.has(namespace(s))),
-		];
-		const specs: McpSpec[] = [];
-		const { resolveConfigValueOrThrow } = host("./dist/core/resolve-config-value.js");
-		for (const { config } of servers) {
-			if (!config.command || config.url !== undefined || config.enabled === false) continue;
-			const env = { ...process.env };
-			// Pi expands environment templates in env only; command and args expand only a leading tilde.
-			// Never re-execute a shell-backed credential lookup during release.
-			const entries = Object.entries(config.env ?? {});
-			if (entries.some(([, value]) => value.startsWith("!"))) continue;
-			for (const [key, value] of entries) env[key] = resolveConfigValueOrThrow(value, "MCP environment");
-			const cmd = expandHome(config.command);
-			const args = (config.args ?? []).map(expandHome);
-			const cwd = path.resolve(ctx.cwd, expandHome(config.cwd ?? "."));
-			const spec = process.platform === "win32"
-				? windowsSpec(cmd, args, cwd, env, host("cross-spawn")._parse)
-				: posixSpec(cmd, args, cwd, env);
-			if (spec) specs.push(spec);
+export function installMcpOwnership(root: string): (pid: number) => boolean {
+	if (!observer.installedFor) {
+		const sources = mcpSources(root);
+		// Node's native spawn entry is shared by bundled and unbundled cross-spawn.
+		// Retain the resulting ChildProcess, not argv or configuration; this works
+		// even when the OS rewrites a script's argv to name its shebang interpreter.
+		const proto = ChildProcess.prototype as ChildProcess & { spawn(options: unknown): unknown };
+		const spawn = proto.spawn;
+		if (typeof spawn !== "function") return () => false;
+		function observe(this: ChildProcess, options: unknown) {
+			const result = spawn.call(this, options);
+			const pid = this.pid;
+			if (!pid) return result;
+			try {
+				const error = {} as { stack?: NodeJS.CallSite[] };
+				const prepare = Error.prepareStackTrace;
+				const limit = Error.stackTraceLimit;
+				let frames: NodeJS.CallSite[] | undefined;
+				try {
+					Error.prepareStackTrace = (_error, stack) => stack;
+					Error.stackTraceLimit = 24;
+					Error.captureStackTrace(error, observe);
+					frames = error.stack;
+				} finally {
+					Error.prepareStackTrace = prepare;
+					Error.stackTraceLimit = limit;
+				}
+				const transport = frames?.findIndex(frame => frame.getMethodName() === "start" && sources(frame.getFileName()).has("transport")) ?? -1;
+				const connection = frames?.findIndex(frame => frame.getMethodName() === "connectOnce" && sources(frame.getFileName()).has("connection")) ?? -1;
+				if (transport < 0 || connection <= transport || !frames?.slice(connection + 1).some(frame => sources(frame.getFileName()).has("owner"))) return result;
+				observer.managed.set(pid, this);
+				this.once("exit", () => { if (observer.managed.get(pid) === this) observer.managed.delete(pid); });
+			} catch { /* Process still started, but its ownership was not proved. */ }
+			return result;
 		}
-		return specs;
-	} catch {
-		return [];
+		proto.spawn = observe;
+		observer.installedFor = root;
 	}
+	return pid => {
+		const child = observer.installedFor === root ? observer.managed.get(pid) : undefined;
+		return child?.pid === pid && child.exitCode === null && child.signalCode === null;
+	};
 }

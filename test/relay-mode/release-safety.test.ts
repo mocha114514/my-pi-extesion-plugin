@@ -9,30 +9,40 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { RelayConfig } from "../../mpep/relay-mode/config.ts";
 import { RelayRosterStore } from "../../mpep/relay-mode/roster-store.ts";
 import { RelayRoster } from "../../mpep/relay-mode/roster.ts";
+import type { RelayRpcClient } from "../../mpep/relay-mode/rpc-client.ts";
 import { registerRelayTools } from "../../mpep/relay-mode/tools.ts";
 import { RelayLifecycleLock } from "../../mpep/relay-mode/worker/locks.ts";
+import { RELEASE_IDENTITY_FENCE } from "../../mpep/relay-mode/worker/release-guard.ts";
 import { RelayWorkerManager } from "../../mpep/relay-mode/worker/manager.ts";
 import { META_FILE, WORKER_LEASE_DIR } from "../../mpep/relay-mode/worker/types.ts";
 
 // Simulate Pi's transport and command context, but run the actual release guard
 // in its own process so the child-process check sees real OS processes.
 const guard = new URL("../../mpep/relay-mode/worker/release-guard.ts", import.meta.url).href;
+const childProbe = new URL("../../mpep/relay-mode/worker/release-children.ts", import.meta.url).href;
 const worker = `
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createInterface } from "node:readline";
-import { registerWorkerReleaseGuard, RELEASE_COMMAND } from ${JSON.stringify(guard)};
+import { setTimeout as delay } from "node:timers/promises";
+import { childStatus } from ${JSON.stringify(childProbe)};
+import { registerWorkerReleaseGuard, RELEASE_COMMAND, RELEASE_CAPABILITY } from ${JSON.stringify(guard)};
 const arg = name => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : undefined;
 const dir = arg("--session-dir");
 const saved = arg("--session");
-const id = saved ? JSON.parse(fs.readFileSync(saved, "utf8").split("\\n")[0]).id : arg("--session-id");
-const file = saved ?? path.join(dir, id + ".jsonl");
-const header = { type: "session", version: 3, id, cwd: process.cwd(), timestamp: "2026-11-20T00:00:00.000Z" };
-const entries = saved ? fs.readFileSync(saved, "utf8").trim().split("\\n").slice(1).map(JSON.parse) : [
+let id = saved ? JSON.parse(fs.readFileSync(saved, "utf8").split("\\n")[0]).id : arg("--session-id");
+let file = saved ?? path.join(dir, id + ".jsonl");
+let header = { type: "session", version: 3, id, cwd: process.cwd(), timestamp: "2026-11-20T00:00:00.000Z" };
+const defaults = [
 	{ type: "model_change", id: "model", parentId: null, provider: "fixture", modelId: "worker" },
 	{ type: "thinking_level_change", id: "thinking", parentId: "model", thinkingLevel: "low" },
 ];
+let entries = saved ? fs.readFileSync(saved, "utf8").trim().split("\\n").slice(1).map(JSON.parse) : defaults;
+if (saved && !entries.length && !fs.existsSync(path.join(dir, "no-entries"))) {
+	entries = defaults;
+	fs.appendFileSync(saved, defaults.map(entry => JSON.stringify(entry)).join("\\n") + "\\n");
+}
 const inside = name => path.join(dir, name);
 const has = name => fs.existsSync(inside(name));
 const put = (name, value = "") => fs.writeFileSync(inside(name), value);
@@ -42,13 +52,16 @@ let child;
 let shutdown;
 const handlers = new Map();
 const commands = new Map();
-registerWorkerReleaseGuard({ on: (name, cb) => handlers.set(name, cb), registerCommand: (name, command) => commands.set(name, command.handler) });
+registerWorkerReleaseGuard({ on: (name, cb) => handlers.set(name, cb), registerCommand: (name, command) => commands.set(name, command.handler) }, {
+	pendingNextTurn: () => has("next-turn-unknown") ? undefined : has("next-turn"),
+	ownsMcpChild: () => false,
+});
 const ctx = {
 	isIdle: () => true, hasPendingMessages: () => has("work-after-sample"),
 	sessionManager: {
 		getSessionDir: () => dir, getSessionId: () => id, getSessionFile: () => file,
-		getHeader: () => header, getEntries: () => entries,
-		getLeafId: () => has("uncheckpointable") ? null : (entries.at(-1)?.id ?? null),
+		getHeader: () => header, getEntries: () => has("no-entries") ? [] : entries,
+		getLeafId: () => has("no-entries") || has("leaf-root") ? null : has("leaf-first") ? entries[0]?.id : (entries.at(-1)?.id ?? null),
 	},
 	ui: { notify: message => send({ type: "extension_ui_request", id: "notify-" + (++seq), method: "notify", message }) },
 	shutdown: () => {
@@ -59,35 +72,68 @@ const ctx = {
 createInterface({ input: process.stdin }).on("line", async line => {
 	const req = JSON.parse(line);
 	if (!req.id) return;
-	const reply = (data, success = true) => send({ type: "response", id: req.id, success, data });
+	const reply = (data, success = true) => send({ type: "response", id: req.id, command: req.type, success, data });
 	if (req.type === "get_state") {
-		const override = has("state.json") ? JSON.parse(fs.readFileSync(inside("state.json"), "utf8")) : {};
+		if (has("crash-without-release")) return process.exit(7);
+		const override = has("state.json") && !(has("refresh-actual") && has("commit-seen"))
+			? JSON.parse(fs.readFileSync(inside("state.json"), "utf8")) : {};
 		return reply({ sessionId: id, sessionFile: file, isStreaming: false, isCompacting: false, pendingMessageCount: 0, ...override });
 	}
-	if (req.type === "get_commands") return reply({ commands: has("hide-guard") ? [] : [{ name: RELEASE_COMMAND, source: "extension" }] });
+	if (req.type === "get_commands") {
+		if (has("compact-end-in-preflight")) send({ type: "compaction_end" });
+		put("commands-seen");
+		if (has("hold-commands")) return setTimeout(() => reply({ commands: [] }), 150);
+		return reply({ commands: has("hide-guard") ? [] : [{ name: RELEASE_COMMAND, source: "extension", description: RELEASE_CAPABILITY }] });
+	}
+	if (req.type === "get_session_stats" && has("slow-stats")) {
+		fs.appendFileSync(inside("stats-start"), "request\\n");
+		return setTimeout(() => { put("stats-end"); reply({}); }, 250);
+	}
 	if (req.type === "get_messages") return reply({ messages: entries });
 	if (req.type === "abort") return reply({});
+	if (req.type === "prompt" && req.message.startsWith("/fixture-lazy ")) {
+		id = req.message.split(" ")[1];
+		file = path.join(dir, id + ".jsonl");
+		header = { ...header, id };
+		entries = defaults;
+		return reply({ disposition: "handled" });
+	}
+	if (req.type === "prompt" && req.message === "/fixture-stop-resident") {
+		const prior = child;
+		child = undefined;
+		const closed = new Promise(resolve => prior.once("close", resolve));
+		prior.stdin.end();
+		await closed;
+		// OS process-list notifications can lag behind the child's close event.
+		for (let i = 0; i < 8; i++) {
+			if (childStatus(() => false) === "clear") return reply({ drained: true });
+			await delay(50);
+		}
+		return reply({ drained: false });
+	}
+	if (req.type === "prompt" && req.message === "/hold-remote") {
+		put("remote-seen");
+		return setTimeout(() => reply({}), 350);
+	}
 	if (req.type !== "prompt" || !req.message.startsWith("/" + RELEASE_COMMAND + " ")) return reply({});
 	put("commit-seen");
+	if (has("slow-stats") && !has("stats-end")) return reply({}, false);
 	put("meta-at-commit", fs.readFileSync(inside(${JSON.stringify(META_FILE)}), "utf8"));
+	if (has(${JSON.stringify(RELEASE_IDENTITY_FENCE)})) put("fence-at-commit");
 	if (has("uncertain")) {
 		setInterval(() => { if (has("crash-now")) process.exit(7); }, 20).unref();
 		return reply({}, false); // Cannot confirm whether the requested shutdown started.
 	}
 	if (has("resident-child") && !child) {
-		child = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"], detached: true });
+		child = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+			stdio: ["pipe", "ignore", "ignore"], detached: process.platform !== "win32", windowsHide: true,
+		});
 		put("resident-pid", String(child.pid));
-	}
-	if (!has("resident-child") && child) {
-		const prior = child;
-		child = undefined;
-		const exited = new Promise(resolve => prior.once("exit", resolve));
-		prior.stdin.end();
-		await exited;
 	}
 	await commands.get(RELEASE_COMMAND)(req.message.slice(RELEASE_COMMAND.length + 2), ctx);
 	reply({});
 	if (shutdown) {
+		if (has("damage-at-quit")) fs.appendFileSync(file, "{broken}\\n");
 		handlers.get("session_shutdown")({ reason: "quit" }, ctx);
 		process.stdout.write("", () => process.exit(0));
 	}
@@ -136,6 +182,7 @@ function fixture(t: TestContext) {
 }
 
 const file = (manager: RelayWorkerManager, name: string) => path.join(manager.dir, name);
+const clientOf = (manager: RelayWorkerManager) => (manager as unknown as { client: RelayRpcClient }).client;
 const exists = (manager: RelayWorkerManager, name: string) => fs.existsSync(file(manager, name));
 const read = (manager: RelayWorkerManager, name: string) => fs.readFileSync(file(manager, name), "utf8");
 
@@ -148,7 +195,8 @@ test("worker checks late pending work and a live resident child before publishin
 	const f = fixture(t);
 	const manager = f.make(f.store.allocate());
 	await manager.startReady();
-	const id = manager.getSnapshot().sessionId;
+	const id = randomUUID();
+	await manager.sendInstruction(`/fixture-lazy ${id}`, "prompt");
 	const transcript = id + ".jsonl";
 	assert.equal(exists(manager, transcript), false);
 
@@ -159,14 +207,22 @@ test("worker checks late pending work and a live resident child before publishin
 	await assert.rejects(manager.releaseIdle(), /live child processes.*resident subagents/);
 	assert.doesNotThrow(() => process.kill(Number(read(manager, "resident-pid")), 0));
 	assert.equal(exists(manager, transcript), false);
+	assert.equal(JSON.parse(read(manager, META_FILE)).sessionFile, undefined, "a refusal must never pin a lazy filename");
 	assert.equal(exists(manager, "stdin-eof"), false);
 	assert.equal(manager.getSnapshot().shutdownUncertain, undefined);
 	f.clear(manager, "resident-child");
+	assert.deepEqual(await clientOf(manager).prompt("/fixture-stop-resident", undefined, undefined, 15_000), { drained: true });
 
-	f.mark(manager, "uncheckpointable");
-	await assert.rejects(manager.releaseIdle(), /could not save a checkpoint/);
+	f.mark(manager, "next-turn");
+	await assert.rejects(manager.releaseIdle(), /pending extension messages for the next turn/);
+	f.clear(manager, "next-turn");
+	f.mark(manager, "next-turn-unknown");
+	await assert.rejects(manager.releaseIdle(), /could not verify whether extension messages/);
+	f.clear(manager, "next-turn-unknown");
+	f.mark(manager, "leaf-root");
+	await assert.rejects(manager.releaseIdle(), /active session leaf would not be restored/);
 	assert.equal(exists(manager, transcript), false);
-	f.clear(manager, "uncheckpointable");
+	f.clear(manager, "leaf-root");
 	f.mark(manager, "shutdown-fails");
 	await assert.rejects(manager.releaseIdle(), /could not initiate graceful shutdown/);
 	assert.equal(exists(manager, transcript), false, "failed shutdown must not leave a file Pi still considers unflushed");
@@ -181,6 +237,33 @@ test("worker checks late pending work and a live resident child before publishin
 	await resumed.startReady();
 	assert.equal(resumed.getSnapshot().sessionId, id);
 	assert.deepEqual(await resumed.fetchMessages(), checkpoint.slice(1));
+	for (const marker of ["leaf-first", "leaf-root"]) {
+		f.mark(resumed, marker);
+		await assert.rejects(resumed.releaseIdle(), /active session leaf would not be restored/);
+		f.clear(resumed, marker);
+		assert.equal(resumed.hasLiveProcess(), true);
+	}
+	// The live in-memory tip is now correct, but a different persisted tip
+	// would still make Pi reopen the wrong branch.
+	const clean = read(resumed, transcript);
+	f.mark(resumed, transcript, clean + JSON.stringify({ type: "custom", id: "other-branch", parentId: "model" }) + "\n");
+	await assert.rejects(resumed.releaseIdle(), /active session leaf would not be restored/);
+	f.mark(resumed, transcript, clean);
+	await resumed.releaseIdle();
+});
+
+test("release accepts null when both lazy and saved sessions really have no leaf", async t => {
+	const f = fixture(t);
+	const worker = f.make(f.store.allocate());
+	await worker.startReady();
+	await worker.sendInstruction(`/fixture-lazy ${randomUUID()}`, "prompt");
+	f.mark(worker, "no-entries");
+	await worker.releaseIdle();
+	const transcript = worker.getSnapshot().sessionId + ".jsonl";
+	assert.equal(read(worker, transcript).trim().split("\n").length, 1);
+	const resumed = f.make(worker.workerId);
+	await resumed.startReady();
+	await resumed.releaseIdle();
 });
 
 test("release validates an in-slot archive, persists both identity parts, and refuses unknown capability or write failure", async t => {
@@ -216,6 +299,78 @@ test("release validates an in-slot archive, persists both identity parts, and re
 	assert.equal(meta.sessionId, drift);
 	assert.equal(meta.sessionFile, file(manager, transcript));
 	assert.equal(manager.hasLiveProcess(), true);
+	assert.equal(manager.getSnapshot().sessionId, id);
+	await assert.rejects(manager.control("restart"), /refusing to reopen an unverified archive/);
+
+	f.clear(manager, "commit-seen");
+	f.mark(manager, "refresh-actual");
+	await assert.rejects(manager.releaseIdle(), /session changed/);
+	const reconciled = JSON.parse(read(manager, META_FILE));
+	assert.equal(reconciled.sessionId, id);
+	assert.equal(reconciled.sessionFile, file(manager, id + ".jsonl"));
+	await manager.releaseIdle();
+});
+
+test("cancelled preflight and locally cancelled remote work do not dispatch release", async t => {
+	const f = fixture(t);
+	const manager = f.make(f.store.allocate());
+	await manager.startReady();
+	const { client } = manager as unknown as { client: RelayRpcClient };
+	const signal = new AbortController();
+	f.mark(manager, "hold-commands");
+	const release = manager.releaseIdle(signal.signal);
+	await eventually(() => exists(manager, "commands-seen"));
+	signal.abort();
+	await assert.rejects(release, /aborted/i);
+	assert.equal(exists(manager, "commit-seen"), false);
+	f.clear(manager, "hold-commands");
+
+	const cancellation = new AbortController();
+	const prompt = client.prompt("/hold-remote", undefined, cancellation.signal);
+	await eventually(() => exists(manager, "remote-seen"));
+	cancellation.abort();
+	await assert.rejects(prompt, /aborted/i);
+	assert.equal(client.hasOutstandingRemoteCommands(), true);
+	await assert.rejects(manager.releaseIdle(), /active, queued, or pending work/);
+	assert.equal(exists(manager, "commit-seen"), false);
+	await eventually(() => !client.hasOutstandingRemoteCommands());
+	await manager.releaseIdle();
+});
+
+test("release drains in-progress stats without launching another background request", async t => {
+	const f = fixture(t);
+	const manager = f.make(f.store.allocate());
+	await manager.startReady();
+	const internal = manager as unknown as {
+		client: RelayRpcClient;
+		activity: { pendingStatsHydration: boolean; schedulePendingStatsHydration(client: RelayRpcClient, delayMs: number): boolean };
+		refreshStateFromRpc(client: RelayRpcClient): Promise<void>;
+	};
+	f.mark(manager, "slow-stats");
+	const refresh = internal.refreshStateFromRpc(internal.client);
+	await eventually(() => exists(manager, "stats-start"));
+	internal.activity.pendingStatsHydration = true;
+	assert.equal(internal.activity.schedulePendingStatsHydration(internal.client, 20), true);
+	await manager.releaseIdle();
+	await refresh;
+	assert.equal(exists(manager, "stats-end"), true);
+	assert.equal(read(manager, "stats-start"), "request\n");
+	assert.equal(exists(manager, "stdin-eof"), false);
+});
+
+test("release drops the lease of a confirmed-dead crashed worker without respawning", async t => {
+	const f = fixture(t);
+	const manager = f.make(f.store.allocate());
+	await manager.startReady();
+	f.mark(manager, "crash-without-release");
+	const { client } = manager as unknown as { client: RelayRpcClient };
+	await assert.rejects(client.getState(), /exited/);
+	assert.equal(manager.getSnapshot().status, "crashed");
+	assert.equal(new RelayLifecycleLock(file(manager, WORKER_LEASE_DIR)).activePid(), process.pid);
+	await manager.releaseIdle();
+	assert.equal(new RelayLifecycleLock(file(manager, WORKER_LEASE_DIR)).activePid(), undefined);
+	assert.equal(exists(manager, "commands-seen"), false);
+	assert.equal(exists(manager, "commit-seen"), false);
 });
 
 test("uncertain shutdown counts toward capacity but is not a healthy peer, and a later crash stays visible", async t => {
@@ -253,4 +408,83 @@ test("uncertain shutdown counts toward capacity but is not a healthy peer, and a
 	assert.match(worker.getSnapshot().lastError ?? "", /exited unexpectedly \(code 7\)/);
 	assert.equal(new RelayLifecycleLock(file(worker, WORKER_LEASE_DIR)).activePid(), process.pid);
 	assert.equal((await roster.manage("list")).aliveCount, 5);
+});
+
+test("release refuses malformed archive bytes and leaves the original untouched", async t => {
+	const f = fixture(t);
+	const manager = f.make(f.store.allocate());
+	await manager.startReady();
+	const transcript = `${manager.getSnapshot().sessionId}.jsonl`;
+	const [header, ...entries] = read(manager, transcript).trimEnd().split("\n");
+	const corrupt = [header, "{broken}", ...entries, ""].join("\n");
+	f.mark(manager, transcript, corrupt);
+	await assert.rejects(manager.releaseIdle(), /not safely archived/);
+	assert.equal(read(manager, transcript), corrupt);
+	assert.equal(exists(manager, "commit-seen"), false);
+});
+
+test("release keeps ownership if either process-tree drain or final archive integrity is unproved", async t => {
+	const f = fixture(t);
+	const undrained = f.make(f.store.allocate());
+	await undrained.startReady();
+	const client = clientOf(undrained);
+	const original = client.isProcessConfirmedDead;
+	client.isProcessConfirmedDead = () => false;
+	try {
+		await assert.rejects(undrained.releaseIdle(), /writer ownership was not released/);
+		assert.equal(new RelayLifecycleLock(file(undrained, WORKER_LEASE_DIR)).activePid(), process.pid);
+	} finally {
+		client.isProcessConfirmedDead = original;
+	}
+
+	const damaged = f.make(f.store.allocate());
+	await damaged.startReady();
+	const newId = randomUUID();
+	await damaged.sendInstruction(`/fixture-lazy ${newId}`, "prompt");
+	f.mark(damaged, "damage-at-quit");
+	await assert.rejects(damaged.releaseIdle(), /writer ownership was not released.*action: "reset"/);
+	assert.equal(damaged.hasLiveProcess(), false);
+	assert.equal(exists(damaged, RELEASE_IDENTITY_FENCE), true);
+	assert.equal(JSON.parse(read(damaged, META_FILE)).sessionFile, undefined);
+	assert.equal(new RelayLifecycleLock(file(damaged, WORKER_LEASE_DIR)).activePid(), process.pid);
+});
+
+test("the first provisional path is fenced even when its session ID did not change", async t => {
+	const f = fixture(t);
+	const manager = f.make(f.store.allocate());
+	await manager.startReady();
+	const newId = randomUUID();
+	await manager.sendInstruction(`/fixture-lazy ${newId}`, "prompt");
+	assert.equal(JSON.parse(read(manager, META_FILE)).sessionFile, undefined);
+	f.mark(manager, "work-after-sample");
+	await assert.rejects(manager.releaseIdle(), /has pending messages/);
+	assert.equal(exists(manager, "fence-at-commit"), true);
+	assert.equal(exists(manager, RELEASE_IDENTITY_FENCE), false);
+	assert.equal(JSON.parse(read(manager, META_FILE)).sessionFile, undefined);
+	assert.match(await manager.control("restart"), /resumed|started without a saved transcript/);
+});
+
+test("preserved disposal saves an exact changed path even when its ID is unchanged", async t => {
+	const f = fixture(t);
+	const manager = f.make(f.store.allocate());
+	await manager.startReady();
+	const { sessionId } = manager.getSnapshot();
+	const previous = JSON.parse(read(manager, META_FILE)).sessionFile;
+	const target = file(manager, "alternate-preserved.jsonl");
+	fs.copyFileSync(previous, target);
+	f.mark(manager, "state.json", JSON.stringify({ sessionId, sessionFile: target }));
+	await manager.disposeAsync({ preserveEphemeralDir: true });
+	assert.equal(JSON.parse(read(manager, META_FILE)).sessionFile, target);
+});
+
+test("refusing release re-arms compaction reconciliation deferred during preflight", async t => {
+	const f = fixture(t);
+	const manager = f.make(f.store.allocate());
+	await manager.startReady();
+	f.mark(manager, "hide-guard");
+	f.mark(manager, "compact-end-in-preflight");
+	f.mark(manager, "slow-stats");
+	await assert.rejects(manager.releaseIdle(), /does not expose the idle-release guard/);
+	await eventually(() => exists(manager, "stats-end"));
+	assert.equal(read(manager, "stats-start"), "request\n");
 });

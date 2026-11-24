@@ -6,6 +6,10 @@ const LIVE_WORKER_LIMIT = 6;
 
 type RosterAction = "list" | "create" | "release" | "wake";
 type RecoveryAction = "restart" | "reset";
+interface SlotStorage {
+	ids(): string[];
+	allocate(): string;
+}
 
 type RosterResult = {
 	workers: RelayRosterRow[];
@@ -16,9 +20,11 @@ type RosterResult = {
 
 interface WorkerEntry {
 	manager?: RelayWorkerManager;
+	/** Live predecessor writers keep their RPC handlers until explicit recovery. */
+	predecessor?: true;
 	transition?: "starting" | "releasing";
 	leases: number;
-	failedStart?: { snapshot?: WorkerSnapshot };
+	failedStart?: { error: string; snapshot?: WorkerSnapshot };
 }
 
 function errorMessage(error: unknown): string {
@@ -31,12 +37,12 @@ export class RelayRoster {
 	private mutationTail = Promise.resolve();
 	private retired = false;
 	private readonly ids: Set<string>;
-	private readonly store: { ids(): string[]; allocate(): string };
-	private readonly factory: (id: string) => RelayWorkerManager;
+	private readonly store: SlotStorage;
+	private factory: (id: string) => RelayWorkerManager;
 	private readonly changed: () => void;
 
 	constructor(
-		store: { ids(): string[]; allocate(): string },
+		store: SlotStorage,
 		factory: (id: string) => RelayWorkerManager,
 		changed: () => void,
 	) {
@@ -45,6 +51,15 @@ export class RelayRoster {
 		this.ids = new Set(store.ids());
 		this.factory = factory;
 		this.changed = changed;
+	}
+
+	/** The predecessor roster has the same entries, leases and operation queue. */
+	static adopt(roster: RelayRoster, factory: (id: string) => RelayWorkerManager): void {
+		Object.setPrototypeOf(roster, RelayRoster.prototype);
+		roster.factory = factory;
+		for (const entry of roster.entries.values()) {
+			if (entry.manager) entry.predecessor = true;
+		}
 	}
 
 	rows(): RelayRosterRow[] {
@@ -82,54 +97,67 @@ export class RelayRoster {
 		// whose startup or shutdown was in progress when the roster retired.
 	}
 
-	async manage(action: RosterAction, workerId?: string): Promise<RosterResult> {
+	async manage(action: RosterAction, workerId?: string, signal?: AbortSignal): Promise<RosterResult> {
 		this.assertActive();
+		signal?.throwIfAborted();
 		if (action === "list" || action === "create") {
 			if (workerId !== undefined) throw new Error(`Action '${action}' does not accept workerId.`);
 			if (action === "list") return this.result();
 			return this.mutate(async () => {
 				this.assertCapacity();
 				const id = this.allocate();
-				await this.start(id, (manager) => manager.startReady());
+				await this.start(id, (manager) => manager.startReady(signal));
 				return this.result(id);
-			});
+			}, signal);
 		}
 		if (typeof workerId !== "string" || !workerId.trim()) {
 			throw new Error(`A nonblank workerId is required to ${action} a relay worker. Use relay_worker({ action: "list" }) to find IDs.`);
 		}
 		return this.mutate(async () => {
 			this.assertKnown(workerId);
-			if (action === "release") await this.release(workerId);
-			else await this.wake(workerId);
+			if (action === "release") await this.release(workerId, signal);
+			else await this.wake(workerId, signal);
 			return this.result(workerId);
-		});
+		}, signal);
 	}
 
-	restore(hot?: readonly string[]): Promise<void> {
+	async restore(hot?: readonly string[]): Promise<void> {
+		const failures = await this.restoreDegraded(hot);
+		if (failures.length) throw new Error(failures.map(({ workerId, error }) => `${workerId}: ${error}`).join("; "));
+	}
+
+	/** Undefined selects the cold default; an explicit empty handoff stays empty. */
+	restoreDegraded(hot?: readonly string[], progress?: {
+		selected(ids: readonly string[]): void;
+		settled(id: string): void;
+	}): Promise<Array<{ workerId: string; error: string }>> {
 		const previous = hot === undefined ? undefined : [...new Set(hot)];
 		return this.mutate(async () => {
 			const targets = previous ?? [this.ids.has("w1") ? "w1" : this.ids.values().next().value ?? this.allocate()];
-			const failures: unknown[] = [];
+			progress?.selected(targets);
+			const failures: Array<{ workerId: string; error: string }> = [];
 			for (const id of targets) {
 				this.assertActive();
 				try {
 					this.assertKnown(id);
 					await this.start(id, (manager) => manager.startReady());
 				} catch (error) {
-					failures.push(error);
+					failures.push({ workerId: id, error: errorMessage(error) });
+				} finally {
+					progress?.settled(id);
 				}
 			}
 			this.assertActive();
-			if (failures.length === 1) throw failures[0];
-			if (failures.length > 0) {
-				throw new AggregateError(failures, `Failed to restore relay workers: ${failures.map(errorMessage).join("; ")}`);
-			}
+			return failures;
 		});
 	}
 
 	/** Leases prevent release during a command without serializing commands, even on the same worker. */
-	async useWorker<T>(id: string, operation: (manager: RelayWorkerManager) => T | Promise<T>): Promise<T> {
+	async useWorker<T>(id: string, operation: (manager: RelayWorkerManager) => T | Promise<T>, requireCurrentFor?: string): Promise<T> {
 		const entry = this.requireEntry(id);
+		if (entry.predecessor && requireCurrentFor) {
+			throw new Error(`Previous relay runtime for '${id}' cannot verify ${requireCurrentFor}; explicitly restart this worker with relay_control first.`);
+		}
 		entry.leases++;
 		try {
 			const result = await operation(entry.manager);
@@ -166,6 +194,22 @@ export class RelayRoster {
 		this.notify();
 		try {
 			this.assertActive();
+			if (entry.predecessor) {
+				// Reload itself is non-disruptive. Only an explicit restart/reset may
+				// retire the predecessor. Its old release API has no group-drain proof.
+				if (entry.leases) throw new Error(`A command on '${id}' is still using the previous runtime; wait before ${action}.`);
+				signal?.throwIfAborted();
+				const previous = entry.manager;
+				await previous.disposeAsync({ preserveEphemeralDir: true });
+				this.assertActive();
+				if (!previous.isCleanupCompleted() || previous.hasLiveProcess()) {
+					throw new Error(`Previous writer for '${id}' has not confirmed exit and lease release. No replacement was started.`);
+				}
+				// No yield between removing the confirmed-dead writer and reserving
+				// its exact existing slot. Cancellation after teardown is not rollback.
+				this.entries.delete(id);
+				return await this.start(id, current => current.control(action));
+			}
 			const result = await entry.manager.control(action, signal);
 			this.assertActive();
 			this.assertReady(id, entry.manager);
@@ -181,7 +225,14 @@ export class RelayRoster {
 		if (!entry) return { workerId: id, state: "released" };
 		const snapshot = entry.failedStart?.snapshot ?? entry.manager?.getSnapshot();
 		const state = entry.transition ?? (this.isLive(entry, snapshot) ? "live" : "crashed");
-		return { workerId: id, state, ...(snapshot ? { snapshot } : {}) };
+		return {
+			workerId: id,
+			state,
+			...(entry.failedStart ? { startupError: entry.failedStart.error } : {}),
+			...(snapshot ? { snapshot: entry.failedStart
+				? { ...snapshot, physicalAlive: entry.manager?.hasLiveProcess() ?? false }
+				: snapshot } : {}),
+		};
 	}
 
 	private isLive(entry: WorkerEntry, snapshot?: WorkerSnapshot): boolean {
@@ -260,13 +311,23 @@ export class RelayRoster {
 		return entry as WorkerEntry & { manager: RelayWorkerManager };
 	}
 
-	private mutate<T>(operation: () => Promise<T>): Promise<T> {
+	private mutate<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
 		if (this.retired) return Promise.reject(this.retiredError());
 		return new Promise((resolve, reject) => {
-			this.queued.add(reject);
+			const cancel = (error: Error) => {
+				this.queued.delete(cancel);
+				signal?.removeEventListener("abort", onAbort);
+				reject(error);
+			};
+			const onAbort = () => cancel(new Error("Relay roster operation cancelled before dispatch."));
+			if (signal?.aborted) return onAbort();
+			this.queued.add(cancel);
+			signal?.addEventListener("abort", onAbort, { once: true });
 			this.mutationTail = this.mutationTail.then(async () => {
-				if (!this.queued.delete(reject)) return;
+				if (!this.queued.delete(cancel)) return;
+				signal?.removeEventListener("abort", onAbort);
 				try {
+					signal?.throwIfAborted();
 					resolve(await operation());
 				} catch (error) {
 					reject(error);
@@ -304,6 +365,7 @@ export class RelayRoster {
 			const manager = entry.manager;
 			const snapshot = manager?.getSnapshot();
 			entry.failedStart = {
+				error: errorMessage(error),
 				snapshot: snapshot && { ...snapshot, alive: false, status: "crashed", lastError: errorMessage(error) },
 			};
 			let cleanupError: unknown;
@@ -331,14 +393,14 @@ export class RelayRoster {
 		}
 	}
 
-	private async wake(id: string): Promise<void> {
+	private async wake(id: string, signal?: AbortSignal): Promise<void> {
 		const entry = this.entries.get(id);
 		// Wake is idempotent for a physical process, including an unresponsive
 		// one. Only explicit control(restart) may stop a still-live writer.
 		if (entry?.manager?.hasLiveProcess()) return;
 		if (entry?.transition) throw new Error(`Relay worker '${id}' is ${entry.transition}; wait before waking it.`);
 		if (!entry?.manager) {
-			await this.start(id, (manager) => manager.startReady());
+			await this.start(id, (manager) => manager.startReady(signal));
 			return;
 		}
 		if (entry.failedStart) throw new Error(`Relay worker '${id}' is still cleaning up after a failed start; wait before waking it.`);
@@ -347,7 +409,7 @@ export class RelayRoster {
 		// A resident manager may still own a child or its archive lock. Restart it
 		// through the same admission checks as control; do not create a second manager.
 		try {
-			await this.recover(id, "restart");
+			await this.recover(id, "restart", signal);
 		} catch (error) {
 			this.assertActive();
 			const restart = `relay_control({ action: "restart", workerId: ${JSON.stringify(id)} })`;
@@ -355,7 +417,7 @@ export class RelayRoster {
 		}
 	}
 
-	private async release(id: string): Promise<void> {
+	private async release(id: string, signal?: AbortSignal): Promise<void> {
 		const entry = this.entries.get(id);
 		if (entry?.failedStart && !entry.manager && !entry.transition) {
 			this.entries.delete(id);
@@ -363,6 +425,9 @@ export class RelayRoster {
 			return;
 		}
 		const active = this.requireEntry(id);
+		if (active.predecessor) {
+			throw new Error(`Previous relay runtime for '${id}' cannot prove managed release. Explicitly restart this worker with relay_control before release.`);
+		}
 		if (active.leases > 0) throw new Error(`Relay worker '${id}' has an operation in progress.`);
 		// A physical child being stopped needs a stable live replacement, even if
 		// the target's RPC has already failed. Starting and crashed peers do not count.
@@ -380,7 +445,7 @@ export class RelayRoster {
 		this.notify();
 		try {
 			this.assertActive();
-			await active.manager.releaseIdle();
+			await active.manager.releaseIdle(signal);
 			this.assertActive();
 			if (active.manager.hasLiveProcess()) throw new Error(`Relay worker '${id}' is still running after release.`);
 			this.entries.delete(id);

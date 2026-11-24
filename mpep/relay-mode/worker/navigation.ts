@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { registerWorkerTreeChannel } from "./navigation-tree.ts";
 
 export const NAVIGATION_COMMAND = "mpep-relay-navigate-idle";
 export const NAVIGATION_PREFIX = "MPEP_RELAY_NAVIGATE:";
@@ -74,6 +75,11 @@ function jsonBytes(json: string): number {
 	return Buffer.byteLength(json, "utf8");
 }
 
+export function validateExpectedSessionId(value: unknown): string {
+	if (!isId(value)) throw new Error("Navigation requires a valid expectedSessionId from the same relay_status tree response as targetId.");
+	return value;
+}
+
 export function validateNavigationRequest(input: unknown): NavigationRequest {
 	if (!isRecord(input) || !hasOnly(input, REQUEST_FIELDS) || !Object.hasOwn(input, "targetId") || !isId(input.targetId)) {
 		throw new Error("Navigation requires a valid targetId and accepts only known fields.");
@@ -131,10 +137,9 @@ function decodeEnvelope(value: string, limit: number): { nonce: string; payload:
 	}
 }
 
-export function encodeNavigationCommand(nonce: string, request: NavigationRequest, expectedSessionId?: string): string {
+export function encodeNavigationCommand(nonce: string, request: NavigationRequest, expectedSessionId: string): string {
 	if (typeof nonce !== "string" || !isNonce(nonce)) throw new Error("Invalid relay navigation nonce.");
-	if (expectedSessionId !== undefined && !isId(expectedSessionId)) throw new Error("Invalid worker session ID.");
-	const payload = { version: 1, expectedSessionId, request: validateNavigationRequest(request) };
+	const payload = { version: 1, expectedSessionId: validateExpectedSessionId(expectedSessionId), request: validateNavigationRequest(request) };
 	return `/${NAVIGATION_COMMAND} ${nonce}:${encodeJson(JSON.stringify(payload))}`;
 }
 
@@ -255,7 +260,9 @@ function* effectiveMessages(session: SessionReader): Iterable<unknown> {
 		return;
 	}
 	const entries = session.buildContextEntries();
-	if (entries.some((entry) => (entry.type as string) === "context_edit")) return;
+	if (entries.some((entry) => (entry.type as string) === "context_edit")) {
+		throw new Error("This host cannot project context edits.");
+	}
 	for (const entry of entries) {
 		if (entry.type === "message") yield entry.message;
 	}
@@ -289,16 +296,24 @@ function sendReceipt(ui: ExtensionCommandContext["ui"], nonce: string, result: N
 	// A summary may come from any extension and cannot be sized before navigation.
 	// Omit it if necessary, keeping the success and the original editor text intact.
 	let json = result.summary && result.summary.text.length > MAX_RECEIPT_BYTES ? undefined : JSON.stringify(result);
-	if (json === undefined || jsonBytes(json) > MAX_RECEIPT_BYTES) {
-		const { summary: _summary, ...rest } = result;
-		const warning = `The branch summary was too large to return; read entry ${result.summary?.id} with relay_status(view: 'node').`;
+	if (result.summary && (json === undefined || jsonBytes(json) > MAX_RECEIPT_BYTES)) {
+		const { summary, ...rest } = result;
+		const warning = `The branch summary was too large to return; read entry ${summary.id} with relay_status(view: 'node').`;
 		json = JSON.stringify({ ...rest, warnings: [...(rest.warnings ?? []), warning] });
+	}
+	if (json === undefined || jsonBytes(json) > MAX_RECEIPT_BYTES) {
+		// Do not emit an over-budget receipt the parent cannot recognize as terminal.
+		json = JSON.stringify({
+			outcome: "unknown", sessionId: result.sessionId, targetId: result.targetId,
+			message: "The worker could not return a bounded navigation receipt. Inspect the current tree.",
+		} satisfies NavigationResult);
 	}
 	ui.notify(`${NAVIGATION_PREFIX}${nonce}:${encodeJson(json)}`, "info");
 }
 
 /** Register only inside the RPC worker. The command owns one navigation at a time. */
 export function registerWorkerNavigation(pi: ExtensionAPI): void {
+	registerWorkerTreeChannel(pi);
 	// Separate unrelated tree operations from those initiated by our command.
 	// Descendant hooks can still navigate, so each event also needs a structural match.
 	const activeTree = new AsyncLocalStorage<TreeCapture>();
@@ -343,8 +358,8 @@ export function registerWorkerNavigation(pi: ExtensionAPI): void {
 			const envelope = decodeEnvelope(args, MAX_REQUEST_BYTES + 1024);
 			const ui = ctx.ui;
 			if (!envelope || !isRecord(envelope.payload) || envelope.payload.version !== 1 ||
-				!allowedOptional(envelope.payload, "expectedSessionId", isId) || !isRecord(envelope.payload.request) ||
-				!isId(envelope.payload.request.targetId)) {
+				!Object.hasOwn(envelope.payload, "expectedSessionId") || !isId(envelope.payload.expectedSessionId) ||
+				!isRecord(envelope.payload.request) || !isId(envelope.payload.request.targetId)) {
 				ui.notify("Invalid relay navigation command.", "error");
 				return;
 			}
@@ -358,7 +373,7 @@ export function registerWorkerNavigation(pi: ExtensionAPI): void {
 			// Forked sessions can contain identical entry IDs. Refuse a stale preflight rather than
 			// navigating a different session that happens to contain the client's target.
 			const expected = envelope.payload.expectedSessionId;
-			if (typeof expected === "string" && expected !== sessionId) {
+			if (expected !== sessionId) {
 				sendReceipt(ui, envelope.nonce, {
 					outcome: "error", targetId, sessionId: expected,
 					message: `Worker switched to session ${sessionId} before dispatch. No navigation was performed.`,

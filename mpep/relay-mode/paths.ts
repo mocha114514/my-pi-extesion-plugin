@@ -24,7 +24,7 @@ const LAUNCH_CWD = process.cwd();
 
 /**
  * Resolve a session file path into a stable filesystem-aware identity
- * (handles un-flushed files via their parent dir and lowercases on Windows).
+ * (handles unflushed files via their real parent and preserves case-sensitive names).
  */
 function canonicalizeSessionFilePath(sessionFile: string): string {
 	const abs = resolve(sessionFile);
@@ -62,7 +62,7 @@ export function sanitizeId(id: string): string {
  * Derive an isolated cache directory key for the owning foreground session.
  * - Persistent sessions hash the canonical `.jsonl` path so two projects using
  *   the same custom `--session-id` never share or overwrite each other's worker,
- *   and Windows path-casing variants always map to the same worker.
+ *   and filesystem aliases of an existing file map to the same worker.
  * - Ephemeral (`--no-session`) sessions receive a unique per-instance key so
  *   closing one ephemeral run can never delete another session's saved worker.
  */
@@ -72,8 +72,8 @@ export function buildWorkerSessionKey(
 	ephemeralToken?: string,
 ): string {
 	const base = sanitizeId(sessionId);
-	if (sessionFile && sessionFile.trim()) {
-		const canonical = canonicalizeSessionFilePath(sessionFile.trim());
+	if (sessionFile) {
+		const canonical = canonicalizeSessionFilePath(sessionFile);
 		const fileHash = createHash("sha256").update(canonical).digest("hex").slice(0, 8);
 		return `${base}-${fileHash}`;
 	}
@@ -90,13 +90,23 @@ export function buildLegacyWindowsWorkerSessionKey(
 	sessionId: string,
 	sessionFile: string | undefined,
 ): string | undefined {
-	if (process.platform !== "win32" || !sessionFile || !sessionFile.trim()) return undefined;
-	const canonical = canonicalizeSessionFilePath(sessionFile.trim());
+	if (process.platform !== "win32" || !sessionFile) return undefined;
+	const canonical = canonicalizeSessionFilePath(sessionFile);
 	const legacy = canonical.toLowerCase();
 	if (legacy === canonical) return undefined;
 	const base = sanitizeId(sessionId);
 	const legacyHash = createHash("sha256").update(legacy).digest("hex").slice(0, 8);
 	return `${base}-${legacyHash}`;
+}
+
+/** Find the pre-whitespace-fix POSIX key, without treating it as proof of ownership. */
+export function legacyTrimmedPosixKey(storageKey: string, sessionFile: string | undefined): string | undefined {
+	if (process.platform === "win32" || !sessionFile) return undefined;
+	const trimmed = sessionFile.trim();
+	if (!trimmed || trimmed === sessionFile) return undefined;
+	const base = /^([a-zA-Z0-9_-]+)-[a-f0-9]{8}$/.exec(storageKey)?.[1];
+	if (!base || buildWorkerSessionKey(base, sessionFile) !== storageKey) return undefined;
+	return buildWorkerSessionKey(base, trimmed);
 }
 
 export function relayModeRoot(launchCwd = LAUNCH_CWD): string {

@@ -130,9 +130,8 @@ test("cold restore starts just w1 or the first archive; hot restore starts only 
 	assert.deepEqual(fallback.roster.liveIds(), ["w3"]);
 
 	const fresh = setup();
-	await fresh.roster.restore([]);
-	assert.deepEqual(fresh.ids, []);
 	await fresh.roster.restore();
+	assert.deepEqual(fresh.ids, ["w1"], "a new cold roster creates its default worker");
 	assert.deepEqual(fresh.roster.liveIds(), ["w1"]);
 
 	const hot = setup(["w1", "w2", "w3"]);
@@ -338,6 +337,49 @@ test("startup failures keep diagnostics and reserve a slot until the disconnecte
 	assert.equal(roster.managers().length, 5);
 	assert.equal(await roster.recover("w1", "restart"), "w1: restart");
 	assert.equal(roster.liveIds().length, 6);
+});
+
+test("an explicitly empty hot handoff neither allocates nor restarts a worker", async () => {
+	const fresh = setup();
+	assert.deepEqual(await fresh.roster.restoreDegraded([]), []);
+	assert.deepEqual(fresh.ids, []);
+
+	const { roster, created, ids } = setup(["w1"]);
+	await roster.restore();
+	created[0].crash();
+	assert.deepEqual(await roster.restoreDegraded([]), []);
+	assert.deepEqual(created[0].recoveryActions, []);
+	assert.deepEqual(roster.liveIds(), []);
+	assert.deepEqual(ids, ["w1"]);
+});
+
+test("degraded restore preserves healthy peers and allows explicit reset of the failed slot", async () => {
+	const { roster } = setup(["w1", "w2"], (manager) => {
+		if (manager.id === "w1") manager.onStart = async () => { throw new Error("bad archive"); };
+	});
+	const failures = await roster.restoreDegraded(["w1", "w2"]);
+	assert.deepEqual(failures.map(({ workerId }) => workerId), ["w1"]);
+	assert.match(roster.row("w1").startupError ?? "", /bad archive/);
+	assert.deepEqual(roster.liveIds(), ["w2"]);
+	assert.equal(await roster.recover("w1", "reset"), "w1: reset");
+	assert.deepEqual(roster.liveIds(), ["w1", "w2"]);
+});
+
+test("cancelling a queued create neither waits for the head nor reserves a slot", async () => {
+	const started = gate();
+	const resume = gate();
+	const { roster, ids } = setup(["w1"], (manager) => {
+		manager.onStart = async () => { started.open(); await resume.wait; };
+	});
+	const head = roster.restore();
+	await started.wait;
+	const controller = new AbortController();
+	const queued = roster.manage("create", undefined, controller.signal);
+	controller.abort();
+	await assert.rejects(queued, /cancelled/);
+	resume.open();
+	await head;
+	assert.deepEqual(ids, ["w1"]);
 });
 
 test("retirement immediately rejects queued work, suppresses callbacks, and retains managers for shutdown", async () => {

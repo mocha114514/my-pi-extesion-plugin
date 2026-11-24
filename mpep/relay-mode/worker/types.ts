@@ -7,6 +7,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { RpcUIResponder } from "../rpc-client.ts";
 import type { DeleteApprovalRequest } from "../../shared/delete-approval.ts";
+import type { NavigationResult } from "./navigation.ts";
 
 export const RELAY_WORKER_ENV = "MPEP_RELAY_WORKER";
 export const RELAY_TRUSTED_CWD_ENV = "MPEP_RELAY_TRUSTED_CWD";
@@ -24,6 +25,8 @@ export type WorkerStatus =
 
 export interface WorkerMeta {
 	sessionId: string;
+	/** Immutable startup defaults; model/thinking below are observational and may change. */
+	launchDefaults?: import("./launch-settings.ts").LaunchDefaults;
 	/** Exact archive path verified before the most recent idle release. */
 	sessionFile?: string;
 	cwd: string;
@@ -47,11 +50,20 @@ export interface PendingWorkerApproval {
 	request: DeleteApprovalRequest;
 }
 
+export interface LateNavigationReceipt {
+	receivedAt: number;
+	/** Worker-supplied data, including the draft (`editorText`) if present. */
+	result: NavigationResult;
+}
+
 export interface WorkerSnapshot {
 	status: WorkerStatus;
 	/** Maintenance is independent of an actual agent run (including a run started by a tree hook). */
 	navigation?: "pending" | "unknown";
+	lateNavigation?: LateNavigationReceipt;
 	alive: boolean;
+	/** The OS process may still be alive after RPC disconnects. */
+	physicalAlive?: boolean;
 	/** An idle release may have started, but the worker did not confirm clean shutdown. */
 	shutdownUncertain?: true;
 	sessionId: string;
@@ -92,9 +104,12 @@ export const SETTLE_CONFIRM_MS = 350;
 export const MAX_SETTLE_RETRIES = 10;
 export const THINKING_SUFFIXES = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
-export interface ModelDescriptor {
+export interface LaunchModelIdentity {
 	provider: string;
 	id: string;
+}
+
+export interface ModelDescriptor extends LaunchModelIdentity {
 	authenticated?: boolean;
 }
 

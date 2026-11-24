@@ -65,6 +65,10 @@ export class NavigationDispatch {
 
 	dispatch(client: RelayRpcClient, sessionId: string, signal?: AbortSignal): Promise<NavigationResult> {
 		if (this.finished) return this.done;
+		if (signal?.aborted) {
+			this.finish({ outcome: "cancelled", targetId: this.request.targetId, sessionId, message: "Navigation was cancelled before dispatch." });
+			return this.done;
+		}
 		const command = encodeNavigationCommand(this.nonce, this.request, sessionId);
 		this.client = client;
 		this.sessionId = sessionId;

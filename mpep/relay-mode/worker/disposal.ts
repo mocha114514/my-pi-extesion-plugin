@@ -1,18 +1,20 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { mainSessionDir, rosterLockDir, sanitizeId, sessionsDir, workersDir } from "../paths.ts";
-import { RelayRosterStore, verifyNoRelayWriters, withClosedRelayRoster } from "../roster-store.ts";
+import { mainSessionDir, rosterLockDir, sanitizeId, sessionsDir } from "../paths.ts";
+import { RelayRosterStore, withClosedRelayRoster } from "../roster-store.ts";
+import { fsyncDirectoryBestEffort } from "../storage-fs.ts";
+import type { LeaseGeneration } from "./lease-lifecycle.ts";
 import { RelayLifecycleLock } from "./locks.ts";
 
 const CLEANUP_DIR = ".ephemeral-cleanup";
-const JOB_NAME = /^(?:\.retired-|pending-)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const DIRECT_RETRIES = Symbol.for("mpep.relay-mode.ephemeral-cleanup-retries.v1");
+const JOB_NAME = /^(?:\.retired-|\.lease-retired-|\.archive-|pending-)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const DIRECT_RETRIES = Symbol.for("mpep.relay-mode.ephemeral-cleanup-retries.v2");
+const LEGACY_DIRECT_RETRIES = Symbol.for("mpep.relay-mode.ephemeral-cleanup-retries.v1");
 
-interface PendingCleanup {
-	identity: string;
-	epoch: number;
-}
+type PendingCleanup = { identity: string; detached?: true } & ({ activity: string | null } | { epoch: number });
+// Once the job is durable, retries must never fall back to a replacement root.
+type DirectRetries = Map<string, PendingCleanup | true>;
 
 function isEphemeralKey(key: string): boolean {
 	return key.startsWith("ephemeral-") && key.length > "ephemeral-".length && sanitizeId(key) === key;
@@ -44,9 +46,9 @@ function ensureDirectory(dir: string): void {
 function scopeFor(key: string, launchCwd: string) {
 	const sessions = sessionsDir(launchCwd);
 	const cleanup = path.join(sessions, CLEANUP_DIR);
-	const queue = path.join(cleanup, key);
 	return {
-		key, launchCwd, sessions, cleanup, queue,
+		key, launchCwd, sessions, cleanup,
+		queue: path.join(cleanup, key),
 		root: mainSessionDir(key, launchCwd),
 		lease: rosterLockDir(key, launchCwd),
 	};
@@ -60,28 +62,20 @@ function queueEntries(scope: CleanupScope): string[] {
 
 function identity(dir: string): string | undefined {
 	const stat = directory(dir);
+	if (stat?.ino === 0n) throw new Error(`Relay cleanup cannot verify directory identity: ${dir}`);
 	return stat && `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
-}
-
-/** The durable generation of a roster, including its last closed claim. */
-function rosterEpoch(lease: string): number {
-	let epoch = 0;
-	for (const name of fs.readdirSync(lease)) {
-		if (!/^[1-9]\d*$/.test(name)) continue;
-		const candidate = Number(name);
-		if (!Number.isSafeInteger(candidate)) throw new Error("Invalid relay roster lease epoch");
-		epoch = Math.max(epoch, candidate);
-	}
-	return epoch;
 }
 
 function readPending(file: string): PendingCleanup | undefined {
 	try {
 		if (!fs.lstatSync(file).isFile()) throw new Error("Not a relay cleanup marker file");
 		const record = JSON.parse(fs.readFileSync(file, "utf8")) as PendingCleanup;
-		if (typeof record?.identity !== "string" || !/^\d+:\d+:-?\d+$/.test(record.identity) ||
-			!Number.isSafeInteger(record.epoch) || record.epoch < 1) throw new Error("Invalid relay cleanup marker");
-		return record;
+		if (typeof record?.identity === "string" && /^\d+:\d+:-?\d+$/.test(record.identity) &&
+			(record.detached === undefined || record.detached === true)) {
+			if ("activity" in record && (record.activity === null || typeof record.activity === "string" && record.activity)) return record;
+			if ("epoch" in record && Number.isSafeInteger(record.epoch) && record.epoch > 0) return record;
+		}
+		throw new Error("Invalid relay cleanup marker");
 	} catch (error) {
 		if (isMissing(error)) return undefined;
 		throw error;
@@ -93,9 +87,29 @@ function writePending(file: string, record: PendingCleanup): void {
 	try {
 		fs.writeFileSync(temporary, JSON.stringify(record), { flag: "wx", flush: true });
 		fs.renameSync(temporary, file);
+		if (!fsyncDirectoryBestEffort(path.dirname(file))) throw new Error("Could not sync relay cleanup intent.");
 	} finally {
 		try { fs.unlinkSync(temporary); } catch { /* Unpublished markers are inert. */ }
 	}
+}
+
+function publishIntent(scope: CleanupScope, request: PendingCleanup): string {
+	ensureDirectory(scope.cleanup);
+	ensureDirectory(scope.queue);
+	if (!fsyncDirectoryBestEffort(scope.sessions) || !fsyncDirectoryBestEffort(scope.cleanup)) {
+		throw new Error("Could not sync the relay cleanup queue.");
+	}
+	const name = `pending-${randomUUID()}`;
+	writePending(path.join(scope.queue, name), request);
+	return name;
+}
+
+function matchesGeneration(pending: PendingCleanup, generation: LeaseGeneration): boolean {
+	return "activity" in pending ? pending.activity === generation.activity : pending.epoch === generation.activityEpoch;
+}
+
+function isPendingEntry(name: string): boolean {
+	return name.startsWith("pending-") && JOB_NAME.test(name);
 }
 
 /** Record permanent retirement before releasing the roster lease. Never call when preserving it for reload. */
@@ -103,25 +117,18 @@ export function recordEphemeralRosterCleanupOnExit(storageKey: string, launchCwd
 	if (!isEphemeralKey(storageKey)) return false;
 	try {
 		const scope = scopeFor(storageKey, launchCwd);
-		if (!directory(path.dirname(scope.sessions)) || !directory(scope.sessions) || !directory(path.dirname(scope.lease))) {
-			return false;
-		}
+		if (!directory(path.dirname(scope.sessions)) || !directory(scope.sessions) || !directory(path.dirname(scope.lease))) return false;
 		const store = RelayRosterStore.current(storageKey, launchCwd);
 		if (!store) return false;
 		store.assertOpen();
 		const original = identity(scope.root);
-		if (!original) return false;
-		const epoch = rosterEpoch(scope.lease);
-		if (epoch < 1) return false;
-		ensureDirectory(scope.cleanup);
-		ensureDirectory(scope.queue);
-		// A later owner gets a different marker; recovery can discard a stale
-		// request without unlinking the later owner's request at the same key.
+		const generation = new RelayLifecycleLock(scope.lease).generation();
+		if (!original || !generation.activity) return false;
 		for (const name of queueEntries(scope).filter(isPendingEntry)) {
 			const record = readPending(path.join(scope.queue, name));
-			if (record?.epoch === epoch && record.identity === original) return true;
+			if (record?.identity === original && matchesGeneration(record, generation)) return true;
 		}
-		writePending(path.join(scope.queue, `pending-${randomUUID()}`), { identity: original, epoch });
+		publishIntent(scope, { identity: original, activity: generation.activity });
 		return true;
 	} catch {
 		return false;
@@ -132,98 +139,154 @@ function clearPending(file: string): void {
 	try { fs.unlinkSync(file); } catch (error) { if (!isMissing(error)) throw error; }
 }
 
-/** Fence the original roster before retiring it. A string result is the exact detached path. */
-function detachRoster(scope: CleanupScope, pendingFile?: string): string | boolean {
+function removeArchive(archive: string, expected: string): boolean {
+	const present = identity(archive);
+	if (present && present !== expected) return false;
+	if (present) fs.rmSync(archive, { recursive: true, force: true });
+	return identity(archive) === undefined && fsyncDirectoryBestEffort(path.dirname(archive));
+}
+
+type CleanupIntent = { file: string } | { candidate: PendingCleanup; retries: DirectRetries };
+
+function archivePath(file: string): string {
+	return path.join(path.dirname(file), path.basename(file).replace(/^pending-/, ".archive-"));
+}
+
+function finishArchive(scope: CleanupScope, file: string, current: PendingCleanup, requireProof: boolean): boolean {
+	const archive = archivePath(file);
+	let present = identity(archive);
+	if (!present && !current.detached) {
+		// A v2 pass could detach to a random name before it retired the lease.
+		// Recover only the exact inode named by the original intent.
+		const previous = queueEntries(scope).filter((name) => JOB_NAME.test(name) && name.startsWith(".retired-") &&
+			identity(path.join(scope.queue, name)) === current.identity);
+		if (previous.length > 1) return false;
+		if (previous.length === 1) {
+			fs.renameSync(path.join(scope.queue, previous[0]), archive);
+			present = identity(archive);
+		}
+	}
+	if (present && present !== current.identity) return false;
+	if (!current.detached) {
+		if (!present) return !requireProof;
+		// Persist detachment on both sides of the rename before deletion. Only
+		// then can a missing archive prove that removal already completed.
+		if (!fsyncDirectoryBestEffort(scope.sessions)) return false;
+		writePending(file, { ...current, detached: true });
+	}
+	return removeArchive(archive, current.identity);
+}
+
+function processIntent(scope: CleanupScope, intent: CleanupIntent): boolean {
+	let file = "file" in intent ? intent.file : undefined;
+	const pending = "candidate" in intent ? intent.candidate : readPending(intent.file);
+	if (!pending) return true;
 	const original = identity(scope.root);
 	directory(path.dirname(scope.lease));
-	if (pendingFile) {
-		const pending = readPending(pendingFile);
-		if (!pending) return true;
-		if (original !== pending.identity) {
-			clearPending(pendingFile);
-			return true;
-		}
-		const lease = new RelayLifecycleLock(scope.lease);
-		if (lease.activePid() !== undefined) return false;
-		if (rosterEpoch(scope.lease) !== pending.epoch) {
-			// A concurrent recovery could be updating its own claim. Only drop
-			// the stale request if nobody is claiming or has advanced the marker.
-			if (lease.activePid() !== undefined || readPending(pendingFile)?.epoch !== pending.epoch) return false;
-			clearPending(pendingFile);
-			return true;
-		}
-	} else if (!original) {
+	const existingLease = !!directory(scope.lease);
+	const generation = new RelayLifecycleLock(scope.lease).generation();
+	const finishSuperseded = () => {
+		if (!file) return true;
+		const current = readPending(file);
+		if (current && (current.identity !== pending.identity ||
+			("activity" in pending ? !("activity" in current) || current.activity !== pending.activity :
+				!("epoch" in current) || current.epoch !== pending.epoch) ||
+			!finishArchive(scope, file, current, false))) return false;
+		clearPending(file);
 		return true;
+	};
+
+	if ((!original && (!existingLease || !("activity" in pending))) ||
+		(original !== undefined && original !== pending.identity) || !matchesGeneration(pending, generation)) {
+		return finishSuperseded();
 	}
 
-	// Preflight before advancing the roster epoch, then let the shared cleanup
-	// fence recheck every slot and the legacy writer while it holds the lease.
-	verifyNoRelayWriters(workersDir(scope.key, scope.launchCwd));
-	let detached: string | undefined;
-	const closed = withClosedRelayRoster(scope.key, scope.launchCwd, (root) => {
-		if (identity(root) !== original) return false;
-		if (pendingFile) {
-			const pending = readPending(pendingFile);
-			if (!pending) return true;
-			const epoch = rosterEpoch(scope.lease);
-			// Our claim must immediately follow the recorded generation. Reopening
-			// and closing the same directory also supersedes the old shutdown.
-			if (epoch !== pending.epoch + 1 || pending.identity !== original) return false;
-			writePending(pendingFile, { identity: pending.identity, epoch });
-		} else if (queueEntries(scope).some((name) => JOB_NAME.test(name))) {
-			return false;
-		}
-
-		// The private per-key queue is on the sessions filesystem. A successful
-		// rename both fences the original pathname and publishes the retry job;
-		// no second write is needed if the foreground exits immediately after it.
-		ensureDirectory(scope.cleanup);
-		ensureDirectory(scope.queue);
-		const archive = path.join(scope.queue, `.retired-${randomUUID()}`);
-		fs.renameSync(root, archive);
-		detached = archive;
-		return true;
+	let superseded = false;
+	const complete = withClosedRelayRoster(scope.key, scope.launchCwd, {
+		existingLeaseOnly: existingLease,
+		inspect(root, heldGeneration) {
+			const current = file ? readPending(file) : pending;
+			const present = identity(root);
+			superseded = !current || !matchesGeneration(current, heldGeneration) ||
+				(present !== current.identity && (!!present || !file || !("activity" in current)));
+			return superseded ? "superseded" : "ready";
+		},
+		detach(root, heldGeneration) {
+			const current = file ? readPending(file) : pending;
+			if (!current || current.detached || identity(root) !== current.identity || !matchesGeneration(current, heldGeneration)) {
+				throw new Error("Relay cleanup target changed while being fenced.");
+			}
+			const bound = { identity: current.identity, activity: heldGeneration.activity };
+			if (!file && "retries" in intent) {
+				// Do not arm a direct retry until both writer fences are held.
+				intent.retries.set(scope.queue, current);
+				file = path.join(scope.queue, publishIntent(scope, bound));
+				intent.retries.set(scope.queue, true);
+			} else if (file && !("activity" in current)) {
+				writePending(file, bound);
+			}
+			if (!file || directory(archivePath(file))) throw new Error("Unverified relay cleanup archive target.");
+			fs.renameSync(root, archivePath(file));
+		},
+		finish() {
+			const current = file && readPending(file);
+			return Boolean(file && current && finishArchive(scope, file, current, true));
+		},
 	});
-	if (closed && pendingFile) clearPending(pendingFile);
-	return detached ?? closed;
+	if (!complete) return false;
+	if (superseded) return finishSuperseded();
+	if (file) clearPending(file);
+	return true;
 }
 
-function isPendingEntry(name: string): boolean {
-	return name.startsWith("pending-") && JOB_NAME.test(name);
-}
-
-function removeArchive(detached: string): boolean {
+function clean(scope: CleanupScope, retries?: DirectRetries): boolean {
 	try {
-		if (directory(detached)) fs.rmSync(detached, { recursive: true, force: true });
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-function clean(scope: CleanupScope, retries?: Set<string>): boolean {
-	try {
-		if (!directory(path.dirname(scope.sessions)) || !directory(scope.sessions)) return true;
+		if (!directory(path.dirname(scope.sessions)) || !directory(scope.sessions)) {
+			retries?.delete(scope.queue);
+			return true;
+		}
 		const entries = queueEntries(scope).filter((name) => JOB_NAME.test(name));
 		let complete = true;
-		if (entries.length > 0) {
-			retries?.add(scope.queue);
-			for (const name of entries) {
-				try {
-					const file = path.join(scope.queue, name);
-					const result = isPendingEntry(name) ? detachRoster(scope, file) : file;
-					if (!(typeof result === "string" ? removeArchive(result) : result)) complete = false;
-				} catch {
-					// A blocked retirement does not prevent retrying an isolated archive.
-					complete = false;
+		if (retries) {
+			const saved = retries.get(scope.queue);
+			if (entries.length) {
+				retries.set(scope.queue, true);
+			} else if (saved !== true) {
+				let request = saved;
+				if (!request) {
+					directory(path.dirname(scope.lease));
+					const lease = new RelayLifecycleLock(scope.lease);
+					const { activity } = lease.generation();
+					const original = identity(scope.root);
+					// Do not pair a replaced directory with another generation's intent.
+					if (!original || lease.generation().activity !== activity) return true;
+					request = { identity: original, activity };
 				}
+				complete = processIntent(scope, { candidate: request, retries });
 			}
-		} else if (retries && !retries.has(scope.queue)) {
-			const result = detachRoster(scope);
-			if (typeof result === "boolean") return result;
-			retries.add(scope.queue);
-			complete = removeArchive(result);
 		}
+		for (const name of entries.filter(isPendingEntry)) {
+			try {
+				if (!processIntent(scope, { file: path.join(scope.queue, name) })) complete = false;
+			} catch {
+				complete = false;
+			}
+		}
+		// Only older releases leave standalone archives. Never remove a modern
+		// archive except through its identity-bearing intent above.
+		const current = queueEntries(scope).filter((name) => JOB_NAME.test(name));
+		const reserved = new Set(current.filter(isPendingEntry).map((name) => readPending(path.join(scope.queue, name))?.identity));
+		for (const name of current) {
+			if (!name.startsWith(".retired-") && !name.startsWith(".lease-retired-")) continue;
+			try {
+				const file = path.join(scope.queue, name);
+				const present = identity(file);
+				if (present && (reserved.has(present) || !removeArchive(file, present))) complete = false;
+			} catch {
+				complete = false;
+			}
+		}
+		if (queueEntries(scope).some((name) => JOB_NAME.test(name) && name.startsWith(".archive-"))) complete = false;
 		if (complete) {
 			retries?.delete(scope.queue);
 			try { fs.rmdirSync(scope.queue); } catch { /* Nonempty or missing queues can be left alone. */ }
@@ -237,10 +300,14 @@ function clean(scope: CleanupScope, retries?: Set<string>): boolean {
 /** Remove a closed ephemeral roster or retry its queued cleanup. Returns false if work remains. */
 export function cleanupPreservedEphemeralWorkerDir(storageKey: string, launchCwd: string): boolean {
 	if (!isEphemeralKey(storageKey)) return false;
-	// Another foreground can recover the detached archive before our next retry.
-	// Remember that this call already detached the original, including on reload.
-	const global = globalThis as typeof globalThis & { [DIRECT_RETRIES]?: Set<string> };
-	return clean(scopeFor(storageKey, launchCwd), global[DIRECT_RETRIES] ??= new Set());
+	const globals = globalThis as typeof globalThis & { [DIRECT_RETRIES]?: DirectRetries; [LEGACY_DIRECT_RETRIES]?: Set<string> };
+	const retries = globals[DIRECT_RETRIES] ??= new Map();
+	const previous = globals[LEGACY_DIRECT_RETRIES];
+	const scope = scopeFor(storageKey, launchCwd);
+	// The v1 set means the caller already observed a durable job. Even if
+	// another process drained that queue, this retry must never retarget.
+	if (previous?.delete(scope.queue)) retries.set(scope.queue, true);
+	return clean(scope, retries);
 }
 
 /** Make one recovery pass only over recorded jobs in this launch's relay cache. */

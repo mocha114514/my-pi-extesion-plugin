@@ -113,6 +113,7 @@ export function createRelayBorderBadge(
 	let tui: TUI | undefined;
 	let border: EditorBorderHandle | undefined;
 	let hover: ReturnType<typeof createRelayRosterHover>;
+	let hoverRenderer: TUI | undefined;
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let disposed = false;
 	const breather = new BreathingColorController();
@@ -148,8 +149,30 @@ export function createRelayBorderBadge(
 		return ctx.ui.theme.fg(options.isPanelOpen() ? "accent" : "muted", LABEL_TEXT);
 	};
 
+	const syncHover = (host: TUI) => {
+		if (disposed || tui !== host) return;
+		// /settings can swap renderers behind the same widget TUI facade.
+		// The mouse tap and any preview belong to the concrete renderer.
+		const renderer = host.valueOf() as TUI;
+		if (renderer !== hoverRenderer) {
+			hover?.dispose(false);
+			hoverRenderer = renderer;
+			hover = createRelayRosterHover(renderer, {
+				label: LABEL_TEXT,
+				isActive: () => options.isActive(),
+				isPanelOpen: () => options.isPanelOpen(),
+				isCurrentRenderer: () => tui === host && host.valueOf() === renderer,
+				readRoster: () => options.readRoster(),
+				theme: () => ctx.ui.theme,
+			});
+		}
+		hover?.sync();
+	};
+
 	ctx.ui.setWidget(BORDER_WIDGET_KEY, (host) => {
-		hover?.dispose();
+		hover?.dispose(false);
+		hover = undefined;
+		hoverRenderer = undefined;
 		border?.dispose();
 		tui = host;
 		const mountedBorder = createEditorBorder(host, {
@@ -160,21 +183,13 @@ export function createRelayBorderBadge(
 			},
 		});
 		border = mountedBorder;
-		const mountedHover = createRelayRosterHover(host, {
-			label: LABEL_TEXT,
-			getAnchor: () => mountedBorder.getAnchor(),
-			isActive: () => options.isActive(),
-			isPanelOpen: () => options.isPanelOpen(),
-			readRoster: () => options.readRoster(),
-			theme: () => ctx.ui.theme,
-		});
-		hover = mountedHover;
 		mountedBorder.sync();
+		syncHover(host);
 		syncTimer();
 		return {
 			render: () => {
 				mountedBorder.sync();
-				mountedHover?.sync();
+				syncHover(host);
 				return [];
 			},
 			invalidate() {},
@@ -185,7 +200,7 @@ export function createRelayBorderBadge(
 		sync() {
 			if (disposed) return;
 			border?.sync();
-			hover?.sync();
+			if (tui) syncHover(tui);
 			syncTimer();
 			tui?.requestRender();
 		},
@@ -198,10 +213,13 @@ export function createRelayBorderBadge(
 			stopTimer();
 			border?.dispose();
 			border = undefined;
+			ctx.ui.setWidget(BORDER_WIDGET_KEY, undefined);
+			// Clear a painted preview immediately on the renderer it belongs to.
+			// If the facade switched, the old renderer must not touch the screen.
 			hover?.dispose();
 			hover = undefined;
+			hoverRenderer = undefined;
 			tui = undefined;
-			ctx.ui.setWidget(BORDER_WIDGET_KEY, undefined);
 		},
 	};
 }
