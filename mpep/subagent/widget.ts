@@ -129,29 +129,36 @@ class SubagentOverlay implements Component {
 		const modelW = Math.max(...rows.map((r) => plain(r.model)));
 		const thinkW = Math.max(...rows.map((r) => plain(r.thinking)));
 		const natural = idW + modelW + thinkW + 8 + 12;
-		const boxWidth = Math.max(36, Math.min(natural, width - 2));
+		const boxWidth = Math.max(0, Math.min(natural, width));
+		const slice = rows.slice(this.scrollOffset, this.scrollOffset + this.viewportCap);
+		if (boxWidth < Math.max(...rows.map(row => plain(row.status))) + 2) {
+			// A border is less useful than the state it would displace.
+			return slice.map(row => truncateToWidth(row.status, boxWidth, ""));
+		}
 
 		const border = (s: string) => theme.fg("dim", s);
 		const lines: string[] = [];
 
-		const topInner = Math.max(0, boxWidth - 2 - plain(title));
-		lines.push(border("╭") + theme.fg("accent", title) + border("─".repeat(topInner) + "╮"));
-
-		const slice = rows.slice(this.scrollOffset, this.scrollOffset + this.viewportCap);
+		const heading = truncateToWidth(title, boxWidth - 2, "");
+		const topInner = boxWidth - 2 - plain(heading);
+		lines.push(border("╭") + theme.fg("accent", heading) + border("─".repeat(topInner) + "╮"));
 		for (const row of slice) {
 			const columns = ` ${row.dot} ${row.id.padEnd(idW)}  ${row.model.padEnd(modelW)}  ${row.thinking.padEnd(thinkW)}`;
 			// Give the status its own width budget so a long ID or model does not
 			// hide a transition. Count terminal cells, not ANSI escape sequences.
-			const clipped = truncateToWidth(columns, boxWidth - 4 - plain(row.status), "");
-			const content = `${clipped}  ${row.status}`;
+			const available = boxWidth - 2 - plain(row.status);
+			const gap = Math.min(2, available);
+			const clipped = truncateToWidth(columns, available - gap, "");
+			const content = clipped + " ".repeat(gap) + row.status;
 			const pad = Math.max(0, boxWidth - 2 - plain(content));
 			lines.push(border("│") + content + " ".repeat(pad) + border("│"));
 		}
 
 		const scrolled = items.length > this.viewportCap;
 		const hint = scrolled ? ` ${this.scrollOffset + 1}-${Math.min(items.length, this.scrollOffset + this.viewportCap)}/${items.length} ` : "";
-		const bottomInner = Math.max(0, boxWidth - 2 - plain(hint));
-		lines.push(border(`╰${"─".repeat(bottomInner)}`) + theme.fg("dim", hint) + border("╯"));
+		const footer = truncateToWidth(hint, boxWidth - 2, "");
+		const bottomInner = boxWidth - 2 - plain(footer);
+		lines.push(border(`╰${"─".repeat(bottomInner)}`) + theme.fg("dim", footer) + border("╯"));
 		return lines;
 	}
 }
@@ -205,7 +212,7 @@ export function installSubagentWidget(ctx: ExtensionContext, pool: InstancePool)
 
 	// Request a generous allocation so wide terminals actually get a wide
 	// panel; the component renders within whatever width it is given.
-	const overlayWidth = () => Math.max(40, Math.min((tui?.terminal.columns || 100) - 4, 120));
+	const overlayWidth = () => Math.max(1, Math.min((tui?.terminal.columns ?? 100) - 2, 120));
 
 	const closeOverlay = () => {
 		overlayHandle?.hide();

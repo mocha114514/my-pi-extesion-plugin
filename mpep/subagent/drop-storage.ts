@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { DropStorage, finishRecordBarrier, renameCacheEntry } from "./durable-storage.ts";
+import { DropStorage, finishRecordBarrier, renameCacheEntry, syncCacheDirectories } from "./durable-storage.ts";
 import { assertDropRecoveryRoot, windowsDropRecoveryRoot, type DropRecoveryRoot } from "./lease.ts";
 import { WITNESS_PROOF } from "./windows-drop-history-witness.ts";
 
@@ -223,92 +223,229 @@ function legacyDropExists(parent: string, key: string, nonce: string): boolean {
 	}
 }
 
-/** A drained proof without either tombstone is useful only until the parent is durable. */
+/** The live-name rename is the commit point. With the old writer lease held,
+ * undo only a preparation still attached to this live directory. The caller
+ * must durably publish its migration ticket before moving the directory. */
+export function rollbackPreparedDrop(dir: string, leaseDir: string): void {
+	const marker = readMarker(dir);
+	if (!marker || !rootMatches(dir, marker.record)) return;
+	const { nonce } = marker.record;
+	const parent = path.dirname(dir);
+	const key = path.basename(dir);
+	const proofPath = proofName(leaseDir, nonce);
+	const hasCommittedName = () => entry(path.join(parent, shortDrop(key, nonce))) || legacyDropExists(parent, key, nonce) ||
+		entry(`${proofPath}.drained`);
+	if (hasCommittedName()) return;
+	const proof = readAnchor(proofPath);
+	if (proof ? !sameWitness(proof, marker) || proof.stat.nlink !== 2n : marker.stat.nlink !== 1n) return;
+	if (proof) fs.unlinkSync(proofPath);
+	// Seal the proof unlink first. An interruption now leaves an authentic
+	// marker with one link, not an orphan proof that would block migration.
+	syncCacheDirectories(leaseDir);
+	const markerPath = path.join(dir, ANCHOR);
+	finishRecordBarrier(markerPath);
+	const current = readMarker(dir);
+	if (current?.stat.nlink === 1n && sameWitness(current, marker) && rootMatches(dir, marker.record) && !hasCommittedName()) {
+		fs.unlinkSync(markerPath);
+	}
+}
+
+const ISOLATED_ROOT = "retired";
+
+function isolationPrefix(nonce: string): string {
+	return `.retired-isolation-${nonce}-`;
+}
+
+function findIsolation(leaseDir: string, nonce: string): string | undefined {
+	const prefix = isolationPrefix(nonce);
+	let hold: string | undefined;
+	for (const name of fs.readdirSync(leaseDir)) {
+		if (!name.startsWith(prefix) || !NONCE.test(name.slice(prefix.length))) continue;
+		const candidate = path.join(leaseDir, name);
+		if (!entry(candidate)?.isDirectory() || !entry(path.join(candidate, ISOLATED_ROOT))) continue;
+		if (hold) throw new Error(`Ambiguous subagent drop isolation: ${nonce}`);
+		hold = candidate;
+	}
+	return hold;
+}
+
+function dropLeasePath(leaseDir: string): string {
+	// Windows lease keys can be junctions. Only operate under their selected
+	// physical lease directory, whose ACL must protect the lease and proofs.
+	// POSIX barriers use the configured cache path, which may have symlink ancestors.
+	return process.platform === "win32" && entry(leaseDir) ? fs.realpathSync.native(leaseDir) : path.resolve(leaseDir);
+}
+
+function openDropDirectory(dir: string): number {
+	return fs.openSync(dir, process.platform === "win32" ? "r" : fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+}
+
+function sameDirectory(a: fs.BigIntStats | undefined, b: fs.BigIntStats): a is fs.BigIntStats {
+	return a?.isDirectory() === true && b.isDirectory() && a.ino !== 0n && a.ino === b.ino && a.dev === b.dev;
+}
+
+/** The lease namespace, unlike the retired session name, is reserved for cleanup. */
+async function finishIsolatedDrop(
+	dir: string, nonce: string, leaseDir: string, storage: DropStorage, proof: Witness,
+	location: { retired: string } | { hold: string },
+): Promise<void> {
+	const parent = path.dirname(dir);
+	const pending = proofName(leaseDir, nonce);
+	const done = `${pending}.drained`;
+	const leaseId = entry(leaseDir);
+	if (!leaseId?.isDirectory() || (process.platform !== "win32" &&
+		(leaseId.uid !== BigInt(process.geteuid!()) || (leaseId.mode & 0o022n) !== 0n))) {
+		throw new Error(`Unsafe subagent drop lease directory: ${leaseDir}`);
+	}
+	const checkLease = () => {
+		const current = entry(leaseDir);
+		if (!sameDirectory(current, leaseId) || current.mode !== leaseId.mode || current.uid !== leaseId.uid) {
+			throw new Error(`Subagent drop lease directory changed: ${leaseDir}`);
+		}
+	};
+	const pendingProof = readAnchor(pending);
+	if (pendingProof && !sameWitness(pendingProof, proof)) throw new Error(`Pending subagent drop proof changed: ${pending}`);
+	const requireProofs = () => {
+		if (!sameWitness(readAnchor(done), proof) || (pendingProof && !sameWitness(readAnchor(pending), proof))) {
+			throw new Error(`Subagent drop proofs changed: ${done}`);
+		}
+	};
+
+	// Establish a durable recovery ticket before moving the public name. Both
+	// proof links mean payload is still eligible for cleanup; .drained alone
+	// means only the original marker and an otherwise empty directory may go.
+	await storage.syncSurviving(parent);
+	checkLease();
+	if (!entry(done) && pendingProof) fs.linkSync(pending, done);
+	requireProofs();
+	await storage.sync(leaseDir);
+	checkLease();
+	requireProofs();
+	finishRecordBarrier(done);
+
+	const fresh = "retired" in location;
+	const hold = fresh ? path.join(leaseDir, isolationPrefix(nonce) + randomUUID()) : location.hold;
+	if (fresh) fs.mkdirSync(hold, { mode: 0o700 });
+	const isolated = path.join(hold, ISOLATED_ROOT);
+	const holdFd = openDropDirectory(hold);
+	try {
+		const holdId = fs.fstatSync(holdFd, { bigint: true });
+		const checkHold = () => {
+			checkLease();
+			const named = entry(hold);
+			if (!sameDirectory(named, holdId) || (process.platform !== "win32" &&
+				(named.uid !== BigInt(process.geteuid!()) || (named.mode & 0o077n) !== 0n))) {
+				throw new Error(`Subagent drop isolation directory changed: ${hold}`);
+			}
+		};
+		checkHold();
+		const source = fresh ? location.retired : isolated;
+		if (!isAnchored(source, proof)) throw new Error(`Subagent drop lost its anchor: ${source}`);
+		const fd = openDropDirectory(source);
+		try {
+			if (!identityMatches(fs.fstatSync(fd, { bigint: true }), proof.record)) {
+				throw new Error(`Subagent drop directory changed: ${source}`);
+			}
+			const checkIsolated = () => {
+				checkHold();
+				if (!isAnchored(isolated, proof)) throw new Error(`Subagent drop lost its isolated anchor: ${isolated}`);
+			};
+			if (source !== isolated) {
+				// Make the receiving namespace durable before the same-volume move.
+				// The source can change during rename: the result grants no authority
+				// until reauthenticated. Never restore over a public replacement.
+				await storage.sync(hold);
+				checkHold();
+				if (entry(isolated) || !isAnchored(source, proof)) throw new Error(`Subagent drop isolation paths changed: ${source}`);
+				fs.renameSync(source, isolated);
+			}
+			checkIsolated();
+			await storage.sync(hold);
+			await storage.syncSurviving(parent);
+			requireProofs();
+			checkIsolated();
+
+			if (pendingProof) {
+				const prefix = Buffer.from(`${isolated}/`);
+				for (const name of payloadNames(isolated)) {
+					if (isAnchorName(name)) continue;
+					checkIsolated();
+					// Preserve the original POSIX name bytes, including invalid UTF-8.
+					const payload = typeof name === "string" ? path.join(isolated, name) : Buffer.concat([prefix, name]);
+					fs.rmSync(payload, { recursive: true, force: true });
+				}
+				await storage.sync(isolated);
+				requireProofs();
+				checkIsolated();
+				fs.unlinkSync(pending);
+				await storage.sync(leaseDir);
+			}
+			if (!sameWitness(readAnchor(done), proof)) throw new Error(`Drained subagent drop proof changed: ${done}`);
+			finishRecordBarrier(done);
+			checkIsolated();
+			const names = payloadNames(isolated);
+			if (names.length !== 1 || !isAnchorName(names[0])) {
+				throw new Error(`Drained subagent directory acquired new contents: ${isolated}`);
+			}
+			checkIsolated();
+			const marker = path.join(isolated, ANCHOR);
+			fs.unlinkSync(marker);
+			try {
+				checkHold();
+				if (!rootMatches(isolated, proof.record)) throw new Error(`Isolated subagent drop directory changed: ${isolated}`);
+				fs.rmdirSync(isolated);
+			} catch (error) {
+				// Keep the root pinned while restoring the witness after an ordinary
+				// failure. A crash without the marker leaves an unprovable shell.
+				checkHold();
+				if (rootMatches(isolated, proof.record) && sameWitness(readAnchor(done), proof)) {
+					try { fs.linkSync(done, marker); } catch { /* Preserve an unproven shell instead. */ }
+				}
+				throw error;
+			}
+		} finally { fs.closeSync(fd); }
+		checkHold();
+		fs.rmdirSync(hold);
+	} finally { fs.closeSync(holdFd); }
+	await storage.sync(leaseDir);
+}
+
+/** Recover isolated drops through the existing drained-proof discovery path. */
 export async function reapOrphanDrop(dir: string, nonce: string, leaseDir: string, storage: DropStorage): Promise<void> {
+	if (!NONCE.test(nonce)) return;
+	leaseDir = dropLeasePath(leaseDir);
 	const parent = path.dirname(dir);
 	const key = path.basename(dir);
 	const done = `${proofName(leaseDir, nonce)}.drained`;
 	const proof = readAnchor(done);
-	if (proof?.record.nonce !== nonce || proof.stat.nlink !== 1n) return;
-	const tombstonesAbsent = () => !entry(path.join(parent, shortDrop(key, nonce))) && !legacyDropExists(parent, key, nonce);
-	if (!tombstonesAbsent() || rootMatches(dir, proof.record)) return;
+	if (proof?.record.nonce !== nonce) return;
+	const hold = findIsolation(leaseDir, nonce);
+	if (hold) await finishIsolatedDrop(dir, nonce, leaseDir, storage, proof, { hold });
+	const canReap = () => !entry(path.join(parent, shortDrop(key, nonce))) &&
+		!legacyDropExists(parent, key, nonce) && !rootMatches(dir, proof.record);
+	if (!canReap()) return;
 	await storage.syncSurviving(parent);
+	// A failure after rmdir can leave a replayable removal in the lease tree.
+	await storage.sync(leaseDir);
 	const current = readAnchor(done);
-	if (current?.stat.nlink === 1n && sameWitness(current, proof) && tombstonesAbsent() && !rootMatches(dir, proof.record)) {
-		// This surviving same-device proof seals the tombstone's removal before
-		// the proof itself is discarded. Replaying the proof unlink is harmless.
+	if (current?.stat.nlink === 1n && sameWitness(current, proof) && canReap() && !findIsolation(leaseDir, nonce)) {
 		finishRecordBarrier(done);
 		fs.unlinkSync(done);
 	}
 }
 
-/** Only remove payload while both links still identify this exact incarnation. */
+/** Never destructively traverse the public retirement name. */
 export async function finishDrop(dir: string, drop: Drop, leaseDir: string, storage: DropStorage): Promise<void> {
 	const { retired, nonce } = drop;
+	if (!NONCE.test(nonce)) throw new Error(`Invalid subagent drop nonce: ${nonce}`);
+	leaseDir = dropLeasePath(leaseDir);
 	const pending = proofName(leaseDir, nonce);
-	const done = `${pending}.drained`;
-	const drained = readAnchor(done);
+	const drained = readAnchor(`${pending}.drained`);
+	if (!entry(retired) || (drained && findIsolation(leaseDir, nonce))) return reapOrphanDrop(dir, nonce, leaseDir, storage);
 	const proof = drained ?? readAnchor(pending);
-	const parent = path.dirname(retired);
-	if (!entry(retired)) return reapOrphanDrop(dir, nonce, leaseDir, storage);
-	if (proof?.record.nonce !== nonce) throw new Error(`No matching proof for retired subagent directory: ${retired}`);
-	if (!drained) {
-		// Make the retirement durable before deleting anything. Otherwise a crash
-		// could put a partially removed payload back at the live name.
-		await storage.sync(parent);
-		if (!sameWitness(readAnchor(pending), proof) || !isAnchored(retired, proof)) {
-			throw new Error(`Retired subagent directory lost its anchor: ${retired}`);
-		}
-		finishRecordBarrier(pending);
-		const prefix = Buffer.from(`${retired}/`);
-		for (const name of payloadNames(retired)) {
-			if (isAnchorName(name)) continue;
-			if (!isAnchored(retired, proof)) throw new Error(`Retired subagent directory changed during cleanup: ${retired}`);
-			// Pass the original bytes to Node's recursive removal so a raw POSIX
-			// name can never be redirected to its UTF-8 replacement-character lookalike.
-			const payload = typeof name === "string" ? path.join(retired, name) : Buffer.concat([prefix, name]);
-			fs.rmSync(payload, { recursive: true, force: true });
-		}
-		await storage.drain(retired, pending, done);
-	} else {
-		// A previous drain can fail after moving the proof but before sealing it.
-		// Repeat the terminal barrier before consuming the marker in the payload.
-		await storage.sync(leaseDir);
+	if (proof?.record.nonce !== nonce || !isAnchored(retired, proof)) {
+		throw new Error(`No matching proof for retired subagent directory: ${retired}`);
 	}
-	if (!sameWitness(readAnchor(done), proof)) throw new Error(`Drained subagent drop proof changed: ${done}`);
-	finishRecordBarrier(done);
-	if (isAnchored(retired, proof)) {
-		const fd = fs.openSync(retired, "r");
-		try {
-			// Pin the directory ID until after the final empty-only rmdir. A
-			// replacement cannot recycle it after we consume the marker.
-			if (!identityMatches(fs.fstatSync(fd, { bigint: true }), proof.record) || !isAnchored(retired, proof)) {
-				throw new Error(`Drained subagent directory changed: ${retired}`);
-			}
-			const entries = payloadNames(retired);
-			if (entries.length !== 1 || !isAnchorName(entries[0])) {
-				throw new Error(`Drained subagent directory acquired new contents: ${retired}`);
-			}
-			const marker = path.join(retired, ANCHOR);
-			fs.unlinkSync(marker);
-			if (rootMatches(retired, proof.record)) {
-				try { fs.rmdirSync(retired); }
-				catch (error) {
-					// Restore the link only while the pinned directory still owns the name.
-					if (rootMatches(retired, proof.record)) {
-						try { fs.linkSync(done, marker); } catch { /* Preserve an unproven shell instead. */ }
-					}
-					throw error;
-				}
-			}
-		} finally { fs.closeSync(fd); }
-	}
-	// If interrupted between unlink and rmdir, any unprovable shell/replacement
-	// stays untouched. A second link means the witness is still in use elsewhere.
-	await storage.syncSurviving(parent);
-	const current = readAnchor(done);
-	if (current?.stat.nlink === 1n && sameWitness(current, proof) && !rootMatches(dir, proof.record)) {
-		finishRecordBarrier(done);
-		fs.unlinkSync(done);
-	}
+	await finishIsolatedDrop(dir, nonce, leaseDir, storage, proof, { retired });
+	await reapOrphanDrop(dir, nonce, leaseDir, storage);
 }

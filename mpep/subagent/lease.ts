@@ -1,13 +1,18 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import { hostname } from "node:os";
-import { basename, dirname, join, sep, toNamespacedPath } from "node:path";
-import { finishRecordBarrier, syncCacheDirectories } from "./durable-storage.ts";
+import { hostname, tmpdir } from "node:os";
+import { basename, dirname, join, relative, sep, toNamespacedPath } from "node:path";
+import { finishRecordBarrier, publishDurable, syncCacheDirectories, syncFile } from "./durable-storage.ts";
+import {
+	isStoredPreflightAsset, recoverPreflightAsset, storePreflightAsset,
+	type OwnedPreflightDirectory, type PreflightRoots, type StoredPreflightAsset,
+} from "./extension-preflight-assets.ts";
+import { subagentRoot } from "./paths.ts";
 import { comparePosixLeaseIdentity, getPosixLeaseIdentity, type PosixLeaseIdentity } from "./posix-lease-identity.ts";
 import { recoverPosixProcessTree, syncPosixDirectory, type PosixProcessTree } from "./posix-process-supervisor.ts";
 import { getSelfStartId, linuxZombieOwner, processStartIdsProveReuse, readProcessStartId } from "./process-reaper.ts";
 import type { WriterRecovery } from "./storage-recovery.ts";
-import { getWindowsBootId, isPriorWindowsBoot, recoverWindowsProcessTree, type WindowsProcessTree } from "./windows-process-job.ts";
+import { compareWindowsLeaseBoot, getWindowsBootId, recoverWindowsProcessTree, type WindowsProcessTree } from "./windows-process-job.ts";
 
 interface ProcessIdentity {
 	pid: number;
@@ -23,7 +28,45 @@ interface Owner extends ProcessIdentity {
 }
 
 type WriterTree = WindowsProcessTree | PosixProcessTree;
-type PendingWriter = Pick<ForeignOwner, "writerPid" | "writerKind" | "writerReceiptRetry">;
+type PendingWriter = Pick<ForeignOwner, "writerPid" | "writerKind" | "writerReceiptRetry" | "preflight">;
+
+export interface PreflightJournal {
+	readonly receipt: string;
+	start(): void;
+	spawned(pid: number): void;
+	/** Record only assets still owned by this attempt, after containment drained. */
+	drained(assets: readonly OwnedPreflightDirectory[]): void;
+	finish(): void;
+}
+
+export type PreparePreflight = (tree: WriterTree, assets: readonly OwnedPreflightDirectory[]) => PreflightJournal;
+
+type PreflightRecord = { state: "stopped" } | {
+	state: "starting" | "spawned" | "drained";
+	tree: WriterTree;
+	assets: readonly StoredPreflightAsset[];
+	pid?: number;
+};
+
+const PREFLIGHT_TOKEN = "[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}";
+const PREFLIGHT_JOURNAL = new RegExp(`^owner\\.json\\.preflight-(${PREFLIGHT_TOKEN})\\.json$`);
+
+function preflightRoots(leaseDir: string): PreflightRoots {
+	const root = subagentRoot();
+	const leaseRoot = join(root, "leases");
+	const sessionKey = /^v[23]-[a-f0-9]{64}$/;
+	let [session, ...parts] = relative(leaseRoot, leaseDir).split(sep);
+	// Cold drop can elect on a verified physical path under a reserved subtree.
+	// Use the configured lease root in either spelling, not a name in the record.
+	if (process.platform === "win32" && !sessionKey.test(session)) {
+		try { [session, ...parts] = relative(fs.realpathSync.native(leaseRoot), leaseDir).split(sep); }
+		catch { /* An unresolvable root supplies no mailbox authority. */ }
+	}
+	const instance = parts.at(-1);
+	const mailbox = sessionKey.test(session) && instance && /^[a-z0-9_-]+$/.test(instance)
+		? join(root, "sessions", session, instance) : undefined;
+	return { scratch: tmpdir(), agentDir: dirname(dirname(root)), mailbox };
+}
 
 type Writer = { state: "stopped" } | (
 	({ state: "starting" } | ({ state: "spawned"; pidKind?: "windows-supervisor" | "posix-supervisor" } & ProcessIdentity)) & { tree?: WriterTree }
@@ -114,6 +157,53 @@ function pendingWriter(slot: string): PendingWriter | undefined {
 		...((recovery === "retryable" || (tree.kind === "posix-supervisor" && recovery === "draining")) &&
 			{ writerReceiptRetry: true as const }),
 	};
+}
+
+function preflightReceipt(file: string, tree: WriterTree): string {
+	return `${file.slice(0, -5)}${tree.kind === "posix-supervisor" ? ".posix" : ""}`;
+}
+
+/** Called only after proving the election owner and its RPC writer cannot write. */
+function pendingPreflight(slot: string, priorBoot: boolean): PendingWriter | undefined {
+	const dir = dirname(slot);
+	const roots = preflightRoots(dirname(dirname(dir)));
+	let entries: string[];
+	try { entries = fs.readdirSync(dir); }
+	catch { return { preflight: true, writerReceiptRetry: true }; }
+	for (const name of entries) {
+		const match = PREFLIGHT_JOURNAL.exec(name);
+		if (!match) continue;
+		const file = join(dir, name);
+		let record: PreflightRecord | null | undefined;
+		try {
+			const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+			if (!stat?.isFile() || stat.size > 8192) return { preflight: true };
+			record = readRecord<PreflightRecord>(file);
+		}
+		catch (error) {
+			return { preflight: true, ...(error instanceof SyntaxError ? {} : { writerReceiptRetry: true }) };
+		}
+		if (record?.state === "stopped") continue;
+		if (!record || !["starting", "spawned", "drained"].includes(record.state) || record.tree?.token !== match[1] ||
+			!["posix-supervisor", "windows-job"].includes(record.tree.kind) || !Array.isArray(record.assets) ||
+			record.assets.length > 2 || !record.assets.every(isStoredPreflightAsset)) return { preflight: true };
+		const { tree } = record;
+		const pending = { preflight: true as const, writerKind: tree.kind,
+			writerPid: isProcessIdentity(record) ? record.pid : undefined };
+		if (!priorBoot && record.state !== "drained") {
+			const receipt = preflightReceipt(file, tree);
+			const recovery = tree.kind === "windows-job" ? recoverWindowsProcessTree(tree.token, receipt) :
+				process.platform === "linux" || process.platform === "darwin"
+					? recoverPosixProcessTree(receipt, record.state === "starting") : "blocked";
+			if (recovery !== "confirmed") return { ...pending,
+				...((recovery === "draining" || recovery === "retryable") && { writerReceiptRetry: true as const }) };
+		}
+		try {
+			for (const asset of record.assets) recoverPreflightAsset(asset, roots);
+		} catch {
+			return { ...pending, writerReceiptRetry: true };
+		}
+	}
 }
 
 function publishRecord(target: string, record: Owner | Writer | number, durable = false): void {
@@ -215,6 +305,7 @@ export class InstanceLease {
 	private readonly owner: Owner;
 	private readonly witnessRoot?: WitnessRootIdentity;
 	private writerTree?: WriterTree;
+	private readonly preparing = new Set<string>();
 
 	constructor(slot: string, owner: Owner, witnessRoot?: WitnessRootIdentity) {
 		this.slot = slot;
@@ -258,6 +349,7 @@ export class InstanceLease {
 
 	release(): void {
 		this.assertHeld();
+		if (this.preparing.size) throw new Error("Cannot release a lease with unfinished installer preflights.");
 		mark(`${this.slot}.released`);
 	}
 
@@ -276,7 +368,56 @@ export class InstanceLease {
 		publishOwner(rolling, next, {
 			pid: process.pid, host: MIGRATED_LEASE_HOST, token: randomUUID(), migrationTarget: target,
 		}, true);
-		finishMigrationFence(rolling, join(rolling, String(next), "owner.json"));
+		confirmMigrationFence(dirname(rolling), target);
+	}
+
+	/** An installer gets its own durable gate and never edits the RPC journal. */
+	preparePreflight(tree: WriterTree, assets: readonly OwnedPreflightDirectory[]): PreflightJournal {
+		this.assertHeld();
+		if (!PREFLIGHT_JOURNAL.test(`owner.json.preflight-${tree.token}.json`) || this.preparing.has(tree.token) || assets.length > 2) {
+			throw new Error("Invalid installer preflight registration.");
+		}
+		const roots = preflightRoots(dirname(dirname(dirname(this.slot))));
+		const entries = new Map(assets.map(asset => [asset, storePreflightAsset(asset, roots)]));
+		const file = `${this.slot}.preflight-${tree.token}.json`;
+		const receipt = preflightReceipt(file, tree);
+		let state: PreflightRecord | undefined;
+		const publish = (next: PreflightRecord) => {
+			this.assertHeld();
+			publishDurable(file, JSON.stringify(next));
+			state = next;
+		};
+		this.preparing.add(tree.token);
+		return {
+			receipt,
+			// The caller can still close this handle if the first barrier fails
+			// after publication. No supervisor has been launched in that case.
+			start: () => {
+				if (state) throw new Error("Installer preflight already registered.");
+				publish({ state: "starting", tree, assets: [...entries.values()] });
+			},
+			spawned: (pid) => {
+				if (state?.state !== "starting" || !isProcessIdentity({ pid })) throw new Error("Invalid preflight supervisor identity.");
+				publish({ state: "spawned", tree, assets: state.assets, pid });
+			},
+			drained: (remaining) => {
+				const evidence = remaining.map(asset => entries.get(asset));
+				const previous = state?.state === "stopped" ? undefined : state?.assets;
+				if (state?.state === "stopped" || evidence.some(asset => !asset || (previous && !previous.includes(asset)))) {
+					throw new Error("Cannot add relinquished installer cleanup evidence.");
+				}
+				publish({ state: "drained", tree, assets: evidence as StoredPreflightAsset[] });
+			},
+			finish: () => {
+				if (state?.state === "stopped") return;
+				if (state?.state !== "drained") throw new Error("Cannot close an installer preflight before drain.");
+				publish({ state: "stopped" });
+				this.preparing.delete(tree.token);
+				for (const suffix of tree.kind === "posix-supervisor" ? [""] : [".armed", ".drained"]) {
+					try { fs.unlinkSync(`${receipt}${suffix}`); } catch { /* Inert after the stopped record. */ }
+				}
+			},
+		};
 	}
 
 	prepareWriter(tree?: WriterTree): string | undefined {
@@ -336,6 +477,7 @@ export interface ForeignOwner {
 	writerKind?: "windows-job" | "posix-supervisor";
 	/** Recheck transient receipt I/O or an armed POSIX gate still missing its drain proof. */
 	writerReceiptRetry?: true;
+	preflight?: true;
 	/** Only a sealed legacy election can name the migration destination. */
 	migrationTarget?: string;
 }
@@ -421,22 +563,34 @@ function readTip(dir: string, floorFile: string) {
 	}
 }
 
-function finishMigrationFence(rolling: string, ownerFile: string): void {
-	syncCacheDirectories(rolling);
-	// The lease can be on a different Darwin volume from the payload. A full
-	// flush of moved metadata cannot seal this old election's write cache.
-	finishRecordBarrier(ownerFile);
-}
-
-/** Verify and reseal a previously published migration fence without electing on the old key. */
+/** Verify and reseal a published migration fence, including the paths old readers follow to find it. */
 export function confirmMigrationFence(dir: string, target: string): void {
 	const rolling = join(dir, ".rolling");
-	const { previous } = readTip(rolling, join(rolling, ".floor"));
-	if (previous?.owner.host !== MIGRATED_LEASE_HOST || previous.owner.migrationTarget !== target ||
+	const legacyFloor = join(dir, ".floor");
+	const rollingFloor = join(rolling, ".floor");
+	const legacy = readTip(dir, legacyFloor);
+	const sealed = readTip(rolling, rollingFloor);
+	const { previous } = sealed;
+	if (legacy.previous?.owner.host !== SEALED_LEGACY_HOST || hasMarker(`${legacy.previous.slot}.released`) ||
+		previous?.owner.host !== MIGRATED_LEASE_HOST || previous.owner.migrationTarget !== target ||
 		hasMarker(`${previous.slot}.released`)) {
 		throw new LeaseLostError("Cannot verify the legacy subagent migration fence.");
 	}
-	finishMigrationFence(rolling, previous.slot);
+	// A surviving tip is not a fence if a floor or any earlier slot on its
+	// addressing prefix can roll back. Pre-rolling readers may start at zero
+	// regardless of the stored floor; rolling readers start at their floor.
+	for (const [root, floorFile, start, end] of [
+		[dir, legacyFloor, 0, legacy.generation], [rolling, rollingFloor, sealed.floor, sealed.generation],
+	] as const) {
+		if (fs.lstatSync(floorFile, { throwIfNoEntry: false })) syncFile(floorFile);
+		for (let generation = start; generation < end; generation++) {
+			const slot = join(root, String(generation));
+			syncFile(join(slot, "owner.json"));
+			syncCacheDirectories(slot);
+		}
+	}
+	// A full flush of moved metadata cannot seal the old lease volume on Darwin.
+	finishRecordBarrier(previous.slot);
 }
 
 /** Publish complete, non-replaceable election slots; the floor fences delayed contenders. */
@@ -453,13 +607,14 @@ function elect(dir: string, sealLegacy: boolean, witnessRoot?: WitnessRootIdenti
 			}
 			const posixBoot = previous.owner.posixIdentity === undefined ? undefined :
 				comparePosixLeaseIdentity(previous.owner.posixIdentity, posixIdentity ??= getPosixLeaseIdentity());
-			const priorBoot = posixBoot === "prior-boot" ||
-				(posixBoot === undefined && host === localHost && isPriorWindowsBoot(previous.owner.windowsBootId));
+			const windowsBoot = process.platform === "win32" && previous.owner.windowsBootId !== undefined ?
+				compareWindowsLeaseBoot(previous.owner.windowsBootId) : undefined;
+			const boot = posixBoot ?? windowsBoot;
 			// A verified prior boot rules out both the owner and every writer.
-			// Otherwise only a matching POSIX PID view, or the legacy rule for
-			// records without POSIX evidence, permits local process/receipt checks.
-			if (!priorBoot) {
-				const local = posixBoot === undefined ? host === localHost : posixBoot === "same-boot";
+			// Otherwise use a verified local process view. Hostname compatibility
+			// applies only to historical records without that platform's evidence.
+			if (boot !== "prior-boot") {
+				const local = boot === undefined ? host === localHost : boot === "same-boot";
 				const ownerExited = local && ((posixBoot === "same-boot" && linuxZombieOwner(pid)) || processProvenDead(previous.owner));
 				if (!ownerExited) {
 					if (readFloor(floorFile) !== floor) continue;
@@ -471,6 +626,11 @@ function elect(dir: string, sealLegacy: boolean, witnessRoot?: WitnessRootIdenti
 					if (readFloor(floorFile) !== floor) continue;
 					return { foreignOwner: { pid, host, unconfirmedReap: true, ...writer } };
 				}
+			}
+			const installer = pendingPreflight(previous.slot, boot === "prior-boot");
+			if (installer) {
+				if (readFloor(floorFile) !== floor) continue;
+				return { foreignOwner: { pid, host, unconfirmedReap: true, ...installer } };
 			}
 		}
 

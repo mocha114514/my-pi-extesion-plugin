@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import { dirname, join, toNamespacedPath } from "node:path";
 import { hasTemporaryLeaseCleanup, releaseUnregisteredLease } from "./drop-cleanup.ts";
+import { rollbackPreparedDrop } from "./drop-storage.ts";
 import { finishRecordBarrier, publishDurable, syncCacheDirectories, syncFile } from "./durable-storage.ts";
 import { claimInstanceLease, confirmMigrationFence, type InstanceLease } from "./lease.ts";
 import { isValidMeta, META_FILE, SAFE_ID, type InstanceMeta } from "./mailbox-meta.ts";
@@ -11,7 +12,7 @@ import {
 
 const MOVE_PENDING = ".main-session-migration.json";
 
-export type LegacyMigrationState = "migrated" | "unproven" | "unfenced" | "busy" | "conflict" | "unavailable";
+export type LegacyMigrationState = "migrated" | "unproven" | "unfenced" | "pending" | "busy" | "conflict" | "unavailable";
 
 export interface LegacyMigrationResult {
 	readonly layout: "session-id" | "v2";
@@ -35,6 +36,9 @@ export class PendingLegacyMoveError extends Error {
 
 interface LegacyProbeOptions {
 	readonly onVerified?: (mailbox: VerifiedLegacyMailbox) => void;
+	readonly onAbsent?: (layout: LegacyMigrationResult["layout"], name: string) => void;
+	/** Enumerate candidates anew but check their identities only, never migrate them. */
+	readonly suffix?: string;
 	/** Creation reserves the canonical slot without importing a different raw ID. */
 	readonly reserveCanonical?: boolean;
 	/** Previously verified spellings supplement the two historical point paths. */
@@ -146,7 +150,7 @@ export function canRecoverLegacyDrops(identity: MainSessionIdentity, key: string
 	return !plainDirectory(dirname(dir)) || !plainDirectory(dir) || readBoundMeta(dir, key, identity) !== undefined;
 }
 
-function moveV2(move: Move): LegacyMigrationState {
+function moveV2(move: Move, matchesRelease?: (meta: InstanceMeta) => boolean): LegacyMigrationState {
 	const { from, to, oldKey, newKey, key, meta, expected } = move;
 	const oldLeaseDir = instanceLeaseDir(oldKey, key);
 	const newLeaseDir = instanceLeaseDir(newKey, key);
@@ -169,9 +173,14 @@ function moveV2(move: Move): LegacyMigrationState {
 		}
 		if (!plainDirectory(dirname(from)) || !plainDirectory(from)) return "unavailable";
 		const current = readBoundMeta(from, key, expected);
-		if (!current || !sameMailbox(current, meta)) return "unavailable";
-		// Drop witnesses live at the old lease path. Leave unresolved drops to
-		// that layout rather than reinterpreting them under a new lease root.
+		if (!current || !sameMailbox(current, meta) || (matchesRelease && !matchesRelease(current))) return "unavailable";
+		// A prepared drop did not commit: the authenticated mailbox is still at
+		// its live name. Roll back only that preparation under the old writer
+		// lease. Unresolved receipts still belong to the old layout.
+		if (source && fs.lstatSync(join(from, ".drop-anchor"), { throwIfNoEntry: false })) {
+			source.assertHeld();
+			rollbackPreparedDrop(from, oldLeaseDir);
+		}
 		if (fs.lstatSync(join(from, ".drop-anchor"), { throwIfNoEntry: false }) ||
 			fs.readdirSync(oldLeaseDir).some(name => name.startsWith(".drop-"))) return "busy";
 		const parent = dirname(to);
@@ -190,6 +199,24 @@ function moveV2(move: Move): LegacyMigrationState {
 		if (source) releaseUnregisteredLease(oldKey, oldLeaseDir, source);
 		releaseUnregisteredLease(newKey, newLeaseDir, destination.lease);
 	}
+}
+
+/** Historical releases name a lossy v2 key. Authenticate the main-session binding
+ * and the released incarnation before touching either lease. */
+export function migrateReleasedV2Mailbox(
+	identity: MainSessionIdentity, id: string, matches: (meta: InstanceMeta) => boolean,
+): "migrated" | "unrelated" | "retry" {
+	const key = canonicalId(id);
+	const oldKey = legacyV2MainSessionKey(identity);
+	const newKey = mainSessionStorageKey(identity);
+	const from = instanceDir(oldKey, key);
+	try {
+		if (!plainDirectory(dirname(from)) || !plainDirectory(from)) return "unrelated";
+		const meta = readBoundMeta(from, key, identity);
+		if (!meta || meta.id !== id || !matches(meta)) return "unrelated";
+		return moveV2({ from, to: instanceDir(newKey, key), oldKey, newKey, key, meta, expected: identity }, matches) === "migrated"
+			? "migrated" : "retry";
+	} catch { return "retry"; }
 }
 
 /** Probe legacy candidates on startup/list, or just one key for exact access.
@@ -225,12 +252,20 @@ export function migrateLegacyMainSession(
 			}
 		}
 	}
+	const refKey = options.suffix === undefined ? undefined : canonicalId(options.suffix);
+	const inScope = (key: string) => refKey === undefined || key === refKey || key.endsWith(`-${refKey}`);
 	for (const { layout, parent } of layouts) {
+		const remembered = options.known?.filter(row => row.layout === layout && inScope(row.key) &&
+			(instanceId === undefined || row.key === canonicalId(instanceId))) ?? [];
 		let names: string[];
 		try {
-			if (!plainDirectory(parent)) continue;
+			if (!plainDirectory(parent)) {
+				for (const row of remembered) options.onAbsent?.(layout, row.name);
+				continue;
+			}
 			if (instanceId === undefined) {
-				names = fs.readdirSync(parent, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name);
+				const entries = fs.readdirSync(parent, { withFileTypes: true });
+				names = [...new Set([...remembered.map(row => row.name), ...entries.filter(entry => entry.isDirectory()).map(entry => entry.name)])];
 			} else {
 				const key = canonicalId(instanceId);
 				if (layout === "v2") names = [key];
@@ -239,8 +274,7 @@ export function migrateLegacyMainSession(
 					// publication on a case-sensitive volume is absent from our prior snapshot;
 					// consult this legacy parent, but inspect metadata only for matching keys.
 					const aliases = fs.readdirSync(parent).filter(name => SAFE_ID.test(name) && canonicalId(name) === key);
-					const known = options.known?.filter(row => row.layout === layout && row.key === key).map(row => row.name) ?? [];
-					names = [...new Set([key, sanitizeId(instanceId), ...known, ...aliases])];
+					names = [...new Set([key, sanitizeId(instanceId), ...remembered.map(row => row.name), ...aliases])];
 				}
 			}
 		} catch {
@@ -250,12 +284,15 @@ export function migrateLegacyMainSession(
 		for (const name of names) {
 			if (!SAFE_ID.test(name)) continue;
 			const key = canonicalId(name);
-			if (layout === "v2" && key !== name) continue;
+			if (!inScope(key) || (layout === "v2" && key !== name)) continue;
 			const from = join(parent, name);
 			let meta: InstanceMeta | undefined;
 			let state: LegacyMigrationState;
 			try {
-				if (!plainDirectory(from)) continue;
+				if (!plainDirectory(from)) {
+					options.onAbsent?.(layout, name);
+					continue;
+				}
 				meta = readBoundMeta(from, key, identity);
 				if (!meta) state = "unproven";
 				else if (instanceId !== undefined && meta.id !== instanceId) {
@@ -263,6 +300,7 @@ export function migrateLegacyMainSession(
 					state = "conflict";
 				// Creating a lease now would not fence a still-open pre-v2 pool.
 				} else if (layout === "session-id") state = "unfenced";
+				else if (refKey !== undefined) state = "pending";
 				else state = moveV2({ from, to: instanceDir(newKey, key), oldKey, newKey, key, meta, expected: identity });
 			} catch { state = "unavailable"; }
 			if (meta && state !== "unproven") options.onVerified?.({ layout, key, name, state, id: meta.id });

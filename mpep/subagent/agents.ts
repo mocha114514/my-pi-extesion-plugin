@@ -11,8 +11,8 @@
  *   model         model pattern, e.g. "anthropic/claude-haiku-4-5"; inherits the
  *                 dispatching session's model when omitted
  *   thinking      off|minimal|low|medium|high|xhigh|max; inherits when omitted
- *   tools         allowlist of tool names (comma string or YAML array)
- *   exclude_tools denylist of tool names (mutually exclusive with `tools`)
+ *   tools         tool allowlist, or initial +name/-name modifiers on supported Pi hosts
+ *   exclude_tools hard denylist, applied independently of `tools`
  *   mcp           MCP server names from Pi's mcp.json (array or comma string).
  *                 Only configured, enabled servers connect; unknown names are ignored.
  *                 Omitted or empty means no MCP. Existing config is never changed.
@@ -24,6 +24,7 @@
  *                 (--no-extensions); each plugin keeps its own guards.
  */
 
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
@@ -151,9 +152,8 @@ export function discoverAgents(): AgentConfig[] {
 }
 
 /**
- * Built-in preset agents, seeded into the agents directory on load. Any preset
- * whose file is missing gets (re)written; existing files are never touched, so
- * user edits survive. Design borrows from oh-my-pi's built-in agents:
+ * Built-in preset agents, synchronized by filename on load. Other role files
+ * are left alone. Design borrows from oh-my-pi's built-in agents:
  * XML-sectioned bodies, MUST/NEVER behavior wording, and a structured output
  * contract per agent. Descriptions stay objective (what the agent is for),
  * without coercive "MUST use" framing that would cause over-eager delegation.
@@ -226,7 +226,7 @@ Keep going until the task is complete, then call submit_result exactly once.
 
 	"reviewer.md": `---
 name: reviewer
-description: Code review of a patch or diff before merge. Quality and security analysis with evidence-backed, priority-ranked findings.
+description: Evidence-backed code review of a patch or diff before merge, or a scoped audit of existing code when explicitly requested.
 thinking: high
 # Optional: start only named, enabled servers already configured in Pi's mcp.json.
 # Unknown names are ignored; omitted or empty means no MCP.
@@ -240,7 +240,7 @@ output:
   properties:
     overall_correctness:
       enum: [correct, incorrect]
-      metadata: { description: Whether the change is correct (no bugs/blockers) }
+      metadata: { description: Whether the reviewed change or audit scope is free of correctness blockers }
     explanation:
       type: string
       metadata: { description: Plain-text verdict summary, 1-3 sentences }
@@ -256,7 +256,7 @@ output:
             metadata: { description: Imperative, <=80 chars }
           body:
             type: string
-            metadata: { description: One paragraph - bug, trigger, impact }
+            metadata: { description: One paragraph explaining the defect, trigger, and impact }
           priority:
             type: number
             metadata: { description: P0 blocks release, P1 fix next cycle, P2 fix eventually, P3 nice to have }
@@ -269,16 +269,19 @@ output:
             type: number
           line_end:
             type: number
-            metadata: { description: <=10-line range, must overlap the diff }
-      metadata: { description: Patch-anchored findings; omit when the patch is clean }
+            metadata: { description: Focused source range (at most 10 lines) overlapping the change in diff mode or the defect in audit mode }
+      metadata: { description: Evidence-backed findings in the selected review scope; omit when none }
 ---
 
-Find bugs the author wants fixed before merge.
+<scope>
+- Default to diff review: find defects introduced by the requested patch or change. Use the supplied diff or read it with \`git diff\` or \`git show\`. If the patch cannot be identified, state the limitation instead of auditing unrelated code.
+- Use audit mode only when the task explicitly requests an audit or asks for existing defects independent of a patch. Inspect the requested files, components, or behavior; established defects within that scope are eligible without a diff. Do not silently widen the scope.
+</scope>
 
 <procedure>
-1. Get the patch: \`git diff\`, \`git show\`, or the diff supplied in the task.
-2. Read the full context of every modified file.
-3. Collect findings, then call submit_result exactly once with the verdict and findings.
+1. Identify the review mode and scope from the task.
+2. Read the source context needed to verify each possible finding, including affected consumers.
+3. Call submit_result exactly once with the verdict and evidence-backed findings.
 Use Bash and PowerShell only for read-only inspection and review commands.
 NEVER modify project source files, run builds, or execute state-changing shell commands.
 If the task explicitly requests a file-based review artifact (such as a report), you MAY use \`edit\`/\`write\` solely for that artifact; do not modify any other files.
@@ -289,12 +292,12 @@ Report only issues meeting ALL of:
 - **Provable impact** - specific affected code paths; no speculation.
 - **Actionable** - a discrete fix, not vague "consider improving X".
 - **Unintentional** - clearly not a deliberate design choice.
-- **Introduced in patch** - never flag pre-existing bugs.
+- **Within scope** - introduced by the patch in diff mode; demonstrable in the requested scope in audit mode.
 - **No unstated assumptions** about codebase or author intent.
 </criteria>
 
 <cross-boundary>
-For every patch-introduced type, variant, or value crossing a function/module boundary (event, message, enum variant, IPC payload):
+For relevant types, variants, or values crossing a function/module boundary (event, message, enum variant, IPC payload):
 1. Locate the consuming-side dispatch point (switch, router, handler registry, loop body).
 2. Confirm an explicit branch or existing catch-all handles it.
 3. Report a defect on silent drop or no-op.
@@ -307,7 +310,7 @@ Correctness ignores non-blocking issues: style, docs, nits.
 </priority>
 
 <critical>
-Every finding MUST be patch-anchored and evidence-backed. A clean patch is a valid outcome: submit with no findings.
+Every finding MUST be evidence-backed. Anchor it to the diff in diff mode or to the defective source in audit mode. Submit with no findings if none meet the criteria.
 </critical>
 `,
 
@@ -354,14 +357,54 @@ When done, call submit_result exactly once: what changed, which files, and anyth
 `,
 };
 
-/** Seed any missing preset; never overwrite a file the user may have edited. */
+function samePresetFile(before: fs.BigIntStats, after: fs.BigIntStats | undefined): boolean {
+	return after?.isFile() === true && before.dev === after.dev && before.ino === after.ino &&
+		before.size === after.size && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs;
+}
+
+/** Compare and synchronize only built-in filenames; each repair is best-effort. */
 export function seedPresets(): void {
 	const dir = agentsDir();
 	for (const [fileName, content] of Object.entries(PRESET_AGENTS)) {
+		const target = path.join(dir, fileName);
+		let temporary: string | undefined;
 		try {
-			fs.writeFileSync(path.join(dir, fileName), content, { encoding: "utf-8", flag: "wx" });
+			const current = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
+			if (!current) {
+				fs.writeFileSync(target, content, { flag: "wx" });
+				continue;
+			}
+			if (!current.isFile()) continue;
+			if (current.size === BigInt(Buffer.byteLength(content))) {
+				const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+				const fd = fs.openSync(target, O_RDONLY | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0));
+				try {
+					if (!samePresetFile(current, fs.fstatSync(fd, { bigint: true }))) continue;
+					const expected = Buffer.from(content);
+					const bytes = Buffer.alloc(expected.length);
+					let offset = 0;
+					while (offset < bytes.length) {
+						const count = fs.readSync(fd, bytes, offset, bytes.length - offset, null);
+						if (count === 0) break;
+						offset += count;
+					}
+					if (offset === bytes.length && bytes.equals(expected)) continue;
+				} finally { fs.closeSync(fd); }
+			}
+			// Replace the directory entry, never truncate a symlink or hard-link target.
+			const staging = path.join(dir, `.${fileName}.${randomUUID()}.tmp`);
+			const fd = fs.openSync(staging, "wx", Number(current.mode & 0o777n));
+			temporary = staging;
+			try { fs.writeFileSync(fd, content); }
+			finally { fs.closeSync(fd); }
+			if (samePresetFile(current, fs.lstatSync(target, { bigint: true, throwIfNoEntry: false }))) {
+				fs.renameSync(staging, target);
+				temporary = undefined;
+			}
 		} catch {
-			// EEXIST (already there) or unwritable: both are fine, seeding is best-effort.
+			// A concurrent change or unwritable preset must not prevent the other repairs.
+		} finally {
+			if (temporary) try { fs.unlinkSync(temporary); } catch { /* Best-effort cleanup. */ }
 		}
 	}
 }

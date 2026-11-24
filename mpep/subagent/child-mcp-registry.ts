@@ -1,5 +1,5 @@
 import { AgentSession, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { isMcpDiscoveryTool, MCP_DISCOVERY_EXTENSIONS } from "./mcp.ts";
+import { isMcpDiscoveryTool, MCP_DISCOVERY_EXTENSIONS, type McpGeneration } from "./mcp.ts";
 
 type Tool = Parameters<ExtensionAPI["registerTool"]>[0];
 type CommandHandler = Parameters<ExtensionAPI["registerCommand"]>[1]["handler"];
@@ -23,20 +23,24 @@ interface McpSession {
 
 interface BridgePolicy {
 	tools: WeakSet<Tool>;
+	started: WeakSet<McpGeneration>;
+	installed: boolean;
+	initiallyInactive: Set<string>;
 	runner?: Runner;
 }
 
-const HOOK = Symbol.for("mpep.subagent.mcp-registry.v2");
+interface RegistryHook {
+	bridges: WeakMap<CommandHandler, BridgePolicy>;
+	verified: WeakMap<McpSession, BridgePolicy>;
+}
+
+const HOOK = Symbol.for("mpep.subagent.mcp-registry.v3");
 /** Shared with delete-guard so hashed MCP names retain their original labels. */
 const LABELS = Symbol.for("mpep.mcpToolLabels.v1");
 
 function patchSession(session: McpSession) {
 	const { _allowedTools: allowed, _allowlistFiltersMcp: filtersMcp, _isAllowedTool: isAllowed } = session;
 	const originalMethod = Object.getOwnPropertyDescriptor(session, "_isAllowedTool");
-	const modifiers = session._defaultToolModifiers;
-	const disabled = new Set(Object.keys(MCP_DISCOVERY_EXTENSIONS).filter((name) =>
-		modifiers.lastIndexOf(`-${name}`) > modifiers.lastIndexOf(`+${name}`),
-	));
 	const state = {
 		native: new Set<string>(),
 		discovery: new Set<string>(),
@@ -54,14 +58,22 @@ function patchSession(session: McpSession) {
 	}
 	// Discovery must be registered for Pi to activate it on demand. Adding it to
 	// the allowlist matcher would instead activate it at every registry refresh.
-	session._isAllowedTool = (name) => !disabled.has(name) && (
-		isAllowed.call(session, name) || (state.discovery.has(name) && !session._excludedTools?.(name))
-	);
+	session._isAllowedTool = (name) =>
+		isAllowed.call(session, name) || (state.discovery.has(name) && !session._excludedTools?.(name));
 	return state;
 }
 
-function registryHook(): WeakMap<CommandHandler, BridgePolicy> {
-	const proto = AgentSession.prototype as unknown as McpSession & { [HOOK]?: WeakMap<CommandHandler, BridgePolicy> };
+const registryPrototype = AgentSession.prototype as unknown as McpSession & { [HOOK]?: RegistryHook };
+
+/** The exact runner must have refreshed through the filtered registry and started its bridge. */
+export function verifyMcpBridge(session: AgentSession, generation: McpGeneration): boolean {
+	const runtime = session as unknown as McpSession;
+	const policy = registryPrototype[HOOK]?.verified.get(runtime);
+	return !!policy && policy.runner === runtime._extensionRunner && policy.started.has(generation);
+}
+
+function registryHook(): RegistryHook {
+	const proto = registryPrototype;
 	if (proto[HOOK]) return proto[HOOK];
 	const refresh = proto._refreshToolRegistry;
 	if (typeof refresh !== "function" || typeof proto._isAllowedTool !== "function") {
@@ -71,7 +83,9 @@ function registryHook(): WeakMap<CommandHandler, BridgePolicy> {
 	const bridges = new WeakMap<CommandHandler, BridgePolicy>();
 	const runners = new WeakMap<Runner, BridgePolicy | null>();
 	const sessions = new WeakMap<McpSession, ReturnType<typeof patchSession>>();
+	const verified = new WeakMap<McpSession, BridgePolicy>();
 	proto._refreshToolRegistry = function (options) {
+		verified.delete(this);
 		const runner = this._extensionRunner;
 		let bridge = runners.get(runner);
 		if (bridge === undefined) {
@@ -82,8 +96,12 @@ function registryHook(): WeakMap<CommandHandler, BridgePolicy> {
 			for (const extension of runner.extensions) {
 				const command = extension.commands.get("mcp");
 				const candidate = command && bridges.get(command.handler);
-				if (candidate && (!candidate.runner || candidate.runner === runner)) {
+				if (candidate?.installed && (!candidate.runner || candidate.runner === runner)) {
 					candidate.runner = runner;
+					const modifiers = this._defaultToolModifiers;
+					for (const name of Object.keys(MCP_DISCOVERY_EXTENSIONS)) {
+						if (modifiers.lastIndexOf(`-${name}`) > modifiers.lastIndexOf(`+${name}`)) candidate.initiallyInactive.add(name);
+					}
 					bridge = candidate;
 					break;
 				}
@@ -118,16 +136,22 @@ function registryHook(): WeakMap<CommandHandler, BridgePolicy> {
 				state.discovery.add(definition.name);
 			}
 		}
-		return refresh.call(this, options);
+		refresh.call(this, options);
+		verified.set(this, bridge);
 	};
-	return proto[HOOK] = bridges;
+	return proto[HOOK] = { bridges, verified };
 }
 
 export function installMcpRegistryPolicy() {
-	const bridges = registryHook();
-	const policy: BridgePolicy = { tools: new WeakSet<Tool>() };
+	const { bridges } = registryHook();
+	const policy: BridgePolicy = {
+		tools: new WeakSet<Tool>(), started: new WeakSet<McpGeneration>(), installed: false, initiallyInactive: new Set(),
+	};
 	return {
 		markTool: (tool: Tool) => policy.tools.add(tool),
 		markCommand: (handler: CommandHandler) => bridges.set(handler, policy),
+		markStarted: (generation: McpGeneration) => policy.started.add(generation),
+		initiallyInactive: (name: string) => policy.initiallyInactive.has(name),
+		finishInstallation: () => { policy.installed = true; },
 	};
 }

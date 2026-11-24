@@ -1,7 +1,7 @@
 import { execFile, execFileSync, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { promisify } from "node:util";
 import { writerReceiptFailure, type WriterRecovery } from "./storage-recovery.ts";
 
@@ -83,6 +83,18 @@ public static class MpepProcessJob {
     [DllImport("kernel32", SetLastError=true)]
     static extern bool ReadFile(IntPtr handle, byte[] bytes, uint size, out uint read, IntPtr overlapped);
     [DllImport("kernel32", SetLastError=true)]
+    static extern bool PeekNamedPipe(IntPtr handle, IntPtr bytes, uint size, IntPtr read, out uint available, IntPtr remaining);
+    [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern IntPtr CreateFile(string path, uint access, uint share, IntPtr security, uint mode, uint flags, IntPtr template);
+    [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern uint GetFileAttributes(string path);
+    [StructLayout(LayoutKind.Sequential)] struct AttributeTag { public uint Attributes, Tag; }
+    [DllImport("kernel32", SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(IntPtr handle, int kind, out AttributeTag info, uint size);
+    [DllImport("kernel32", SetLastError=true)]
+    static extern bool WriteFile(IntPtr handle, byte[] bytes, uint size, out uint written, IntPtr overlapped);
+    [DllImport("kernel32", SetLastError=true)] static extern bool FlushFileBuffers(IntPtr handle);
+    [DllImport("kernel32", SetLastError=true)]
     static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
     [DllImport("kernel32", SetLastError=true)]
     static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr attribute, IntPtr data,
@@ -153,21 +165,59 @@ public static class MpepProcessJob {
 
     static string Name(string token) { return @"Global\mpep-subagent-" + token; }
 
-    static void Mark(string receipt, string suffix, FileMode mode) {
+    static void ValidateReceipt(uint attributes) {
+        if ((attributes & (0x10 | 0x400)) != 0) // DIRECTORY | REPARSE_POINT
+            throw new IOException("Invalid Windows job receipt");
+    }
+
+    static void Mark(string receipt, string suffix, uint mode) {
         if (String.IsNullOrEmpty(receipt)) return;
-        using (var file = new FileStream(receipt + suffix, mode, FileAccess.Write, FileShare.ReadWrite)) {
-            file.WriteByte(1);
-            file.Flush(true);
-        }
+        // Windows PowerShell's .NET Framework may impose MAX_PATH even for
+        // namespaced paths. Use Unicode Win32 APIs directly for the receipt.
+        var file = CreateFile(receipt + suffix, 0x40000000, 3, IntPtr.Zero, mode, 0x00200080, IntPtr.Zero);
+        Check(file != new IntPtr(-1)); // OPEN_REPARSE_POINT (validate the opened object)
+        try {
+            AttributeTag info;
+            Check(GetFileInformationByHandleEx(file, 9, out info, 8)); // FileAttributeTagInfo
+            ValidateReceipt(info.Attributes);
+            uint written;
+            Check(WriteFile(file, new byte[] { 1 }, 1, out written, IntPtr.Zero));
+            if (written != 1) throw new IOException("Short Windows job receipt write");
+            Check(FlushFileBuffers(file));
+        } finally { CloseHandle(file); }
     }
 
     static bool Marked(string receipt, string suffix) {
-        try {
-            var attributes = File.GetAttributes(receipt + suffix);
-            if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
-                throw new IOException("Invalid Windows job receipt");
-            return true;
-        } catch (FileNotFoundException) { return false; }
+        var attributes = GetFileAttributes(receipt + suffix);
+        if (attributes == UInt32.MaxValue) {
+            var error = Marshal.GetLastWin32Error();
+            if (error == 2) return false; // ERROR_FILE_NOT_FOUND
+            throw new Win32Exception(error);
+        }
+        ValidateReceipt(attributes);
+        return true;
+    }
+
+    static bool WaitForAuthorization(IntPtr owner, EventWaitHandle stop) {
+        var stdin = GetStdHandle(-10);
+        while (WaitForSingleObject(owner, 0) == 258 && !stop.WaitOne(0)) {
+            uint available;
+            // ReadFile alone would block even after stop.Set() if the owner is
+            // in a synchronous shutdown and libuv has not yet delivered EOF.
+            if (!PeekNamedPipe(stdin, IntPtr.Zero, 0, IntPtr.Zero, out available, IntPtr.Zero)) {
+                var error = Marshal.GetLastWin32Error();
+                if (error == 109 || error == 232 || error == 233) return false; // Closed pipe.
+                throw new Win32Exception(error);
+            }
+            if (available != 0) {
+                var ack = new byte[1];
+                uint read;
+                return ReadFile(stdin, ack, 1, out read, IntPtr.Zero) && read == 1 && ack[0] == 10 &&
+                    !stop.WaitOne(0) && WaitForSingleObject(owner, 0) == 258;
+            }
+            if (stop.WaitOne(20)) return false;
+        }
+        return false;
     }
 
     public static void Supervise(string token, int ownerPid, long ownerStart, string app, string command, string receipt) {
@@ -196,11 +246,8 @@ public static class MpepProcessJob {
                             Console.Out.Flush();
                             // The host sends one byte only after seeing ready. Until then,
                             // even abrupt termination of this supervisor cannot orphan a writer.
-                            var ack = new byte[1];
-                            uint read;
-                            if (!ReadFile(GetStdHandle(-10), ack, 1, out read, IntPtr.Zero) || read != 1 || ack[0] != 10 ||
-                                stop.WaitOne(0) || WaitForSingleObject(owner, 0) != 258) return;
-                            Mark(receipt, ".armed", FileMode.CreateNew);
+                            if (!WaitForAuthorization(owner, stop)) return;
+                            Mark(receipt, ".armed", 1); // CREATE_NEW
                             uint? exitCode = null;
                             try {
                                 var root = Launch(job, app, command);
@@ -215,7 +262,7 @@ public static class MpepProcessJob {
                                 } finally { CloseHandle(root); }
                             } finally {
                                 Drain(job);
-                                Mark(receipt, ".drained", FileMode.OpenOrCreate);
+                                Mark(receipt, ".drained", 4); // OPEN_ALWAYS
                             }
                             if (exitCode.HasValue) {
                                 try { Console.Out.WriteLine("\nmpep-windows-job-exit:" + token + ":" + exitCode.Value); }
@@ -228,13 +275,27 @@ public static class MpepProcessJob {
         }
     }
 
-    public static uint WaitForWrapper(int pid, uint timeout) {
+    public static uint CancelAndWaitForWrapper(string token, int pid, uint timeout) {
         var wrapper = OpenProcess(0x101000, false, pid); // SYNCHRONIZE | QUERY_LIMITED_INFORMATION
         Check(wrapper != IntPtr.Zero);
         try {
-            uint result = WaitForSingleObject(wrapper, timeout);
-            if (result == 258) throw new TimeoutException("Windows RPC wrapper did not exit");
-            Check(result == 0);
+            var elapsed = Stopwatch.StartNew();
+            var stopSignalled = false;
+            while (true) {
+                uint result = WaitForSingleObject(wrapper, 20);
+                if (result == 0) break;
+                Check(result == 258);
+                if (elapsed.ElapsedMilliseconds >= timeout) throw new TimeoutException("Windows RPC wrapper did not exit");
+                if (stopSignalled) continue;
+                // The wrapper may still be compiling or launching the helper.
+                // Retry until its exact exit or until the gate can be cancelled.
+                try {
+                    using (var stop = EventWaitHandle.OpenExisting(Name(token) + "-stop")) {
+                        stop.Set();
+                        stopSignalled = true;
+                    }
+                } catch (WaitHandleCannotBeOpenedException) { }
+            }
             uint code;
             Check(GetExitCodeProcess(wrapper, out code));
             return code;
@@ -261,7 +322,7 @@ public static class MpepProcessJob {
                 try {
                     if (job != IntPtr.Zero) {
                         Drain(job);
-                        Mark(receipt, ".drained", FileMode.OpenOrCreate);
+                        Mark(receipt, ".drained", 4); // OPEN_ALWAYS
                     } else if (String.IsNullOrEmpty(receipt) || (Marked(receipt, ".armed") && !Marked(receipt, ".drained"))) {
                         // The object name can disappear before the last member exits.
                         throw new InvalidOperationException("Cannot verify the Windows job's final process count");
@@ -295,7 +356,11 @@ function reapArgs(token: string): string[] {
 }
 
 function nativeOptions(receipt?: string) {
-	return { ...options, env: { ...process.env, MPEP_WINDOWS_JOB_SOURCE: native, MPEP_WINDOWS_JOB_RECEIPT: receipt } };
+	return { ...options, env: { ...process.env, MPEP_WINDOWS_JOB_SOURCE: native, MPEP_WINDOWS_JOB_RECEIPT: nativeReceipt(receipt) } };
+}
+
+function nativeReceipt(receipt: string | undefined): string | undefined {
+	return receipt === undefined ? undefined : win32.toNamespacedPath(receipt);
 }
 
 interface BootProbeState {
@@ -344,13 +409,20 @@ export function getWindowsBootId(): string | undefined {
 	return state.bootId;
 }
 
-/** Only a different kernel lifetime from the same Windows installation is proof. */
-export function isPriorWindowsBoot(id: unknown): boolean {
-	if (typeof id !== "string") return false;
+/** Distinguish a reboot from a copied cache or a different installation with the same hostname. */
+export function compareWindowsLeaseBoot(id: unknown): "same-boot" | "prior-boot" | "foreign" | "unknown" {
+	if (typeof id !== "string") return "unknown";
 	const previous = bootIdPattern.exec(id);
-	if (!previous) return false;
-	const current = getWindowsBootId();
-	return !!current && current !== id && bootIdPattern.exec(current)?.[1] === previous[1];
+	if (!previous || previous[0] !== id) return "unknown";
+	const bootId = getWindowsBootId();
+	const current = bootId && bootIdPattern.exec(bootId);
+	if (!current || current[0] !== bootId) return "unknown";
+	if (previous[1] !== current[1]) return "foreign";
+	return bootId === id ? "same-boot" : "prior-boot";
+}
+
+export function isPriorWindowsBoot(id: unknown): boolean {
+	return compareWindowsLeaseBoot(id) === "prior-boot";
 }
 
 /** Call only after proving the old owner dead; otherwise it might still authorize a launch. */
@@ -378,6 +450,7 @@ export class WindowsProcessJob {
 	readonly identity: WindowsProcessTree = { kind: "windows-job", token: randomUUID() };
 	private launchAuthorized = false;
 	private launchCancelled = false;
+	private wrapperConfirmed = false;
 	private receipt: string | undefined;
 	private rootExitCode: number | undefined;
 
@@ -438,11 +511,13 @@ export class WindowsProcessJob {
 
 	setReceipt(receipt: string | void, env: NodeJS.ProcessEnv): void {
 		this.receipt = typeof receipt === "string" ? receipt : undefined;
-		env.MPEP_WINDOWS_JOB_RECEIPT = this.receipt;
+		env.MPEP_WINDOWS_JOB_RECEIPT = nativeReceipt(this.receipt);
 	}
 
 	authorize(child: ChildProcess): void {
-		if (this.launchCancelled || !child.stdin) throw new Error("Windows RPC supervisor cannot accept launch authorization");
+		if (this.launchCancelled || this.launchAuthorized || !child.stdin || child.stdin.destroyed || child.stdin.writableEnded) {
+			throw new Error("Windows RPC supervisor cannot accept launch authorization");
+		}
 		this.launchAuthorized = true;
 		child.stdin.write("\n");
 	}
@@ -452,7 +527,7 @@ export class WindowsProcessJob {
 	}
 
 	hasConfirmedExit(child: ChildProcess): boolean {
-		return this.confirmsExit(child.exitCode);
+		return this.wrapperConfirmed || this.confirmsExit(child.exitCode);
 	}
 
 	private cancelBeforeAuthorization(child: ChildProcess): void {
@@ -464,6 +539,7 @@ export class WindowsProcessJob {
 
 	private requireWrapperExit(code: number | null): void {
 		if (!this.confirmsExit(code)) throw new Error("Windows RPC wrapper did not confirm supervisor exit");
+		this.wrapperConfirmed = true;
 	}
 
 	async stop(child: ChildProcess): Promise<void> {
@@ -498,7 +574,7 @@ export class WindowsProcessJob {
 			if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return this.requireWrapperExit(child.exitCode);
 			// With no delivered exit event, libuv still holds the exact wrapper
 			// process handle. Its PID cannot be recycled during this sync wait.
-			const wait = script(`[MpepProcessJob]::WaitForWrapper(${child.pid}, ${wrapperWaitMs})`);
+			const wait = script(`[MpepProcessJob]::CancelAndWaitForWrapper('${this.identity.token}', ${child.pid}, ${wrapperWaitMs})`);
 			const code = execFileSync(powershell, [...psFlags, "-Command", wait], {
 				...nativeOptions(), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
 			}).trim();

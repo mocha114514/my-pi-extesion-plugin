@@ -2,11 +2,13 @@ import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { AgentSession, DefaultPackageManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { AgentSession, AgentSessionRuntime, DefaultPackageManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 
+import { verifyMcpBridge } from "./child-mcp-registry.ts";
 import { observeCommandWork } from "./command-work.ts";
+import { MCP_DIAGNOSTIC_NOTICE, MCP_SERVERS_ENV, mcpGenerations, readMcpNames, type McpDiagnostic, type McpGeneration } from "./mcp.ts";
 
 export const PI_UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 const requireFromHere = createRequire(import.meta.url);
@@ -68,6 +70,7 @@ export type ChildBashCapability = {
 export type ChildCapabilities = {
 	guard: "registered" | "disabled";
 	bash: ChildBashCapability | null;
+	mcp?: "filtered";
 };
 
 const CAPABILITIES_INSTALLED = Symbol.for("mpep.subagent.capability-lifecycle.v1");
@@ -162,23 +165,45 @@ function installCapabilityLifecycle(
 	proto: AgentSession, finalGuard: string, token: string | undefined, observations: StartupObservations,
 ): void {
 	type Bindings = Parameters<AgentSession["bindExtensions"]>[0];
-	type ReloadState = { ui: NonNullable<Bindings["uiContext"]>; loading: boolean; lastReady?: ChildCapabilities };
-	const sessions = new WeakMap<AgentSession, ReloadState>();
-	const requiresMac = token?.startsWith("mac:") === true;
-	let generation = 0;
-	const begin = (session: AgentSession, state: ReloadState) => {
-		state.loading = true;
-		observations.set(session.sessionManager, { mac: [] });
-		const id = ++generation;
-		if (token) state.ui.notify(`${CHILD_CAPABILITY_NOTICE}${token}:${JSON.stringify({ generation: id, phase: "loading" })}`);
-		return id;
+	type RootState = {
+		host: AgentSessionRuntime;
+		session?: AgentSession;
+		ui: NonNullable<Bindings["uiContext"]>;
+		generation: number;
+		loading: boolean;
+		lastReady?: ChildCapabilities;
+		mcpGeneration?: McpGeneration;
 	};
-	const publish = (state: ReloadState, id: number, capabilities: ChildCapabilities) => {
+	const requiresMac = token?.startsWith("mac:") === true;
+	const requiresMcp = readMcpNames(process.env[MCP_SERVERS_ENV]).length > 0;
+	const reported = new Set<McpDiagnostic>();
+	let root: RootState | undefined;
+	const notifyLoading = (state: RootState) => {
+		state.loading = true;
+		const generation = ++state.generation;
+		if (token) state.ui.notify(`${CHILD_CAPABILITY_NOTICE}${token}:${JSON.stringify({ generation, phase: "loading" })}`);
+	};
+	const begin = (session: AgentSession, state: RootState) => {
+		if (!state.loading) notifyLoading(state);
+		observations.set(session.sessionManager, { mac: [] });
+		if (!requiresMcp) return;
+		const epoch: McpGeneration = {
+			report(code) {
+				if (!token || state.session !== session || state.mcpGeneration !== epoch || reported.has(code)) return;
+				reported.add(code);
+				state.ui.notify(`${MCP_DIAGNOSTIC_NOTICE}${token}:${JSON.stringify([state.generation, code])}`);
+			},
+		};
+		state.mcpGeneration = epoch;
+		mcpGenerations.set(session.sessionManager, epoch);
+	};
+	const publish = (state: RootState, capabilities: ChildCapabilities) => {
 		state.loading = false;
 		state.lastReady = capabilities;
-		if (token) state.ui.notify(`${CHILD_CAPABILITY_NOTICE}${token}:${JSON.stringify({ generation: id, phase: "ready", ...capabilities })}`);
+		if (token) state.ui.notify(`${CHILD_CAPABILITY_NOTICE}${token}:${JSON.stringify({ generation: state.generation, phase: "ready", ...capabilities })}`);
 	};
-	const ready = (session: AgentSession, state: ReloadState, id: number) => {
+	const ready = (session: AgentSession, state: RootState) => {
+		if (state.session !== session) throw new Error("Pi finished binding a stale managed RPC session");
 		const actualCalls = inspectRuntimeEntries(session, finalGuard, requiresMac);
 		const observed = observations.get(session.sessionManager);
 		observations.delete(session.sessionManager);
@@ -186,9 +211,13 @@ function installCapabilityLifecycle(
 			throw new Error("Pi did not confirm the managed delete-guard registration for this extension generation");
 		}
 		if (requiresMac && observed.mac.length !== 1) throw new Error("Pi did not start its supervised macOS Bash adapter");
-		publish(state, id, {
+		if (requiresMcp && (!state.mcpGeneration || !verifyMcpBridge(session, state.mcpGeneration))) {
+			throw new Error("Pi did not confirm the filtered MCP bridge for this extension generation");
+		}
+		publish(state, {
 			guard: observed.guard.enabled ? "registered" : "disabled",
 			bash: requiresMac && token ? observed.mac[0](session, token) : null,
+			...(requiresMcp && { mcp: "filtered" }),
 		});
 	};
 
@@ -201,6 +230,7 @@ function installCapabilityLifecycle(
 		runner.emitToolCall = async (event) => {
 			// The guard's old lifetime is disposed during factory setup. A
 			// concurrent turn must not pass through an invalidated runner here.
+			if (root?.session !== session || session.extensionRunner !== runner) throw new Error("The managed RPC runner was replaced");
 			assertRunnerActive(runner);
 			return emitToolCall.call(runner, event);
 		};
@@ -215,56 +245,97 @@ function installCapabilityLifecycle(
 	if (typeof build !== "function") throw new Error("Cannot verify Pi's extension runtime lifecycle");
 	runtime._buildRuntime = function (this: AgentSession, ...args) {
 		build.apply(this, args);
-		if (!sessions.has(this)) return;
+		if (root?.session !== this) return;
 		try { verifyAndProtect(this); }
 		catch (error) { retireChild(error); }
+	};
+
+	// Track the host's actual rebind callback, not its persisted session ID. This
+	// also identifies a replacement whose resource loader lost the final entry.
+	const candidates = new WeakMap<AgentSession, AgentSessionRuntime>();
+	const runtimeProto = AgentSessionRuntime.prototype;
+	const setRebind = runtimeProto.setRebindSession;
+	runtimeProto.setRebindSession = function (rebind) {
+		if (!rebind || !runnerEntries(this.session)?.some((entry) => entry.path === finalGuard)) {
+			return setRebind.call(this, rebind);
+		}
+		candidates.set(this.session, this);
+		return setRebind.call(this, async (session) => {
+			const state = root;
+			if (state?.host !== this) return rebind(session);
+			if (state.session || !state.loading) retireChild(new Error("Pi replaced the managed RPC session without revoking its previous generation"));
+			state.session = session;
+			await rebind(session);
+			if (state.loading) retireChild(new Error("Pi did not bind the replacement managed RPC session"));
+		});
+	};
+
+	const dispose = proto.dispose;
+	proto.dispose = function () {
+		const state = root;
+		if (state?.session === this) {
+			state.session = undefined;
+			state.lastReady = undefined;
+			state.mcpGeneration = undefined;
+			mcpGenerations.delete(this.sessionManager);
+			observations.delete(this.sessionManager);
+			if (!state.loading) notifyLoading(state);
+		}
+		return dispose.call(this);
 	};
 
 	const bind = proto.bindExtensions;
 	proto.bindExtensions = async function (bindings) {
 		if (bindings.mode !== "rpc" || !bindings.uiContext) return bind.call(this, bindings);
-		let state = sessions.get(this);
-		if (!state) {
-			// Only the child host's generated final entry establishes ownership.
-			// If it failed to load, no notice is sent and the parent refuses startup.
-			if (!runnerEntries(this)?.some((entry) => entry.path === finalGuard)) return bind.call(this, bindings);
-			state = { ui: bindings.uiContext, loading: false };
-			sessions.set(this, state);
+		if (!root) {
+			const host = candidates.get(this);
+			if (!host) return bind.call(this, bindings);
+			root = { host, session: this, ui: bindings.uiContext, generation: 0, loading: false };
 		}
-		const root = state;
-		root.ui = bindings.uiContext;
+		const state = root;
+		if (state.session !== this) return bind.call(this, bindings);
+		// Pi 0.85.1's switch_session handler binds again after the runtime's
+		// rebind callback. That is not another extension generation.
+		if (state.lastReady && !state.loading) return;
+		state.ui = bindings.uiContext;
 		try {
 			verifyAndProtect(this);
-			if (token) observeCommandWork(this, token, message => root.ui.notify(message));
-			const id = begin(this, root);
+			if (token) observeCommandWork(this, token, message => {
+				if (state.session === this) state.ui.notify(message);
+			});
+			begin(this, state);
 			await bind.call(this, bindings);
-			ready(this, root, id);
+			ready(this, state);
 		} catch (error) { retireChild(error); }
 	};
 
 	const reload = proto.reload;
 	proto.reload = async function (options) {
-		const state = sessions.get(this);
-		if (!state) return reload.call(this, options);
+		const state = root;
+		if (state?.session !== this) return reload.call(this, options);
 		if (state.loading) throw new Error("Subagent extensions are already loading");
 		const previous = this.extensionRunner;
-		const id = begin(this, state);
+		const previousMcp = state.mcpGeneration;
+		begin(this, state);
 		try { await reload.call(this, options); }
 		catch (error) {
 			// Pi 1.6 can refuse a reload before touching the current runner
 			// (e.g. during a turn). No extension load occurred in that case.
 			const prior = state.lastReady;
 			try {
-				if (this.extensionRunner !== previous || !prior) throw error;
+				if (state.session !== this || this.extensionRunner !== previous || !prior) throw error;
 				assertRunnerActive(previous);
 				const calls = inspectRuntimeEntries(this, finalGuard, requiresMac);
 				if (calls.length !== (prior.guard === "registered" ? 1 : 0)) throw error;
+				if (requiresMcp && (!previousMcp || !verifyMcpBridge(this, previousMcp))) throw error;
 			} catch { retireChild(error); }
 			observations.delete(this.sessionManager);
-			publish(state, id, prior);
+			state.mcpGeneration = previousMcp;
+			if (previousMcp) mcpGenerations.set(this.sessionManager, previousMcp);
+			publish(state, prior);
 			throw error;
 		}
-		try { ready(this, state, id); }
+		try { ready(this, state); }
 		catch (error) { retireChild(error); }
 	};
 }

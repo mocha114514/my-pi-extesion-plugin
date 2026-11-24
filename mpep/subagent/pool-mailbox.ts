@@ -1,16 +1,18 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { DISPATCH_EPOCH, matchesDispatchEpoch, rolledBackFirstDispatchEpoch } from "./dispatch.ts";
-import { finishRecordBarrier, publishDurable, syncCacheDirectories, syncFile } from "./durable-storage.ts";
+import { isDeepStrictEqual } from "node:util";
+import { DISPATCH_EPOCH, matchesRollbackDispatchEpoch } from "./dispatch.ts";
+import { DropStorage, finishRecordBarrier, publishDurable, syncCacheDirectories, syncFile } from "./durable-storage.ts";
 import { isOwnedPreflightAsset } from "./extension-preflight-assets.ts";
 import { assertCompletedKeepSource, type PendingKeep } from "./keep-handoff.ts";
 import type { InstanceLease } from "./lease.ts";
 import { KEPT_READ_FILE, META_FILE, readKeptReadIntent, readStoredMeta, type InstanceMeta, type KeptReadIntent } from "./mailbox-meta.ts";
-import { OUTPUT_FILE, RESULT_FILE, readResult, resultSuppressed } from "./mailbox-result.ts";
+import { OUTPUT_FILE, RESULT_FILE, TERMINAL_FILE, readResult, readTerminalResult, resultSuppressed } from "./mailbox-result.ts";
 import type { Instance } from "./pool.ts";
 import { recoveryMailbox } from "./retired-pools.ts";
 import { pinKeptHistory, releaseKeepReader, verifyKeptHistory, type KeptHistoryPin } from "./spawn-policy.ts";
+import { createStartupFile, isOwnedStartupArtifact, matchesStartupFile, recordStartupFile } from "./startup-artifacts.ts";
 import { stampStartupDirectory } from "./startup-directory.ts";
 
 export function errorCode(error: unknown): string | undefined {
@@ -44,15 +46,37 @@ export function initialMailboxProof(instance: Instance): string | undefined {
 	const entry = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
 	const identity = entry?.isDirectory() && stampStartupDirectory(entry);
 	if (!identity) return undefined;
-	// Startup npm packages have an in-memory directory identity, not a name
-	// exemption. Unknown entries still block rollback of a fresh mailbox.
-	if (fs.readdirSync(dir).some(name => ![META_FILE, "owner.lock", "prompt.md", ".drop-anchor", DISPATCH_EPOCH].includes(name) &&
-		!/^\.cli-package-[a-f0-9]{24}$|^\.delete-guard-[a-f0-9-]{36}\.ts$/.test(name) &&
-		!isOwnedPreflightAsset(instance, name))) return undefined;
-	if (!matchesDispatchEpoch(dir, rolledBackFirstDispatchEpoch(instance))) return undefined;
+	// Names and even matching bytes do not establish ownership of an artifact.
+	// The lease, metadata and dispatch epoch have their own checks below or at admission.
+	if (fs.readdirSync(dir).some(name => ![META_FILE, "owner.lock", DISPATCH_EPOCH].includes(name) &&
+		!isOwnedStartupArtifact(instance, name) && !isOwnedPreflightAsset(instance, name))) return undefined;
+	if (!matchesRollbackDispatchEpoch(instance)) return undefined;
 	const stored = readStoredMeta(dir);
 	if (!stored || !stored.bytes.equals(Buffer.from(metaText(meta)))) return undefined;
 	return `${JSON.stringify(identity)}:${createHash("sha256").update(stored.bytes).digest("hex")}`;
+}
+
+/** Rollback may reuse only a marker it actually created. Publish the complete
+ * file without replacing a name that appeared while preparing the drop. */
+export class StartupRollbackStorage extends DropStorage {
+	constructor(private readonly instance: Instance) { super(); }
+
+	override async publishAnchor(file: string, text: string): Promise<void> {
+		const dir = path.dirname(file);
+		const temporary = path.join(dir, `.startup-anchor-${randomUUID()}.tmp`);
+		const record = createStartupFile(temporary, text);
+		try {
+			syncFile(temporary);
+			if (!matchesStartupFile(temporary, record)) throw new Error("Startup rollback anchor changed before publication.");
+			fs.linkSync(temporary, file);
+			recordStartupFile(this.instance, file, record);
+		} finally {
+			if (matchesStartupFile(temporary, record)) fs.unlinkSync(temporary);
+		}
+		await this.sync(dir);
+		if (!matchesStartupFile(file, record)) throw new Error("Startup rollback anchor changed during publication.");
+		finishRecordBarrier(file);
+	}
 }
 
 /** Resolve only the parent. Resolving the file itself could turn a symlink
@@ -95,10 +119,20 @@ function syncOptionalKeepFile(file: string): boolean {
 export function syncKeepFiles(instance: Instance, fallbackCwd?: string): KeptHistoryPin {
 	const { dir, meta } = instance;
 	if (!resultSuppressed(meta)) {
-		const savedResult = syncOptionalKeepFile(path.join(dir, RESULT_FILE));
-		if (meta.hasStructuredOutput) syncOptionalKeepFile(path.join(dir, OUTPUT_FILE));
-		if (!savedResult && instance.finalOutput && readResult(dir, meta) !== instance.finalOutput) {
-			throw new Error(`The recorded result for "${meta.id}" is missing.`);
+		const terminal = readTerminalResult(dir, meta);
+		if (terminal) {
+			// A checkpoint owns this dispatch, even if its result is empty. Loose
+			// files are only a legacy fallback and need not be made durable here.
+			if (!syncOptionalKeepFile(path.join(dir, TERMINAL_FILE)) ||
+				!isDeepStrictEqual(readTerminalResult(dir, meta), terminal) || terminal.output !== (instance.finalOutput || undefined)) {
+				throw new Error(`The recorded terminal result for "${meta.id}" changed.`);
+			}
+		} else {
+			const savedResult = syncOptionalKeepFile(path.join(dir, RESULT_FILE));
+			if (meta.hasStructuredOutput) syncOptionalKeepFile(path.join(dir, OUTPUT_FILE));
+			if (!savedResult && instance.finalOutput && readResult(dir, meta) !== instance.finalOutput) {
+				throw new Error(`The recorded result for "${meta.id}" is missing.`);
+			}
 		}
 	}
 	return pinKeptHistory(dir, meta.sessionId, meta.cwd, fallbackCwd, meta.startupDirectory);

@@ -111,14 +111,19 @@ test("macOS shell search does not inherit the parent PATH for an explicit enviro
 test("macOS Node, Bun script and standalone Pi select the per-session adapter, not a process-wide spawn hook", t => {
 	const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
 	const bun = Object.getOwnPropertyDescriptor(process.versions, "bun");
-	const script = process.argv[1];
+	const bunGlobal = Object.getOwnPropertyDescriptor(globalThis, "Bun");
+	const executable = Object.getOwnPropertyDescriptor(process, "execPath")!;
+	const root = fs.mkdtempSync(path.join(tmpdir(), "mpep-standalone-cli-"));
 	Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
 	Reflect.deleteProperty(process.versions, "bun");
 	t.after(() => {
 		Object.defineProperty(process, "platform", platform);
 		if (bun) Object.defineProperty(process.versions, "bun", bun);
 		else Reflect.deleteProperty(process.versions, "bun");
-		process.argv[1] = script;
+		if (bunGlobal) Object.defineProperty(globalThis, "Bun", bunGlobal);
+		else Reflect.deleteProperty(globalThis, "Bun");
+		Object.defineProperty(process, "execPath", executable);
+		fs.rmSync(root, { recursive: true, force: true });
 	});
 	const extra = ["--mode", "rpc", "--no-extensions"];
 	const rpcEntry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent/rpc-entry"));
@@ -126,11 +131,18 @@ test("macOS Node, Bun script and standalone Pi select the per-session adapter, n
 	assert.deepEqual(getPiInvocation(extra), {
 		command: process.execPath, args: [rpcEntry, "-e", adapter, ...extra], requiresBashAdapter: true,
 	});
-	Object.defineProperty(process.versions, "bun", { value: "test", configurable: true });
+	Object.defineProperty(process.versions, "bun", { value: "1.3.3", configurable: true });
+	const config = fileURLToPath(new URL("../../mpep/subagent/rpc.bunfig.toml", import.meta.url));
 	assert.deepEqual(getPiInvocation(extra), {
-		command: process.execPath, args: [rpcEntry, "-e", adapter, ...extra], requiresBashAdapter: true,
+		command: process.execPath, controlledBun: true, requiresBashAdapter: true,
+		args: ["run", `--config=${config}`, "--no-env-file", "--no-install", rpcEntry, "-e", adapter, ...extra],
 	});
-	process.argv[1] = "/$bunfs/root/pi";
+	// An embedded entry and the adjacent Pi manifest identify the standalone build, not argv[1].
+	const binary = path.join(root, "pi");
+	fs.writeFileSync(binary, "");
+	fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", bin: { pi: "dist/bundle/cli.js" } }));
+	Object.defineProperty(process, "execPath", { ...executable, value: binary });
+	Object.defineProperty(globalThis, "Bun", { configurable: true, value: { main: "/$bunfs/root/dist/bun/cli.js" } });
 	assert.deepEqual(getPiInvocation(extra), {
 		command: process.execPath, args: ["-e", adapter, ...extra], requiresBashAdapter: true,
 	});

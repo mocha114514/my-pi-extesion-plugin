@@ -41,8 +41,10 @@ export interface MainSessionIdentity {
 
 export function mainSessionIdentity(sessionFile: string | undefined, cwd: string, sessionId: string): MainSessionIdentity {
 	if (!sessionId || sessionId.includes("\0")) throw new Error("Invalid subagent main-session ID.");
+	// Pi can return a relative file from a relative session directory. Its filesystem
+	// writes resolve it from the host process, not the session header's runtime cwd.
 	return sessionFile
-		? { kind: "file", sessionId, path: canonicalPath(resolve(cwd, sessionFile)) }
+		? { kind: "file", sessionId, path: canonicalPath(sessionFile) }
 		: { kind: "memory", sessionId, path: canonicalPath(cwd) };
 }
 

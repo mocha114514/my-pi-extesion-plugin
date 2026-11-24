@@ -26,10 +26,11 @@ import { isPluginEnabled } from "../manager/preferences.ts";
 import { attachRunner } from "./runner-lifecycle.ts";
 import { discoverAgents, seedPresets, type AgentConfig } from "./agents.ts";
 import { RpcSessionMismatchError, RpcSubprocess } from "./client.ts";
-import { DELETE_APPROVAL_SUPERVISOR_PROMPT, DeleteApprovalBroker, registerDeleteApprovalTool } from "./delete-approvals.ts";
+import { DELETE_APPROVAL_SUPERVISOR_PROMPT, registerDeleteApprovalTool } from "./delete-approvals.ts";
 import { emptyUsage, InstancePool, type Instance, type InstanceMeta } from "./pool.ts";
 import { UnconfirmedPreflightStop } from "./extension-preflight.ts";
 import { DiscoveryRetry } from "./discovery-retry.ts";
+import { unknownRetirementBlock } from "./legacy-retirement-latch.ts";
 import { installSubagentNotices } from "./notices.ts";
 import { createRunDispatcher, TOKEN_LIMIT_NOTICE } from "./run-dispatcher.ts";
 import {
@@ -39,10 +40,12 @@ import {
 	markRecoveryReminderProjected,
 	onRetiredLeaseRelease,
 	recoveryMailbox,
+	retirementBlockReason,
 	retryRetiredLeaseReleases,
+	type ReleasedRetiredLease,
 } from "./retired-pools.ts";
-import { ensureSubagentDirs, mainSessionIdentity, mainSessionKey, mainSessionStorageKey } from "./paths.ts";
-import { buildSpawn, findHistory, resolveWorkingDirectory } from "./spawn-policy.ts";
+import { ensureSubagentDirs, legacyV2MainSessionKey, mainSessionIdentity, mainSessionKey, mainSessionStorageKey } from "./paths.ts";
+import { buildSpawn, resolveWorkingDirectory } from "./spawn-policy.ts";
 import { commitDispatch } from "./dispatch.ts";
 import { formatRunTiming } from "./timing.ts";
 import { installSubagentWidget, type SubagentWidgetController } from "./widget.ts";
@@ -76,10 +79,6 @@ export default function (pi: ExtensionAPI): void {
 		// A detached UI must never steal a startup reservation or mask its outcome.
 		try { widget?.refresh(); } catch { /* The next pool/UI change can redraw. */ }
 	};
-	const deleteApprovals = new DeleteApprovalBroker(
-		(content, guard) => queueNotice(content, guard),
-		() => pi.getActiveTools().includes("subagent_delete_approval"),
-	);
 
 	const needsReap = new WeakSet<RpcSubprocess>();
 	const pendingPrompts = new WeakSet<RpcSubprocess>();
@@ -101,10 +100,12 @@ export default function (pi: ExtensionAPI): void {
 	}
 
 	function ensurePool(context: ExtensionContext, instanceRef?: string): InstancePool {
+		const blocked = retirementBlockReason();
+		if (blocked) throw new Error(blocked);
 		// Validate before lookup, but keep the original spelling for legacy IDs.
 		if (instanceRef !== undefined && !instanceRef.trim()) throw new Error("Invalid subagent instance reference: provide a non-blank ID or suffix.");
 		if (closed) throw new Error("Main session has shut down.");
-		detachRunner ??= attachRunner(retireSession);
+		detachRunner ??= attachRunner(retireSession, context);
 		const identity = mainSessionIdentity(context.sessionManager.getSessionFile(), context.cwd, context.sessionManager.getSessionId());
 		const key = mainSessionStorageKey(identity);
 		if (!pool || pool.sessionKey !== key) {
@@ -114,27 +115,28 @@ export default function (pi: ExtensionAPI): void {
 			clearSessionNotices();
 			deleteApprovals.closeAll("Main session was replaced.");
 			const next = pool = new InstancePool(key, stageRecoveryReminder, DiscoveryRetry.forSession(key), identity);
-			stopObservingReleases = onRetiredLeaseRelease(key, release => {
-				if (closed || pool !== next || !ctx || sessionKey(ctx) !== key) return "retry";
+			const observe = (release: ReleasedRetiredLease) => {
+				if (closed || pool !== next || !ctx || sessionKey(ctx) !== key) return "unrelated";
 				const recovered = next.recoverReleasedInstance(release);
-				if (recovered.state === "retry") return "retry";
-				if (recovered.state === "owned") {
-					if (closed || pool !== next) return "retry";
-					stageRecoveryReminder(recovered.instance);
-				}
+				if (recovered.state !== "owned") return recovered.state;
+				if (closed || pool !== next) return "retry";
+				stageRecoveryReminder(recovered.instance);
 				return "done";
-			});
+			};
+			const stopCurrent = onRetiredLeaseRelease(key, observe);
+			const stopLegacy = onRetiredLeaseRelease(legacyV2MainSessionKey(identity), observe);
+			stopObservingReleases = () => { stopCurrent(); stopLegacy(); };
 		}
 		ctx = context;
 		return pool;
 	}
 
-	registerDeleteApprovalTool(pi, deleteApprovals, ensurePool);
+	const deleteApprovals = registerDeleteApprovalTool(pi, (content, guard) => queueNotice(content, guard), ensurePool);
 
 	const runInBackground = createRunDispatcher({
-		activePool: () => closed ? undefined : pool,
+		activePool: () => closed || unknownRetirementBlock() ? undefined : pool,
 		deleteApprovals, generations, needsReap, pendingPrompts,
-		queueNotice: content => queueNotice(content),
+		queueNotice: (content, guard) => queueNotice(content, guard),
 	});
 
 	const INSTANCE_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -312,6 +314,7 @@ export default function (pi: ExtensionAPI): void {
 					throw new Error(`Subagent "${instance.meta.id}" is not a fresh reservation; continue or drop the existing instance.`);
 				}
 				const next = { ...instance.meta, task, status: "running" as const, unread: false, outputTruncated: undefined, lastError: undefined };
+				let assertColdInputs: (() => void) | undefined;
 				if (!client?.alive || needsReap.has(client)) {
 					if (!agent) throw new Error(`Agent definition "${instance.meta.agent}" no longer exists; cannot respawn.`);
 					if (client) {
@@ -322,19 +325,21 @@ export default function (pi: ExtensionAPI): void {
 					}
 					const cwd = resolveWorkingDirectory(next.cwd ?? context.cwd);
 					const needsHistory = params.instance !== undefined && !currentPool.isUnstarted(instance);
-					const history = needsHistory ? findHistory(cwd, next.sessionId, instance.dir, { coldResume: true }) : undefined;
+					const history = needsHistory ? currentPool.resumeHistory(instance, cwd) : undefined;
 					if (needsHistory && !history) throw new Error(`No matching session history for "${next.id}"; drop it and start a new instance.`);
 					const plan = await buildSpawn(agent, instance, cwd, context, history, verify, startupSignal);
 					verify();
-					const nextClient = new RpcSubprocess(plan.cwd, plan.args, plan.env, () => {
+					assertColdInputs = () => {
+						verify();
+						if (history) currentPool.assertResumeSource(instance, history, client?.alive ? client : undefined);
 						plan.assertCwd();
-						if (history) currentPool.assertResumeSource(instance, history);
-					}, { id: next.sessionId, file: history });
-					currentPool.attachClient(instance, nextClient);
+					};
+					const nextClient = new RpcSubprocess(plan.cwd, plan.args, plan.env, assertColdInputs, { id: next.sessionId, file: history });
+					currentPool.attachClient(instance, nextClient, history);
 					client = nextClient;
 					spawned = true;
 					await client.start(startupSignal);
-					verify();
+					if (!client.alive) throw new Error(`Subagent "${next.id}" closed before dispatch.`);
 					Object.assign(next, {
 						cwd: plan.cwd,
 						startupDirectory: plan.startupDirectory,
@@ -354,9 +359,12 @@ export default function (pi: ExtensionAPI): void {
 						throw error;
 					});
 					verify();
-					currentPool.assertWarmResumeSource(instance, file);
+					currentPool.assertWarmResumeSource(instance, file, resident);
 					next.hasStructuredOutput ??= agent?.output !== undefined;
 				}
+				// Readiness can outlive the selected cwd or history. Check before
+				// retiring the prior mailbox, while its keep receipt is still current.
+				assertColdInputs?.();
 				commitDispatch(currentPool, instance, next);
 				runInBackground(instance, next.hasStructuredOutput === true, task, currentPool);
 			} catch (error) {
@@ -458,7 +466,9 @@ export default function (pi: ExtensionAPI): void {
 
 			const history = currentPool.keep(instance, context.cwd);
 			const client = instance.client;
-			const canContinueHot = client?.alive === true && !needsReap.has(client);
+			// Pi cannot report an exact JS string for a raw non-UTF-8 archive,
+			// so even a resident writer cannot satisfy the warm resume check.
+			const canContinueHot = history !== "archive-only-non-utf8" && client?.alive === true && !needsReap.has(client);
 			const coldDefinition = history === "resumable" && discoverAgents().some(role => role.name === instance.meta.agent);
 			const continuation = coldDefinition ? "resumable" : canContinueHot ? "hot-only" : "unavailable";
 			const historyNote = {
@@ -469,7 +479,7 @@ export default function (pi: ExtensionAPI): void {
 				"archive-only-header": "Saved session history was archived, but its oversized header could not be verified for cold restart from this filename. ",
 			}[history];
 			const continueNote = continuation === "unavailable"
-				? "The original process is not available for continuation."
+				? (history === "archive-only-non-utf8" ? "This archive cannot be used for continuation." : "The original process is not available for continuation.")
 				: `Continue it with subagent({ instance: "${instance.meta.id}", task }). ` +
 					(continuation === "hot-only" ? "This works only while the original process remains usable. " : "") +
 					"After the next delivery you must decide again; it is dropped automatically if you do not.";
@@ -615,6 +625,14 @@ export default function (pi: ExtensionAPI): void {
 		},
 	});
 
+	// Pi 0.85 ignores isError on return values from execute(). Mark the actual
+	// tool result through its supported hook, without losing details or the body.
+	pi.on("tool_result", event => {
+		if (event.toolName === "subagent_check" && (event.details as { isError?: boolean } | undefined)?.isError === true) {
+			return { isError: true };
+		}
+	});
+
 	pi.registerTool({
 		name: "subagent_check",
 		label: "Check Subagent Result",
@@ -635,25 +653,29 @@ export default function (pi: ExtensionAPI): void {
 			if (!instance) throw new Error(`No subagent instance "${params.instance}" in this session. Use subagent_list to inspect.`);
 			// Also verifies ownership for progress checks without consuming a running mailbox.
 			if (!instance.foreignOwner) currentPool.markRead(instance);
-			const timing = instance.starting ? "Starting: this task has not been dispatched or timed yet."
+			const runTiming = instance.starting ? "Starting: this task has not been dispatched or timed yet."
 				: formatRunTiming(currentPool.metaWithRunTiming(instance));
+			const mcpDiagnostics = instance.client?.mcpDiagnostics() ?? [];
+			const timing = mcpDiagnostics.length ? `${runTiming}\n${mcpDiagnostics.join("\n")}` : runTiming;
 
-			const markTruncation = (body: string) => instance.meta.outputTruncated && !body.startsWith(TOKEN_LIMIT_NOTICE)
-				? `${TOKEN_LIMIT_NOTICE}\n${body}` : body;
+			const { lastError, outputTruncated } = instance.meta;
+			const output = instance.finalOutput;
+			const headers = [
+				outputTruncated && !output.startsWith(TOKEN_LIMIT_NOTICE) ? TOKEN_LIMIT_NOTICE : undefined,
+				lastError ? `Last error: ${lastError}` : undefined,
+			].filter(Boolean);
+			const renderBody = (fallback: string) => [...headers, output || fallback].join("\n");
 
 			if (instance.foreignOwner) {
 				if (instance.foreignResultUnavailable) {
 					throw new Error(`The result for "${instance.meta.id}" is temporarily unreadable. Retry subagent_check.`);
 				}
-				const output = markTruncation(instance.finalOutput || (
-					instance.meta.lastError ? `Last error: ${instance.meta.lastError}` :
-					instance.meta.status === "running" ? "The run is still in progress; there is no result to read yet." :
-					"(no local result recorded)"
-				));
+				const body = renderBody(instance.meta.status === "running" ? "The run is still in progress; there is no result to read yet."
+					: "(no local result recorded)");
 				return {
 					content: [{
 						type: "text" as const,
-						text: `${timing}\n[${currentPool.foreignMessage(instance.meta.id, instance.foreignOwner)}]\n${output}`,
+						text: `${timing}\n[${currentPool.foreignMessage(instance.meta.id, instance.foreignOwner)}]\n${body}`,
 					}],
 					details: {
 						instanceId: instance.meta.id,
@@ -665,6 +687,9 @@ export default function (pi: ExtensionAPI): void {
 						writerPid: instance.foreignOwner.writerPid,
 						writerKind: instance.foreignOwner.writerKind,
 						unconfirmedReap: instance.foreignOwner.unconfirmedReap,
+						outputTruncated,
+						isError: Boolean(lastError) || instance.meta.status === "recovered",
+						errorMessage: lastError,
 					},
 				};
 			}
@@ -692,8 +717,7 @@ export default function (pi: ExtensionAPI): void {
 				return {
 					content: [{
 						type: "text" as const,
-						text: `${timing}\nSubagent "${instance.meta.id}" was interrupted and has no result.\n` +
-							(instance.meta.lastError ? `Last error: ${instance.meta.lastError}\n` : "") +
+						text: `${timing}\n${renderBody(`Subagent "${instance.meta.id}" was interrupted and has no result.`)}\n` +
 							`Its context is preserved. Do NOT drop it right away: resume it first with a short wrap-up inquiry, e.g. ` +
 							`subagent({ instance: "${instance.meta.id}", task: "You were interrupted. Report what you accomplished so far, then submit your partial findings." }) ` +
 							`— interrupted work is usually still in context and harvestable. Only drop it (subagent_decide) if the resume also fails.`,
@@ -706,21 +730,23 @@ export default function (pi: ExtensionAPI): void {
 						usage: instance.usage,
 						status: "recovered",
 						isError: true,
+						errorMessage: lastError ?? "The run was interrupted without a result.",
+						outputTruncated,
 					},
-					isError: true,
 				};
 			}
 
-			const output = markTruncation(instance.finalOutput
-				|| (instance.meta.lastError ? `No result was produced. ${instance.meta.lastError}` : "(subagent produced no text output)"));
 			return {
-				content: [{ type: "text" as const, text: `${timing}\n${output}` + decisionInstruction(instance.meta.id) }],
+				content: [{ type: "text" as const, text: `${timing}\n${renderBody("(subagent produced no text output)")}` + decisionInstruction(instance.meta.id) }],
 				details: {
 					instanceId: instance.meta.id,
 					agent: instance.meta.agent,
 					displayItems: instance.displayItems,
 					finalOutput: output,
 					usage: instance.usage,
+					outputTruncated,
+					isError: Boolean(lastError),
+					errorMessage: lastError,
 				},
 			};
 		},
@@ -789,6 +815,14 @@ export default function (pi: ExtensionAPI): void {
 	}
 
 	pi.on("session_start", (_event, context) => {
+		const blocked = retirementBlockReason();
+		if (blocked) {
+			widget?.dispose();
+			widget = undefined;
+			retireSession();
+			if (context.hasUI) context.ui.notify(blocked, "error");
+			return;
+		}
 		closed = false;
 		deleteApprovals.closeAll("Main session started or switched.");
 		const currentPool = ensurePool(context);
@@ -807,8 +841,9 @@ export default function (pi: ExtensionAPI): void {
 	// Only the model sees this projection; before_agent_start.message would persist it.
 	pi.on("context", (event, context) => {
 		const current = pool;
-		if (closed || !current || sessionKey(context) !== current.sessionKey) return;
+		if (closed || !current || sessionKey(context) !== current.sessionKey || retirementBlockReason()) return;
 		retryRetiredLeaseReleases(current.sessionKey);
+		if (current.mainSession) retryRetiredLeaseReleases(legacyV2MainSessionKey(current.mainSession));
 		current.retryDiscoveryForContext();
 		projectedRequest.clear();
 		const actionable: Instance[] = [];
@@ -865,7 +900,7 @@ export default function (pi: ExtensionAPI): void {
 		// wait for the whole run (not turn_end): a delivery and its decide call
 		// land in DIFFERENT turns of the same run, so sweeping at turn_end would
 		// drop every instance before the model gets a chance to decide.
-		await pool?.sweepUndecided();
+		if (!retirementBlockReason()) await pool?.sweepUndecided();
 	});
 
 	// Best-effort child reaping when the main process goes away. A force-kill of
@@ -874,27 +909,29 @@ export default function (pi: ExtensionAPI): void {
 	// be ruled out by the lease before another host can resume its session.
 	const retireSession = () => {
 		closed = true;
-		cancelStarts();
-		stopObservingReleases?.();
-		stopObservingReleases = undefined;
-		pool?.retire();
+		const retiring = pool;
 		pool = undefined;
 		ctx = undefined;
-		clearSessionNotices();
-		deleteApprovals.closeAll("Main session shut down or reloaded.");
-	};
-	// Session replacement may reuse this factory's hooks. Unregister process
-	// membership now; the next session_start reattaches only this runner.
-	pi.on("session_shutdown", async () => {
-		closed = true;
-		cancelStarts();
 		try {
-			await Promise.all([...starts.values()].map(startup => startup.done));
+			cancelStarts();
+			stopObservingReleases?.();
+			retiring?.retire();
+			clearSessionNotices();
+			deleteApprovals.closeAll("Main session shut down or reloaded.");
 			widget?.dispose();
 		} finally {
 			widget = undefined;
-			try { retireSession(); }
-			finally { detachRunner?.(); detachRunner = undefined; }
+			stopObservingReleases = undefined;
+			detachRunner?.();
+			detachRunner = undefined;
 		}
+	};
+	// A normal shutdown can await startup owners. Direct SDK disposal is
+	// synchronous: retireSession revokes launch authority and the reaper follows up.
+	pi.on("session_shutdown", async () => {
+		closed = true;
+		cancelStarts();
+		try { await Promise.all([...starts.values()].map(startup => startup.done)); }
+		finally { retireSession(); }
 	});
 }

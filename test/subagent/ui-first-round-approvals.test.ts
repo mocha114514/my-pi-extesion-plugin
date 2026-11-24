@@ -6,7 +6,8 @@ import {
 	encodeDeleteRequest,
 } from "../../mpep/shared/delete-approval.ts";
 import type { RpcEvent, RpcUIRequestHandler, RpcUIResponse } from "../../mpep/subagent/client.ts";
-import { DeleteApprovalBroker, type DeleteApprovalOwnership } from "../../mpep/subagent/delete-approvals.ts";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { DeleteApprovalBroker, registerDeleteApprovalTool, type DeleteApprovalOwnership } from "../../mpep/subagent/delete-approvals.ts";
 
 class FakeClient {
 	alive = true;
@@ -153,6 +154,36 @@ test("a disabled supervisor tool only consumes verified requests and does not re
 	assert.equal(decision(request), "deny");
 	setAvailable(true);
 	assert.deepEqual(client.request("call"), cancelled);
+});
+
+test("only the active winner for this runner can receive deletion approvals", () => {
+	let active = true;
+	let winner: { name: string; parameters: object };
+	const host = {
+		registerTool(tool: typeof winner) { winner = tool; },
+		on() {},
+		getActiveTools: () => active ? [winner.name] : [],
+		getAllTools: () => [winner],
+	} as unknown as ExtensionAPI;
+	const broker = registerDeleteApprovalTool(host, () => {}, () => {});
+	const client = new FakeClient();
+	const run = broker.openRun({ instanceId: "child", agent: "fixture", client, isCurrent: () => "owned" });
+	client.event("agent_start");
+	client.event("turn_start");
+	client.event("tool_execution_start", "pending");
+	const pending = client.request("pending");
+	assert.equal(run.hasPending(), true);
+	active = false;
+	assert.equal(run.hasPending(), false);
+	assert.equal(decision(pending), "deny");
+
+	active = true;
+	// Another runner registers the same name and the same schema shape, but
+	// decisions sent to it cannot answer this runner's child.
+	registerDeleteApprovalTool(host, () => {}, () => {});
+	client.event("tool_execution_start", "shadowed");
+	assert.equal(decision(client.request("shadowed")), "deny");
+	assert.deepEqual(broker.list(), []);
 });
 
 test("fresh turns can reuse raw IDs without reusing approvals or parent lineage", () => {

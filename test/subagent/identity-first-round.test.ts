@@ -36,7 +36,8 @@ test("a file-backed key binds its main ID and the native path", (t) => {
 	const main = path.join(real, "Main.jsonl");
 	const alternate = path.join(real, "main.jsonl");
 	const key = mainSessionKey(main, root, "main-id");
-	assert.equal(mainSessionKey("Main.jsonl", alias, "main-id"), key); // Before first materialization.
+	// The relative path is interpreted by the host even when the session cwd differs.
+	assert.equal(mainSessionKey(path.relative(process.cwd(), path.join(alias, "Main.jsonl")), alias, "main-id"), key);
 	fs.writeFileSync(main, "");
 	assert.equal(mainSessionIdentity(main, alias, "main-id").path, fs.realpathSync.native(main));
 	assert.equal(mainSessionKey(main, alias, "main-id"), key);

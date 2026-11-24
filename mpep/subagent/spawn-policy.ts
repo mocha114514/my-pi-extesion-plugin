@@ -7,10 +7,11 @@ import * as Pi from "@earendil-works/pi-coding-agent";
 import { CURRENT_SESSION_VERSION, SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 import { normalizeCliToolList, type AgentConfig } from "./agents.ts";
-import { resolveAgentExtension, resolveSpawnExtensions } from "./extensions.ts";
-import { MCP_DISCOVERY_EXTENSIONS, MCP_SERVERS_ENV } from "./mcp.ts";
+import { discardUnhandedExtensions, resolveAgentExtension, resolveSpawnExtensions } from "./extensions.ts";
+import { MCP_DISCOVERY_EXTENSIONS, MCP_SERVERS_ENV, normalizeMcpNames } from "./mcp.ts";
 import type { Instance } from "./pool.ts";
 import { describeSchema } from "./schema.ts";
+import { writeStartupPrompt } from "./startup-artifacts.ts";
 import { compareStartupDirectories, matchesStartupDirectory, stampStartupDirectory, type StartupDirectoryStamp } from "./startup-directory.ts";
 
 /** Absolute path of the child-side companion extension (this plugin ships it). */
@@ -80,7 +81,7 @@ function sameIdentity(a: WorkingDirectory, b: WorkingDirectory): boolean {
 /** Directory identity is a trust boundary. Never compare unverified paths or fold case. */
 export function sameDirectory(a: string, b: string): boolean {
 	try {
-		return sameIdentity(identifyDirectory(a), identifyDirectory(b));
+		return compareStartupDirectories(identifyDirectory(a), identifyDirectory(b)) === true;
 	} catch {
 		return false;
 	}
@@ -740,7 +741,8 @@ export async function buildSpawn(
 	signal?: AbortSignal,
 ): Promise<SpawnPlan> {
 	signal?.throwIfAborted();
-	if (agent.mcp.length && typeof (Pi as { createMcpExtension?: unknown }).createMcpExtension !== "function") {
+	const mcpNames = normalizeMcpNames(agent.mcp);
+	if (mcpNames.length && typeof (Pi as { createMcpExtension?: unknown }).createMcpExtension !== "function") {
 		throw new Error("Subagent MCP requires a Pi host with native MCP support.");
 	}
 	const working = identifyDirectory(cwd);
@@ -788,13 +790,24 @@ export async function buildSpawn(
 	const thinking = agent.thinking ?? inheritThinking;
 	if (model) args.push("--model", model);
 	args.push("--thinking", thinking);
+	const supportsToolSelectors = /^\d+\./.test(Pi.VERSION) && Number.parseInt(Pi.VERSION, 10) >= 1;
 	if (agent.tools) {
 		// The allowlist applies to extension tools too: list_read/list_write/tips
 		// stay unavailable unless explicitly named, while event hooks and passive
 		// reminders still run. Keep the channels the child needs: submit_result
 		// (structured delivery) and request_compaction (compact-forewarn).
 		const tools = normalizeCliToolList(agent.tools);
-		const usesModifiers = tools.some((entry) => entry.startsWith("+") || entry.startsWith("-"));
+		const isModifier = (entry: string) => entry.startsWith("+") || entry.startsWith("-");
+		const usesModifiers = tools.some(isModifier);
+		const usesPatterns = tools.some(entry => entry.includes("*"));
+		if (!supportsToolSelectors && (usesModifiers || usesPatterns)) {
+			// Pi 0.85 passes these through as literal names. Besides changing the
+			// selection, emitting +submit_result would disable structured delivery.
+			throw new Error(`Pi ${Pi.VERSION} does not support tools modifiers or patterns for subagents; use an explicit tool allowlist.`);
+		}
+		if (usesModifiers && (usesPatterns || tools.some(entry => !isModifier(entry)))) {
+			throw new Error("Subagent tools must use either a plain allowlist or only +name/-name modifiers with exact names.");
+		}
 		const addDefault = (name: string, required = false) => {
 			if (!usesModifiers) {
 				if (!tools.includes(name)) tools.push(name);
@@ -817,6 +830,9 @@ export async function buildSpawn(
 		if (agent.output && exclusions.some(excludesSubmission)) {
 			throw new Error('exclude_tools conflicts with required structured-output tool "submit_result".');
 		}
+		if (!supportsToolSelectors && exclusions.some(name => name.includes("*"))) {
+			throw new Error(`Pi ${Pi.VERSION} does not support exclude_tools patterns for subagents; list exact tool names.`);
+		}
 		if (exclusions.length) args.push("--exclude-tools", exclusions.join(","));
 	}
 	// Shared defaults stay internal so bundled paths remain portable across installs.
@@ -833,7 +849,7 @@ export async function buildSpawn(
 	for (const extension of agent.extensions) {
 		extensionSources.push(resolveAgentExtension(extension, working.cwd));
 	}
-	if (agent.mcp.length > 0) {
+	if (mcpNames.length > 0) {
 		// Pi may load these built-ins after filesystem extensions, but neither
 		// registers a tool_call hook. MCP calls still reach the filtered bridge.
 		for (const extension of Object.values(MCP_DISCOVERY_EXTENSIONS)) args.push("--extension", extension);
@@ -845,6 +861,7 @@ export async function buildSpawn(
 		verify?.();
 		assertCwd();
 	};
+	const preflightIdentity = stampStartupDirectory(working);
 	const extensions = await resolveSpawnExtensions(extensionSources, {
 		cwd: historyCwd ?? working.cwd,
 		projectTrusted: inheritTrust,
@@ -853,39 +870,55 @@ export async function buildSpawn(
 		mailbox: instance,
 		guard: deleteGuardPath,
 		beforeWrite: verifyDispatch,
+		beforePreflight: () => {
+			verifyDispatch();
+			if (inheritTrust && (trustedCtx.isProjectTrusted?.() !== true || !sameDirectory(working.cwd, parentContext.cwd))) {
+				throw new Error("Project trust changed before package preflight.");
+			}
+		},
+		preflightDirectory: preflightIdentity && { path: working.cwd, identity: preflightIdentity },
+		preparePreflight: instance.preparePreflight,
 		signal,
+		deferHandoff: true,
 	});
-	for (const extensionPath of extensions.paths) args.push("--extension", extensionPath);
-	const assertSpawnInputs = () => {
-		signal?.throwIfAborted();
-		assertCwd();
-		extensions.assertUnchanged();
-	};
-	// The package resolver can yield. Don't write a stale prompt or start in a
-	// replaced directory if this dispatch was superseded during resolution.
-	verify?.();
-	assertSpawnInputs();
+	try {
+		for (const extensionPath of extensions.paths) args.push("--extension", extensionPath);
+		let assertPrompt: (() => void) | undefined;
+		const assertSpawnInputs = () => {
+			signal?.throwIfAborted();
+			assertCwd();
+			extensions.assertUnchanged();
+			assertPrompt?.();
+		};
+		// The package resolver can yield. Don't write a stale prompt or start in a
+		// replaced directory if this dispatch was superseded during resolution.
+		verify?.();
+		assertSpawnInputs();
 
-	// Always reset the selection, including an empty one, rather than inheriting
-	// an ancestor process's selection. Only names, never config secrets, travel.
-	const env: Record<string, string> = {
-		[MCP_SERVERS_ENV]: JSON.stringify(agent.mcp),
-		[DELETE_GUARD_CHILD_ENV]: extensions.finalGuard,
-	};
-	// Structured output: pass schema + output path through the environment.
-	if (agent.output) {
-		env.MPEP_SUBAGENT_SCHEMA = JSON.stringify(agent.output);
-		env.MPEP_SUBAGENT_OUTPUT = path.join(instance.dir, "output.json");
-	}
+		// Always reset the selection, including an empty one, rather than inheriting
+		// an ancestor process's selection. Only names, never config secrets, travel.
+		const env: Record<string, string> = {
+			[MCP_SERVERS_ENV]: JSON.stringify(mcpNames),
+			[DELETE_GUARD_CHILD_ENV]: extensions.finalGuard,
+		};
+		// Structured output: pass schema + output path through the environment.
+		if (agent.output) {
+			env.MPEP_SUBAGENT_SCHEMA = JSON.stringify(agent.output);
+			env.MPEP_SUBAGENT_OUTPUT = path.join(instance.dir, "output.json");
+		}
 
-	const promptBody = agent.output
-		? `${agent.systemPrompt}\n\n<structured-output>\nWhen the task is complete you MUST call the submit_result tool exactly once. ` +
-			`Its parameters are your deliverable; do not also repeat them in prose. Required format:\n${describeSchema(agent.output)}\n</structured-output>`
-		: agent.systemPrompt;
-	if (promptBody.trim()) {
-		const promptFile = path.join(instance.dir, "prompt.md");
-		fs.writeFileSync(promptFile, promptBody, "utf-8");
-		args.push("--append-system-prompt", promptFile);
+		const promptBody = agent.output
+			? `${agent.systemPrompt}\n\n<structured-output>\nWhen the task is complete you MUST call the submit_result tool exactly once. ` +
+				`Its parameters are your deliverable; do not also repeat them in prose. Required format:\n${describeSchema(agent.output)}\n</structured-output>`
+			: agent.systemPrompt;
+		if (promptBody.trim()) {
+			const promptFile = path.join(instance.dir, "prompt.md");
+			assertPrompt = writeStartupPrompt(instance, promptFile, promptBody);
+			args.push("--append-system-prompt", promptFile);
+		}
+		extensions.handoff();
+		return { cwd: working.cwd, startupDirectory, assertCwd: assertSpawnInputs, args, env, model, thinking };
+	} catch (failure) {
+		return discardUnhandedExtensions(failure, extensions.discard);
 	}
-	return { cwd: working.cwd, startupDirectory, assertCwd: assertSpawnInputs, args, env, model, thinking };
 }

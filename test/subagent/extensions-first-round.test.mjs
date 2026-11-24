@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { preflightRemoteExtension } from "../../mpep/subagent/extension-preflight.ts";
 import { resolveSpawnExtensions } from "../../mpep/subagent/extensions.ts";
 import { hostPackageRoot } from "../../mpep/subagent/pi-invocation.ts";
+import { stampStartupDirectory } from "../../mpep/subagent/startup-directory.ts";
 
 const legacy = fileURLToPath(new URL("../../node_modules/@earendil-works/pi-coding-agent", import.meta.url));
 const current = process.env.MPEP_TEST_PI_16;
@@ -145,11 +146,14 @@ writeFileSync(join(extensions, 'probe.ts'), 'export default () => {}');
 		const source = join(temp, "local-role.mjs");
 		fs.writeFileSync(source, 'throw new Error("Preflight must not execute resolved role extensions");');
 		const reply = join(temp, "reply.json");
+		const physicalCwd = fs.realpathSync.native(cwd);
+		const job = { cwd: physicalCwd, cwdIdentity: stampStartupDirectory(fs.statSync(physicalCwd, { bigint: true })),
+			agentDir, source, projectTrusted: false, reply };
 		const entry = fileURLToPath(new URL("../../mpep/subagent/extension-preflight-embedded.mjs", import.meta.url));
 		const child = spawn(process.execPath, [join(root, "dist", "bundle", "cli.js"), "--offline", "--mode", "rpc", "--no-session", "--no-approve",
 			"--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "-e", entry], {
 			cwd, windowsHide: true, timeout: 12_000, env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_PACKAGE_DIR: root,
-				MPEP_SUBAGENT_PREFLIGHT_JOB: JSON.stringify({ agentDir, source, projectTrusted: false, reply }) },
+				MPEP_SUBAGENT_PREFLIGHT_JOB: JSON.stringify(job) },
 		});
 		const closed = once(child, "close");
 		let diagnostic = "";

@@ -25,8 +25,12 @@ export function terminalResultText(meta: InstanceMeta, result: TerminalResult): 
 export function readTerminalResult(dir: string, meta: InstanceMeta): TerminalResult | undefined {
 	if (!meta.dispatchId || resultSuppressed(meta)) return undefined;
 	let result: (TerminalResult & { version?: number; sessionId?: string; dispatchId?: string }) | null;
+	const file = path.join(dir, TERMINAL_FILE);
 	try {
-		result = JSON.parse(fs.readFileSync(path.join(dir, TERMINAL_FILE), "utf8"));
+		const entry = fs.lstatSync(file, { throwIfNoEntry: false });
+		if (!entry) return undefined;
+		if (!entry.isFile()) throw new Error("Invalid terminal result entry.");
+		result = JSON.parse(fs.readFileSync(file, "utf8"));
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 		throw error;
@@ -84,13 +88,15 @@ export function resultSuppressed(meta: InstanceMeta): boolean {
 
 export function readResult(dir: string, meta: InstanceMeta): string | undefined {
 	if (resultSuppressed(meta)) return undefined;
+	// A current terminal decision also proves there was no output. Neither a
+	// leftover result.md nor a child's output.json may override that decision.
+	const terminal = readTerminalResult(dir, meta);
+	if (terminal) return terminal.output;
 	try {
 		return fs.readFileSync(path.join(dir, RESULT_FILE), "utf8");
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 	}
-	const terminal = readTerminalResult(dir, meta);
-	if (terminal) return terminal.output;
 	if (!meta.hasStructuredOutput) return undefined;
 	try {
 		return JSON.stringify(JSON.parse(fs.readFileSync(path.join(dir, OUTPUT_FILE), "utf8")), null, 2);

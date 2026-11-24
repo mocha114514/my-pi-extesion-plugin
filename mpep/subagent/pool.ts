@@ -22,12 +22,12 @@ import {
 } from "./drop-cleanup.ts";
 import { clearDropHistoryAlias, detachDropHistoryWitness, recoverDropHistoryWitness } from "./drop-history-witness.ts";
 import {
-	acknowledgeKeepHandoff, assertCompletedKeepSource, discardCompletedKeep, handOffKeep, recoverKeepHandoff, restoreKeepReader,
+	acknowledgeKeepHandoff, assertCompletedKeepSource, completedKeepHistory, discardCompletedKeep, handOffKeep, recoverKeepHandoff, restoreKeepReader,
 	rollbackKeepHandoff, syncKeepAck, verifyAckWitness, type PendingKeep,
 } from "./keep-handoff.ts";
 import { DropStorage, publishDurable, syncFile } from "./durable-storage.ts";
 import { discoverDrops, finishDrop, prepareDrop, reapOrphanDrop, resolveDropMove, retireDrop, type Drop, type DropRecovery } from "./drop-storage.ts";
-import { assertDropRecoveryRoot, claimInstanceLease, LeaseLostError, type ForeignOwner, type InstanceLease } from "./lease.ts";
+import { assertDropRecoveryRoot, claimInstanceLease, LeaseLostError, type ForeignOwner, type InstanceLease, type PreparePreflight } from "./lease.ts";
 import {
 	ABORT_FILE, RESULT_FILE, TERMINAL_FILE,
 	readForeignResult, readResult, readTerminalResult, recoverAbortedRun, resultSuppressed,
@@ -37,19 +37,21 @@ import {
 	canonicalId, instanceDir, instanceLeaseDir, legacyV2MainSessionKey, mainSessionDir, mainSessionStorageKey, type MainSessionIdentity,
 } from "./paths.ts";
 import {
-	canRecoverLegacyDrops, matchesMainSessionIdentity, migrateLegacyMainSession, PendingLegacyMoveError,
+	canRecoverLegacyDrops, matchesMainSessionIdentity, migrateLegacyMainSession, migrateReleasedV2Mailbox, PendingLegacyMoveError,
 	resumeLegacyMainSessionMove, type VerifiedLegacyMailbox,
 } from "./main-session-migration.ts";
 import {
 	assertWarmKeepSource, dispatchIdentity, errorCode, initialMailboxProof, KeptReads, metaText,
-	needsRecoveryReminder, sameDispatch, statEntry, syncKeepFiles, writeAtomic, writerSessionFile, type DispatchIdentity,
+	needsRecoveryReminder, sameDispatch, StartupRollbackStorage, statEntry, syncKeepFiles, writeAtomic, writerSessionFile, type DispatchIdentity,
 } from "./pool-mailbox.ts";
 import { getSelfStartId } from "./process-reaper.ts";
 import type { DisplayItem, UsageStats } from "./render.ts";
 import { finalizeOutcome, readSubmission, type PromptOutcome } from "./result-delivery.ts";
 import {
-	releaseKeptHistoryPin, verifyKeptHistory, type KeptHistory,
+	findHistory, releaseKeptHistoryPin, verifyKeptHistory, type KeptHistory,
 } from "./spawn-policy.ts";
+import { finishStartupArtifacts, trackStartupArtifacts } from "./startup-artifacts.ts";
+import { matchesStartupDirectory, stampStartupDirectory, type StartupDirectoryStamp } from "./startup-directory.ts";
 import { finishRunTiming } from "./timing.ts";
 import {
 	META_FILE, SAFE_ID,
@@ -76,6 +78,7 @@ export interface Instance {
 	client?: RpcSubprocess;
 	/** Reserved for startup until the new dispatch is committed or fails. */
 	starting?: boolean;
+	preparePreflight?: PreparePreflight;
 	/** Read-only until a recheck wins ownership. An unconfirmed reap can outlive the PID. */
 	foreignOwner?: ForeignOwner;
 	/** The identity is known, but the foreign body failed snapshot validation. */
@@ -97,7 +100,7 @@ export interface Instance {
 
 type ReleasedInstanceRecovery =
 	| { state: "owned"; instance: Instance }
-	| { state: "done" | "retry" };
+	| { state: "done" | "retry" | "unrelated" };
 
 type DiscoverySource = "automatic" | "list" | "exact" | "suffix";
 
@@ -151,12 +154,12 @@ export class InstancePool {
 	/** These exact handles have finished all pre-release work in a closed pool. */
 	private readonly preparedRetirements = new WeakSet<InstanceLease>();
 	private readonly guardedClients = new Map<Instance, RpcSubprocess>();
+	private readonly writerHistories = new WeakMap<RpcSubprocess, { file: string; identity?: StartupDirectoryStamp }>();
 	private readonly dropping = new Map<Instance, Promise<boolean>>();
 	private readonly dropAttempts = new WeakMap<Instance, DropAttempt>();
 	/** Recovery borrowing a live instance lease must fence that pool's drop and reaper. */
 	private readonly recoveringDrops = new Map<string, Promise<void>>();
 	private dropScanPending = false;
-	private legacyMailboxes: VerifiedLegacyMailbox[] = [];
 	private unverifiedLegacyStorage = false;
 	private readonly dropStoppedClients = new WeakSet<RpcSubprocess>();
 	private readonly dropDetachedClients = new WeakMap<RpcSubprocess, Instance>();
@@ -243,16 +246,10 @@ export class InstancePool {
 			throw new Error(`Subagent "${id}" lease cleanup is still in progress. Retry the dispatch.`);
 		}
 		if (this.mainSession) {
-			let blocked: VerifiedLegacyMailbox | undefined;
-			const results = migrateLegacyMainSession(this.mainSession, id, {
-				known: this.legacyMailboxes,
-				reserveCanonical: true,
-				onVerified: row => { if (row.state !== "migrated") blocked = row; },
-			});
-			const knownUnavailable = this.legacyMailboxes.some(row => row.key === key &&
-				results.some(result => result.layout === row.layout && result.state === "unavailable"));
-			if (blocked || knownUnavailable) {
-				throw new Error(`Cannot create "${id}" while its verified legacy mailbox slot is ${blocked?.state ?? "unavailable"}.`);
+			this.probeLegacy(id, { reserveCanonical: true });
+			const blocked = this.discoveryRetry.legacyMailboxes().find(row => row.key === key);
+			if (blocked) {
+				throw new Error(`Cannot create "${id}" while its verified legacy mailbox slot is ${blocked.state}.`);
 			}
 			instance.meta = { ...instance.meta, mainSession: this.mainSession };
 		}
@@ -296,7 +293,10 @@ export class InstancePool {
 		this.instances.set(key, instance);
 		try {
 			const proof = initialMailboxProof(instance);
-			if (proof) this.unstarted.set(instance, { lease, proof });
+			if (proof) {
+				this.unstarted.set(instance, { lease, proof });
+				trackStartupArtifacts(instance);
+			}
 		} catch { /* Without fresh evidence, leave the mailbox for explicit inspection. */ }
 		this.discoveryRetry.observeId(key, id);
 		this.discoveryRetry.resolved(key);
@@ -333,7 +333,15 @@ export class InstancePool {
 			throw new Error(`Cannot reserve startup for subagent "${instance.meta.id}".`);
 		}
 		this.activeStartups.set(instance, done);
-		return () => { if (this.activeStartups.get(instance) === done) this.activeStartups.delete(instance); };
+		instance.preparePreflight = (tree, assets) => {
+			if (this.activeStartups.get(instance) !== done) throw new Error("Installer preflight startup was superseded.");
+			return this.requireLease(instance).preparePreflight(tree, assets);
+		};
+		return () => {
+			if (this.activeStartups.get(instance) !== done) return;
+			this.activeStartups.delete(instance);
+			instance.preparePreflight = undefined;
+		};
 	}
 
 	retainPreflightCleanup(instance: Instance, owner: UnconfirmedPreflightStop): void {
@@ -357,15 +365,34 @@ export class InstancePool {
 		});
 	}
 
-	/** A successful cold load validates what was present then. The file passed
-	 * to Pi must still belong to that same receipt when the child starts. */
-	assertResumeSource(instance: Instance, file: string): void {
-		const completed = this.completedKeeps.get(instance);
-		if (!completed) return;
-		if (!sameDispatch(completed.meta, instance.meta)) {
+	/** A completed receipt selects the original file even when Pi would rank a different name first. */
+	resumeHistory(instance: Instance, cwd: string): string | undefined {
+		const lease = this.requireLease(instance);
+		this.assertLiveMailbox(instance, lease);
+		const receipt = this.completedKeeps.get(instance);
+		if (receipt && !sameDispatch(receipt.meta, instance.meta)) {
 			throw new Error("No completed keep receipt for this dispatch can authenticate cold continuation.");
 		}
-		assertCompletedKeepSource(instance.dir, completed, file);
+		return receipt ? completedKeepHistory(instance.dir, receipt, cwd) :
+			findHistory(cwd, instance.meta.sessionId, instance.dir, { coldResume: true });
+	}
+
+	/** A successful cold load validates what was present then. The file passed
+	 * to Pi must still belong to that same receipt when the child starts. */
+	assertResumeSource(instance: Instance, file: string, writer?: RpcSubprocess): void {
+		const completed = this.completedKeeps.get(instance);
+		if (completed) {
+			if (!sameDispatch(completed.meta, instance.meta)) {
+				throw new Error("No completed keep receipt for this dispatch can authenticate cold continuation.");
+			}
+			assertCompletedKeepSource(instance.dir, completed, file);
+		}
+		if (writer) {
+			if (!writer.alive || this.processFor(instance) !== writer || this.guardedClients.get(instance) !== writer) {
+				throw new Error("The original subagent writer changed before cold continuation.");
+			}
+			this.bindWriterHistory(writer, writerSessionFile(instance, file, true), true);
+		}
 	}
 
 	/** Check the actual get_state session file immediately before dispatch. The
@@ -380,22 +407,39 @@ export class InstancePool {
 		if ((receipt && !sameDispatch(receipt.meta, instance.meta)) || (instance.meta.status === "kept" && !receipt)) {
 			throw new Error("No completed keep receipt for this dispatch can authenticate warm continuation.");
 		}
-		const file = writerSessionFile(instance, sessionFile, receipt?.proof !== undefined);
+		const bound = this.writerHistories.get(writer);
+		const file = writerSessionFile(instance, sessionFile, receipt?.proof !== undefined || bound !== undefined);
 		if (receipt) assertWarmKeepSource(instance, receipt, file);
+		this.bindWriterHistory(writer, file, false);
+	}
+
+	/** Once a writer has an approved path, retain it even after dispatch consumes the keep receipt. */
+	private bindWriterHistory(writer: RpcSubprocess, file: string, mustExist: boolean): void {
+		const previous = this.writerHistories.get(writer);
+		const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+		const identity = stat?.isFile() ? stampStartupDirectory(stat) : undefined;
+		if ((stat && !identity) || (mustExist && !identity) || (previous && (previous.file !== file ||
+			(previous.identity && (!stat || !matchesStartupDirectory(previous.identity, stat)))))) {
+			throw new Error(`The original writer's session history changed: ${file}`);
+		}
+		this.writerHistories.set(writer, { file, identity });
 	}
 
 	/** Use before client.start() so another host can verify a writer after a crash. */
-	attachClient(instance: Instance, client: RpcSubprocess): void {
+	attachClient(instance: Instance, client: RpcSubprocess, history?: string): void {
 		const lease = this.requireLease(instance);
 		if (this.guardedClients.get(instance) === client) return;
 		const previous = this.processFor(instance);
 		if (previous && previous !== client && !previous.hasConfirmedExit()) {
 			throw new Error(`Subagent "${instance.meta.id}" still has an unconfirmed prior process.`);
 		}
+		const file = history === undefined ? undefined : writerSessionFile(instance, history, true);
+		if (file) this.bindWriterHistory(client, file, true);
 		client.observeSpawn({
 			beforeSpawn: (tree) => {
 				this.assertOwned(instance);
 				if (this.processFor(instance) !== client) throw new Error("Subagent RPC client was replaced before startup.");
+				if (file) this.bindWriterHistory(client, file, true);
 				return lease.prepareWriter(tree);
 			},
 			afterSpawn: (pid) => lease.recordWriter(pid),
@@ -861,6 +905,7 @@ export class InstancePool {
 	private finishDispatchCommit(instance: Instance, meta: InstanceMeta): void {
 		instance.meta = meta;
 		this.unstarted.delete(instance);
+		finishStartupArtifacts(instance);
 		const previous = this.completedKeeps.get(instance);
 		if (previous) {
 			discardCompletedKeep(instance.dir, previous);
@@ -1037,9 +1082,13 @@ export class InstancePool {
 
 	/** Called by the startup owner on failure. Its reservation may still be set,
 	 * but no writer or dispatch can remain. Admission revokes startup writes. */
-	rollbackUnstarted(instance: Instance): Promise<boolean> {
+	async rollbackUnstarted(instance: Instance): Promise<boolean> {
 		const proof = this.unstarted.get(instance);
-		return proof ? this.admitDrop(instance, { rollback: proof }) : Promise.resolve(false);
+		if (!proof || this.dropping.has(instance) || this.closed || this.get(instance.meta.id) !== instance) return false;
+		// Do not confuse a recoverable first-retirement cleanup failure with a
+		// stranger's journal. Lease recovery must resolve it before admission.
+		if (this.dispatchUnconfirmed(instance)) this.requireLease(instance);
+		return this.admitDrop(instance, { rollback: proof });
 	}
 
 	/** An exact fresh reservation can still start without session history. */
@@ -1130,7 +1179,7 @@ export class InstancePool {
 	}
 
 	private async dropOwned(instance: Instance, lease: InstanceLease, attempt: DropAttempt): Promise<boolean> {
-		const storage = new DropStorage();
+		const storage = attempt.rollback ? new StartupRollbackStorage(instance) : new DropStorage();
 		try {
 			// Startup rollback is itself part of the startup. Every other drop
 			// must wait until the startup owner has published any cleanup debt.
@@ -1403,6 +1452,7 @@ export class InstancePool {
 		this.leases.delete(instance);
 		this.guardedClients.delete(instance);
 		this.unstarted.delete(instance);
+		finishStartupArtifacts(instance);
 		// Only a dropped incarnation loses its projection on lease release.
 		// Ordinary retirement can hand the same unread mailbox to a new pool.
 		if (this.deleting.delete(instance)) forgetRecoveryReminderProjection(this.sessionKey, instance.meta.sessionId);
@@ -1616,22 +1666,30 @@ export class InstancePool {
 
 	/** A retired writer releases one exact incarnation, not the whole directory tree. */
 	recoverReleasedInstance(release: ReleasedRetiredLease): ReleasedInstanceRecovery {
-		if (this.closed || release.sessionKey !== this.sessionKey) return { state: "done" };
-		const { instanceId: id, childSessionId, mailbox } = release;
-		const matches = (meta: InstanceMeta) => meta.id === id && meta.sessionId === childSessionId;
+		if (this.closed) return { state: "unrelated" };
+		const { sessionKey, instanceId: id, childSessionId, mailbox } = release;
+		const matches = (meta: InstanceMeta) => meta.id === id && meta.sessionId === childSessionId &&
+			(mailbox === undefined || recoveryMailbox(meta) === mailbox);
+		if (sessionKey !== this.sessionKey) {
+			if (!this.mainSession || sessionKey !== legacyV2MainSessionKey(this.mainSession)) return { state: "unrelated" };
+			const current = { ...release, sessionKey: this.sessionKey };
+			const recovered = this.recoverReleasedInstance(current);
+			if (recovered.state !== "unrelated") return recovered;
+			const migration = migrateReleasedV2Mailbox(this.mainSession, id, matches);
+			if (migration !== "migrated") return { state: migration };
+			this.discoveryRetry.forgetLegacyPath("v2", canonicalId(id));
+			return this.recoverReleasedInstance(current);
+		}
 		const result = (instance: Instance): ReleasedInstanceRecovery => {
-			const { meta } = instance;
-			const currentMailbox = recoveryMailbox(meta);
-			if ((mailbox !== undefined && currentMailbox !== mailbox) || !needsRecoveryReminder(meta)) {
-				return { state: "done" };
-			}
+			if (!matches(instance.meta)) return { state: "unrelated" };
+			if (!needsRecoveryReminder(instance.meta)) return { state: "done" };
 			const ownership = this.ownershipState(instance);
 			if (ownership === "retry") return { state: "retry" };
-			return ownership === "owned" ? { state: "owned", instance } : { state: "done" };
+			return ownership === "owned" ? { state: "owned", instance } : { state: "unrelated" };
 		};
 		const key = canonicalId(id);
 		const existing = this.instances.get(key);
-		if (existing && !matches(existing.meta)) return { state: "done" };
+		if (existing && !existing.foreignOwner && !matches(existing.meta)) return { state: "unrelated" };
 		// A check/list may have acquired the lease before this notification.
 		if (existing && !existing.foreignOwner) return result(existing);
 		const leaseDir = instanceLeaseDir(this.sessionKey, id);
@@ -1641,26 +1699,28 @@ export class InstancePool {
 			const identity = attempt.read(dir);
 			if (!identity) {
 				if (existing && !this.instances.has(key)) this.emit();
-				return { state: "done" };
+				return { state: this.discoveryRetry.hasObservedId(key, id) ? "retry" : "unrelated" };
 			}
-			// This notification may be stale. Let ordinary discovery resolve a
-			// newly observed name; the handoff still applies only to its own mailbox.
-			if (!existing || !this.sameInstance(existing.meta, identity)) this.discoveryRetry.defer(key, identity);
-			if (!matches(identity) || this.discoveryRetry.skipExhausted(key, identity, existing !== undefined)) return { state: "done" };
+			if (!matches(identity)) return { state: "unrelated" };
+			const same = existing && this.sameInstance(existing.meta, identity);
+			if (!same) this.discoveryRetry.defer(key, identity);
+			if (this.discoveryRetry.skipExhausted(key, identity, same === true)) return { state: "done" };
 			const saved = this.reconcileDiscoveredReadIntent(key, dir, identity);
-			if (!saved) return { state: "done" };
+			if (!saved) return { state: "retry" };
 			const { meta } = saved;
-			if (mailbox !== undefined && recoveryMailbox(meta) !== mailbox) {
-				return { state: "done" };
-			}
+			if (!matches(meta)) return { state: "unrelated" };
 			if (meta.readMailbox === recoveryMailbox(meta) || (meta.status !== "running" && !needsRecoveryReminder(meta))) {
 				return { state: "done" };
 			}
 			// A local cleanup is not a competing writer. Keep the exact handoff
 			// pending until its independent lease (possibly from another pool) releases.
 			if (deferDropHandoff(leaseDir)) return { state: "retry" };
-			const instance = this.load(dir, meta, attempt.read, existing);
-			if (!instance) return { state: "done" };
+			const readReleased = (file: string) => {
+				const observed = attempt.read(file);
+				return observed && matches(observed) ? observed : undefined;
+			};
+			const instance = this.load(dir, meta, readReleased, same ? existing : undefined);
+			if (!instance) return { state: "retry" };
 			this.emit();
 			return result(instance);
 		} catch (error) {
@@ -1678,9 +1738,28 @@ export class InstancePool {
 		}
 	}
 
+	private probeLegacy(id?: string, options: { suffix?: string; reserveCanonical?: boolean } = {}) {
+		if (!this.mainSession) return [];
+		const ref = id ?? options.suffix;
+		const key = ref === undefined ? undefined : canonicalId(ref);
+		const known = this.discoveryRetry.legacyMailboxes().filter(row => key === undefined || row.key === key ||
+			(options.suffix !== undefined && row.key.endsWith(`-${key}`)));
+		// Positive binding evidence survives invalid, unpublished and failed reads.
+		// Only an explicit absence probe clears spellings at the historical path.
+		for (const row of known) this.discoveryRetry.rememberLegacyMailbox({ ...row, state: "unavailable" });
+		return migrateLegacyMainSession(this.mainSession, id, {
+			...options, known,
+			onAbsent: (layout, name) => this.discoveryRetry.forgetLegacyPath(layout, name),
+			onVerified: row => {
+				if (row.state === "migrated") this.discoveryRetry.forgetLegacyPath(row.layout, row.name);
+				else this.discoveryRetry.rememberLegacyMailbox(row);
+			},
+		});
+	}
+
 	/** The only legacy IDs safe to report have a validated raw ID and parent binding. */
 	legacyListStatus(): { blocked: readonly VerifiedLegacyMailbox[]; unverified: boolean } {
-		const unique = new Map(this.legacyMailboxes.map(row => [JSON.stringify([row.layout, row.id]), row]));
+		const unique = new Map(this.discoveryRetry.legacyMailboxes().map(row => [JSON.stringify([row.layout, row.id]), row]));
 		return { blocked: [...unique.values()], unverified: this.unverifiedLegacyStorage };
 	}
 
@@ -1693,12 +1772,8 @@ export class InstancePool {
 	recoverFromDisk(source: "automatic" | "list" = "automatic"): Instance[] {
 		if (this.closed) return [];
 		if (this.mainSession) {
-			const blocked: VerifiedLegacyMailbox[] = [];
-			const results = migrateLegacyMainSession(this.mainSession, undefined, {
-				onVerified: row => { if (row.state !== "migrated") blocked.push(row); },
-			});
-			this.legacyMailboxes = blocked;
-			const bindings = new Set(blocked.map(row => `${row.layout}:${row.key}`));
+			const results = this.probeLegacy();
+			const bindings = new Set(this.discoveryRetry.legacyMailboxes().map(row => `${row.layout}:${row.key}`));
 			this.unverifiedLegacyStorage = results.some(result => result.state === "unproven" ||
 				(result.state === "unavailable" && !bindings.has(`${result.layout}:${result.key}`)));
 		}
@@ -1751,26 +1826,16 @@ export class InstancePool {
 		const current = findCurrent();
 		if (current || !this.mainSession) return current;
 
-		const blocked: VerifiedLegacyMailbox[] = [];
-		const results = migrateLegacyMainSession(this.mainSession, id, {
-			known: this.legacyMailboxes,
-			onVerified: row => { if (row.state !== "migrated") blocked.push(row); },
-		});
-		const known = this.legacyMailboxes.filter(row => row.id === id &&
-			results.some(result => result.layout === row.layout && result.state === "unavailable"));
-		this.legacyMailboxes = [...this.legacyMailboxes.filter(row => row.id !== id), ...blocked];
+		const results = this.probeLegacy(id);
 		if (results.some(result => result.state === "migrated")) {
 			const moved = findCurrent();
 			if (moved) return moved;
 		}
-		if (blocked.length) {
-			const state = blocked[0].state;
-			if (state === "busy") this.scheduleDropScan(mainSessionDir(this.sessionKey));
-			throw new Error(`The verified legacy subagent instance "${id}" is ${state}. Retry the full ID or subagent_list.`);
-		}
-		if (known.length) {
-			this.legacyMailboxes.push(...known.map(row => ({ ...row, state: "unavailable" as const })));
-			throw this.exactUnavailable(id);
+		const blocked = this.discoveryRetry.legacyMailboxes().find(row => row.id === id);
+		if (blocked) {
+			if (blocked.state === "unavailable") throw this.exactUnavailable(id);
+			if (blocked.state === "busy") this.scheduleDropScan(mainSessionDir(this.sessionKey));
+			throw new Error(`The verified legacy subagent instance "${id}" is ${blocked.state}. Retry the full ID or subagent_list.`);
 		}
 		return undefined;
 	}
@@ -1785,16 +1850,20 @@ export class InstancePool {
 			"Subagent discovery is incomplete. Use the full instance ID, or retry subagent_list before using a suffix.",
 			{ cause },
 		);
-		if (this.discoveryRetry.hasObservedId(refKey, ref) || this.legacyMailboxes.some(row => row.id === ref)) {
-			throw this.exactUnavailable(ref);
-		}
+		const entries = this.discoveryRetry.readDirectory(mainSessionDir(this.sessionKey));
+		if (!entries) throw incomplete();
+		const legacy = this.probeLegacy(undefined, { suffix: ref });
+		const legacyMailboxes = this.discoveryRetry.legacyMailboxes();
+		if (legacyMailboxes.some(row => row.id === ref)) throw this.exactUnavailable(ref);
+		if (legacy.some(row => row.state === "unavailable")) throw incomplete();
 
 		const local = [...this.instances.values()].filter(instance => !instance.foreignOwner && instance.meta.id.endsWith(suffix));
 		const foreign: InstanceMeta[] = [];
 		const verified = new Set<string>();
 		const previousSize = this.instances.size;
 		try {
-			for (const key of this.discoveryRetry.pendingSuffixCandidates(refKey)) {
+			const candidates = new Set([refKey, ...this.discoveryRetry.pendingSuffixCandidates(refKey, entries)]);
+			for (const key of candidates) {
 				const existing = this.instances.get(key);
 				if (existing && !existing.foreignOwner) continue;
 				// An unreadable bystander makes this lookup unsafe. Unlike a load
@@ -1816,7 +1885,7 @@ export class InstancePool {
 		const matches = [...local.map(instance => instance.meta), ...foreign];
 		// Do not select a different live mailbox past a verified legacy candidate.
 		// Only the existing full-ID or list path can retry importing such a row.
-		if (this.legacyMailboxes.some(row => row.id.endsWith(suffix) && !matches.some(meta => meta.id === row.id))) {
+		if (legacyMailboxes.some(row => row.id.endsWith(suffix) && !matches.some(meta => meta.id === row.id))) {
 			throw incomplete();
 		}
 		if (matches.length > 1) {
@@ -1912,7 +1981,7 @@ export class InstancePool {
 			if (!meta) {
 				// probeIdentity already removes a proven absent row. An inconclusive
 				// read preserves the known identity, not its last verified body.
-				return existing && matches(existing.meta) && this.instances.get(key) === existing ? existing : undefined;
+				return source !== "suffix" && existing && matches(existing.meta) && this.instances.get(key) === existing ? existing : undefined;
 			}
 			// An alias or replacement may share the path. Record what was seen, but
 			// do not read its auxiliary state, schedule work or acquire its lease.
@@ -1951,15 +2020,11 @@ export class InstancePool {
 		const key = canonicalId(snapshot.id);
 		if (existing) this.invalidateForeignResult(existing);
 		if (this.mainSession) {
-			const forgetMove = () => {
-				this.legacyMailboxes = this.legacyMailboxes.filter(row => row.layout !== "v2" || row.id !== snapshot.id);
-			};
 			try {
-				if (resumeLegacyMainSessionMove(this.mainSession, snapshot)) forgetMove();
+				if (resumeLegacyMainSessionMove(this.mainSession, snapshot)) this.discoveryRetry.forgetLegacyPath("v2", key);
 			} catch (error) {
 				if (error instanceof PendingLegacyMoveError) {
-					forgetMove();
-					this.legacyMailboxes.push({ layout: "v2", key, name: key, id: snapshot.id, state: error.state });
+					this.discoveryRetry.rememberLegacyMailbox({ layout: "v2", key, name: key, id: snapshot.id, state: error.state });
 				}
 				throw error;
 			}

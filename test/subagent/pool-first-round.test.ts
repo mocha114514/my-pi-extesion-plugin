@@ -10,6 +10,7 @@ import { KEPT_READ_FILE, META_FILE } from "../../mpep/subagent/mailbox-meta.ts";
 import { emptyUsage, InstancePool, type Instance, type InstanceMeta } from "../../mpep/subagent/pool.ts";
 import { onRetiredLeaseRelease, recoveryMailbox } from "../../mpep/subagent/retired-pools.ts";
 import { mainSessionKey } from "../../mpep/subagent/paths.ts";
+import { writeStartupPrompt } from "../../mpep/subagent/startup-artifacts.ts";
 
 function fixture(t: TestContext) {
 	const root = fs.mkdtempSync(path.join(tmpdir(), "mpep-subagent-pool-"));
@@ -139,7 +140,7 @@ test("rollback deletes only a fresh, exact, undispatched instance without histor
 	const { key, track, add } = fixture(t);
 	const pool = track(new InstancePool(key));
 	const fresh = add(pool, "fresh");
-	fs.writeFileSync(path.join(fresh.dir, "prompt.md"), "startup artifact");
+	writeStartupPrompt(fresh, path.join(fresh.dir, "prompt.md"), "startup artifact");
 	fresh.starting = true; // The startup catch still owns its reservation.
 	assert.equal(await pool.rollbackUnstarted(fresh), true);
 	const replacement = add(pool, "fresh");
@@ -162,7 +163,7 @@ test("no-body recovered mailboxes get handoff and late discovery reminders, unle
 	const seen = new Set<string>();
 	const release = Promise.withResolvers<void>();
 	const stop = onRetiredLeaseRelease(key, event => {
-		if (event.instanceId !== handed.meta.id) return "done";
+		if (event.instanceId !== handed.meta.id) return "unrelated";
 		try {
 			assert.equal(after.recoverReleasedInstance(event).state, "owned");
 			release.resolve();

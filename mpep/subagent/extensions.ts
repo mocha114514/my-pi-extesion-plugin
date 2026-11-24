@@ -5,7 +5,16 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { DefaultPackageManager, getAgentDir, SettingsManager, type ResolvedPaths } from "@earendil-works/pi-coding-agent";
 import { makeGuardEntryMatcher, PI_UNICODE_SPACES } from "./extension-guard.ts";
 import type { PreflightMailbox } from "./extension-preflight-assets.ts";
-import { preflightRemoteExtension, UnconfirmedPreflightStop, type PreflightResolution } from "./extension-preflight.ts";
+import {
+	preflightRemoteExtension, UnconfirmedPreflightStop,
+	type PendingPreflightAsset, type PreflightDirectorySnapshot, type PreflightResolution,
+} from "./extension-preflight.ts";
+import type { PreparePreflight } from "./lease.ts";
+import {
+	createStartupFile, isOwnedStartupArtifact, isTrackingStartupArtifacts, matchesStartupArtifactDirectory, matchesStartupFile, recordStartupDirectory,
+	recordStartupFile, startupDirectoryAt, type StartupFileRecord,
+} from "./startup-artifacts.ts";
+import { matchesStartupDirectory } from "./startup-directory.ts";
 
 const BUNDLED_PREFIX = "bundled:";
 const MPEP_ROOT = fileURLToPath(new URL("../", import.meta.url));
@@ -82,28 +91,57 @@ function planPackageProjection(source: string, resources: ResourcePaths, instanc
 	return {
 		dir,
 		manifest,
-		write() {
-			fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-			if (!needsWrite()) return;
-			const temporary = path.join(dir, `.package-${randomUUID()}.tmp`);
-			const fd = fs.openSync(temporary, "wx", 0o600);
+		write(mailbox?: PreflightMailbox): () => void {
+			let created = false;
 			try {
-				try {
-					fs.writeFileSync(fd, content);
-				} finally {
-					fs.closeSync(fd);
-				}
-				// Publish only complete bytes; reuse a matching manifest if one appeared meanwhile.
-				if (needsWrite()) fs.renameSync(temporary, manifest);
-			} finally {
-				fs.rmSync(temporary, { force: true });
+				fs.mkdirSync(dir, { mode: 0o700 });
+				created = true;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 			}
+			const identity = startupDirectoryAt(dir);
+			if (!identity) throw new Error(`Conflicting subagent extension projection directory: "${dir}".`);
+			const files = new Map<string, StartupFileRecord>();
+			if (created) recordStartupDirectory(mailbox, dir, identity, files);
+			const assertDirectory = () => {
+				const stat = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+				if (!stat?.isDirectory() || !matchesStartupDirectory(identity, stat)) {
+					throw new Error(`Subagent extension projection directory changed: "${dir}".`);
+				}
+			};
+			if (!needsWrite()) return assertDirectory;
+			const owned = created || (!!mailbox && isOwnedStartupArtifact(mailbox, path.basename(dir)));
+			if (!owned && isTrackingStartupArtifacts(mailbox)) {
+				throw new Error(`Conflicting subagent extension projection directory: "${dir}".`);
+			}
+			const temporary = path.join(dir, `.package-${randomUUID()}.tmp`);
+			const record = createStartupFile(temporary, content);
+			try {
+				assertDirectory();
+				if (owned) {
+					// Publish without replacing a manifest not created by this startup.
+					fs.linkSync(temporary, manifest);
+					files.set(path.basename(manifest), record);
+					recordStartupDirectory(mailbox, dir, identity, files);
+				} else if (needsWrite()) {
+					// Legacy partial manifests can be repaired, but are never rollback credentials.
+					fs.renameSync(temporary, manifest);
+				}
+			} finally {
+				if (matchesStartupFile(temporary, record)) fs.unlinkSync(temporary);
+			}
+			return () => {
+				assertDirectory();
+				if (owned && !matchesStartupArtifactDirectory(dir, identity, files)) {
+					throw new Error(`Subagent extension projection changed: "${dir}".`);
+				}
+			};
 		},
 	};
 }
 
 /** Use a fresh hidden entry so a package's old path or glob cannot claim the final CLI slot. */
-function writeFinalGuardEntry(instanceDir: string, bundledGuard: string, projections: [string, string][]): string {
+function writeFinalGuardEntry(instanceDir: string, bundledGuard: string, projections: [string, string][], mailbox?: PreflightMailbox) {
 	// Pi's loader can resolve a junction/symlink before evaluating import.meta.url.
 	const entry = path.join(fs.realpathSync.native(instanceDir), `.delete-guard-${randomUUID()}.ts`);
 	if (entry !== entry.replace(PI_UNICODE_SPACES, " ").trim()) {
@@ -118,22 +156,72 @@ function writeFinalGuardEntry(instanceDir: string, bundledGuard: string, project
 		`  installChildCapabilities(pi, ${JSON.stringify(entry)}, (api) => installManagedDeleteGuard(api, import.meta.url));\n` +
 		`  installGuardReloadResolution(${JSON.stringify(entry)}, ${JSON.stringify(bundledGuard)}, ${JSON.stringify(projections)});\n` +
 		`};\n`;
-	fs.writeFileSync(entry, source, { flag: "wx", mode: 0o600 });
-	return entry;
+	const record = createStartupFile(entry, source);
+	recordStartupFile(mailbox, entry, record);
+	return {
+		entry,
+		assertComplete() {
+			if (!matchesStartupFile(entry, record)) throw new Error(`Subagent delete-guard entry changed: "${entry}".`);
+		},
+	};
 }
 
-export async function resolveSpawnExtensions(
-	sources: readonly string[],
-	options: {
-		cwd: string;
-		projectTrusted: boolean;
-		instanceDir: string;
-		role?: string;
-		mailbox?: PreflightMailbox;
-		guard: string;
-		beforeWrite?: () => void;
-		signal?: AbortSignal;
-	},
+interface ExtensionPlanOptions {
+	cwd: string;
+	projectTrusted: boolean;
+	instanceDir: string;
+	role?: string;
+	mailbox?: PreflightMailbox;
+	guard: string;
+	beforeWrite?: () => void;
+	beforePreflight?: () => void;
+	preflightDirectory?: PreflightDirectorySnapshot;
+	preparePreflight?: PreparePreflight;
+	signal?: AbortSignal;
+	deferHandoff?: boolean;
+}
+
+/** Preserve both cleanup obligations if a later preflight also has an unconfirmed stop. */
+export function discardUnhandedExtensions(failure: unknown, discard: () => void): never {
+	try { discard(); }
+	catch (cleanup) {
+		throw new UnconfirmedPreflightStop([failure, cleanup], `Cannot clean up unhanded subagent packages: ${String(cleanup)}`, async () => {
+			try { if (failure instanceof UnconfirmedPreflightStop) await failure.retryStop(); }
+			finally { discard(); }
+		});
+	}
+	throw failure;
+}
+
+export async function resolveSpawnExtensions(sources: readonly string[], options: ExtensionPlanOptions) {
+	const pending = new Set<PendingPreflightAsset>();
+	const discard = () => {
+		const errors: unknown[] = [];
+		for (const asset of pending) {
+			try { asset.discard(); pending.delete(asset); }
+			catch (error) { errors.push(error); }
+		}
+		if (errors.length) throw new AggregateError(errors, "Private package directories were not removed.");
+	};
+	try {
+		// Keep the first occurrence in CLI order, without reinstalling an exact
+		// duplicate into a new private path (which Pi would load a second time).
+		const plan = await resolveSpawnExtensionPlan(new Set(sources), options, pending);
+		const handoff = () => {
+			options.signal?.throwIfAborted();
+			plan.assertUnchanged();
+			for (const asset of pending) asset.publish({ keepPlanOwnership: true });
+			pending.clear(); // The plan now owns them; only an undelivered plan discards them.
+		};
+		if (!options.deferHandoff) handoff();
+		return { ...plan, handoff, discard };
+	} catch (failure) {
+		return discardUnhandedExtensions(failure, discard);
+	}
+}
+
+async function resolveSpawnExtensionPlan(
+	sources: Iterable<string>, options: ExtensionPlanOptions, pending: Set<PendingPreflightAsset>,
 ): Promise<{ paths: string[]; finalGuard: string; assertUnchanged(): void }> {
 	const { cwd, projectTrusted, instanceDir, guard, signal } = options;
 	const agentDir = path.resolve(getAgentDir());
@@ -179,9 +267,12 @@ export async function resolveSpawnExtensions(
 		try {
 			const resolved: PreflightResolution = remote
 				? await preflightRemoteExtension(source, {
-					cwd, agentDir, instanceDir, projectTrusted, role: options.role, mailbox: options.mailbox, signal, beforeStart: beforeWrite,
+					cwd, agentDir, instanceDir, projectTrusted, role: options.role, mailbox: options.mailbox, signal,
+					beforeStart: options.beforePreflight ?? beforeWrite,
+					workingDirectory: options.preflightDirectory, preparePreflight: options.preparePreflight, deferHandoff: true,
 				})
 				: await resolveLocal(source);
+			if (resolved.pendingAsset) pending.add(resolved.pendingAsset);
 			signal?.throwIfAborted();
 			if (resolved.installFailures?.length) {
 				throw new Error(resolved.installFailures.map(({ message }) => message).join("\n"));
@@ -232,7 +323,7 @@ export async function resolveSpawnExtensions(
 	assertUnchanged();
 	for (const { source, resources, plan } of projections) {
 		beforeWrite();
-		plan.write();
+		completedPackages.push(plan.write(options.mailbox));
 		watch(plan.manifest);
 		if (!sameResources(resources, enabledResources(await resolveLocal(plan.dir)))) {
 			throw new Error(`Cannot safely load subagent extension "${source}": Pi did not reproduce the filtered package resources.`);
@@ -240,7 +331,10 @@ export async function resolveSpawnExtensions(
 	}
 	assertUnchanged();
 	beforeWrite();
-	const finalGuard = writeFinalGuardEntry(instanceDir, guardFile, projections.map(({ reloadSource, plan }) => [plan.dir, reloadSource]));
+	const { entry: finalGuard, assertComplete } = writeFinalGuardEntry(
+		instanceDir, guardFile, projections.map(({ reloadSource, plan }) => [plan.dir, reloadSource]), options.mailbox,
+	);
+	completedPackages.push(assertComplete);
 	watch(finalGuard);
 	return { paths: [...paths, finalGuard], finalGuard, assertUnchanged };
 }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -41,7 +41,7 @@ function setEnv(t, key, value) {
 	});
 }
 
-function fixture(t, { root, exposure = "deferred", autoEnableCodemode, server = "selected" }) {
+function fixture(t, { root, exposure = "deferred", autoEnableCodemode, server = "selected", assetOverride = false }) {
 	const cwd = mkdtempSync(join(tmpdir(), "mpep-mcp-test-"));
 	const sessions = [];
 	fixtures.set(t, sessions);
@@ -60,7 +60,13 @@ function fixture(t, { root, exposure = "deferred", autoEnableCodemode, server = 
 		}
 	});
 	setEnv(t, "PI_CODING_AGENT_DIR", cwd);
-	setEnv(t, "PI_PACKAGE_DIR", root);
+	const assets = assetOverride ? join(cwd, "assets-override") : root;
+	if (assetOverride) {
+		const decoy = join(assets, "dist", "extensions", "mcp");
+		mkdirSync(decoy, { recursive: true });
+		writeFileSync(join(decoy, "config.js"), "exports.loadMcpConfig = () => ({ servers: [], errors: [] });");
+	}
+	setEnv(t, "PI_PACKAGE_DIR", assets);
 	setEnv(t, "MPEP_DELETE_GUARD_CHILD", guard);
 	setEnv(t, "MPEP_SUBAGENT_MCP_SERVERS", JSON.stringify([server]));
 	const argc = process.argv.length;
@@ -139,8 +145,8 @@ test("Pi 0.85.1: a managed MCP request fails closed without changing the legacy 
 const current = currentRoot && await import(pathToFileURL(join(currentRoot, "dist", "index.js")).href);
 const pi16 = { skip: !current, timeout: 20_000 };
 
-test("Pi 1.6: only a runner with the exact managed bridge registration gets its registry policy", pi16, async (t) => {
-	const cwd = fixture(t, { root: currentRoot });
+test("Pi 1.6: only an exact bridge receives registry policy, using the real host despite an asset override", pi16, async (t) => {
+	const cwd = fixture(t, { root: currentRoot, assetOverride: true });
 	const sdkOptions = {
 		paths: discovery, tools: ["read"], customTools: [tool(unselected)],
 		factory: (pi) => pi.registerCommand("mcp", { description: "Unrelated command", async handler() {} }),
@@ -199,10 +205,14 @@ test("Pi 1.6: selected direct MCP tools are active under an allowlist and retain
 	for (const name of unrelated) assert.ok(!all(session).includes(name));
 });
 
-for (const { name, exposure, autoEnableCodemode, tools, excludeTools, customTools, active, unavailable, diagnostic } of [
+for (const { name, exposure, autoEnableCodemode, tools, excludeTools, customTools, active, unavailable, onDemand, diagnostic } of [
 	{
-		name: "a final -tool_search stays disabled despite native auto-activation",
-		tools: ["+tool_search", "-tool_search"], unavailable: ["tool_search"], diagnostic: reachabilityWarning,
+		name: "a final -tool_search stays initially off but can be activated on demand",
+		tools: ["+tool_search", "-tool_search"], onDemand: ["tool_search"], diagnostic: reachabilityWarning,
+	},
+	{
+		name: "a final -codemode stays initially off but can be activated on demand",
+		exposure: "codemode", tools: ["-codemode"], onDemand: ["codemode"], diagnostic: reachabilityWarning,
 	},
 	{
 		name: "wildcard exclusions disable both discovery routes",
@@ -220,7 +230,7 @@ for (const { name, exposure, autoEnableCodemode, tools, excludeTools, customTool
 	{
 		name: "a genuinely active fallback route makes indirect MCP reachable",
 		exposure: "codemode", autoEnableCodemode: false, tools: ["-tool_search", "+tool_search", "-codemode"],
-		active: ["tool_search"], unavailable: ["codemode"],
+		active: ["tool_search"], onDemand: ["codemode"],
 	},
 	{
 		name: "an active same-name SDK tool cannot satisfy the diagnostic",
@@ -236,6 +246,9 @@ for (const { name, exposure, autoEnableCodemode, tools, excludeTools, customTool
 		await expectRegistered(session, selected);
 		assert.deepEqual(session.getActiveToolNames().filter((name) => ["tool_search", "codemode"].includes(name)), active ?? []);
 		for (const name of unavailable ?? []) assert.ok(!all(session).includes(name), `${name} remains registered`);
+		session.setActiveToolsByName([...session.getActiveToolNames(), ...(onDemand ?? []), ...(unavailable ?? [])]);
+		for (const name of onDemand ?? []) assert.ok(session.getActiveToolNames().includes(name), `${name} cannot be activated`);
+		for (const name of unavailable ?? []) assert.ok(!session.getActiveToolNames().includes(name), `${name} can be activated despite a hard denial`);
 		const warnings = notifications.filter((message) => reachabilityWarning.test(message));
 		if (diagnostic) {
 			assert.equal(warnings.length, 1, JSON.stringify(notifications));

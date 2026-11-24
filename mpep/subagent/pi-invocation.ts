@@ -1,4 +1,4 @@
-import { hostPackageRoot, usesHostSource } from "./pi-sdk-host.ts";
+import { hostLaunchKind, hostPackageRoot, usesHostSource } from "./pi-sdk-host.ts";
 import { readFileSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -11,13 +11,12 @@ export interface PiInvocation {
 	command: string;
 	args: string[];
 	requiresBashAdapter?: true;
+	controlledBun?: true;
 }
 
 /** A standalone Pi consumes CLI options itself; there is no script to pass to it. */
 export function isStandalonePi(): boolean {
-	if (!process.versions.bun) return process.getBuiltinModule?.("node:sea")?.isSea() === true;
-	const main = (globalThis as { Bun?: { main?: string } }).Bun?.main;
-	return [process.argv[1], main].some(entry => entry && /(?:\$bunfs[\\/]root[\\/]|~BUN[\\/])/i.test(entry));
+	return hostLaunchKind() === "pi-cli";
 }
 
 function regularFile(file: string): boolean {
@@ -48,15 +47,31 @@ export function hostRpcArguments(root: string, bun: boolean, sourceFirst = false
 }
 
 export function getPiInvocation(extraArgs: string[]): PiInvocation {
-	const bun = Boolean(process.versions.bun);
+	const bunVersion = process.versions.bun;
 	const standalone = isStandalonePi();
 	const root = standalone ? undefined : hostPackageRoot();
-	const args = root ? hostRpcArguments(root, bun, usesHostSource(root)) : [];
+	const controlledBun = Boolean(bunVersion && !standalone);
+	const args = bunVersion && !standalone ? bunRpcOptions(bunVersion) : [];
+	if (root) args.push(...hostRpcArguments(root, Boolean(bunVersion), usesHostSource(root)));
+	const invocation: PiInvocation = { command: process.execPath, args, ...(controlledBun && { controlledBun: true }) };
 	if (process.platform === "darwin") {
 		// Select the backend after Pi has loaded the role. A process-wide spawn
 		// hook cannot tell a third-party Bash from Pi's own local shell.
 		const adapter = fileURLToPath(new URL("./macos-bash-extension.ts", import.meta.url));
-		return { command: process.execPath, args: [...args, "-e", adapter, ...extraArgs], requiresBashAdapter: true };
+		args.push("-e", adapter);
+		invocation.requiresBashAdapter = true;
 	}
-	return { command: process.execPath, args: [...args, ...extraArgs] };
+	args.push(...extraArgs);
+	return invocation;
+}
+
+function bunRpcOptions(version: string): string[] {
+	const parsed = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(version);
+	const [, major, minor, patch] = parsed?.map(Number) ?? [];
+	if (!parsed || major < 1 || (major === 1 && (minor < 3 || (minor === 3 && patch < 3)))) {
+		throw new Error("Ordinary Bun RPC requires Bun 1.3.3 or newer to disable automatic dotenv loading");
+	}
+	// Bun must not discover a config or load env files in the worker cwd.
+	const config = fileURLToPath(new URL("./rpc.bunfig.toml", import.meta.url));
+	return ["run", `--config=${config}`, "--no-env-file", "--no-install"];
 }

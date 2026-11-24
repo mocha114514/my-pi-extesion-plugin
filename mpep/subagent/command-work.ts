@@ -2,43 +2,66 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 
 const NOTICE = "mpep:subagent-command-work:";
+const PROMPT = "mpep:subagent-prompt:";
+const PROMPT_ID = /^[a-f0-9-]{36}$/;
 export const COMMAND_WORK_EVENT = "mpep_command_work";
 export interface CommandWorkState {
+	promptId: string;
 	open: boolean;
 	registered: boolean;
 	pending: number;
 	error?: string;
 }
 
-/** Internal, launch-bound notifications use the same ordered RPC stdout as prompt receipts.
- * A later unrelated notification must never keep a completed dispatch open. */
+/** Native RPC forwards only the prompt text and known options. Unwrap this private
+ * frame at the session boundary, before input hooks, command parsing or persistence. */
+export function framePrompt(token: string, promptId: string, text: string): string {
+	return `${PROMPT}${token}:${promptId}\n${text}`;
+}
+
+function unframePrompt(token: string, text: string): { promptId: string; text: string } | undefined {
+	const prefix = `${PROMPT}${token}:`;
+	if (!text.startsWith(prefix)) return;
+	const promptId = text.slice(prefix.length, prefix.length + 36);
+	const separator = prefix.length + promptId.length;
+	if (PROMPT_ID.test(promptId) && text[separator] === "\n") return { promptId, text: text.slice(separator + 1) };
+}
+
+/** The launch token identifies the writer; the prompt ID identifies the scope.
+ * Notifications and native prompt receipts share ordered RPC stdout. */
 export function readCommandWork(token: string | undefined, message: unknown): CommandWorkState | undefined {
 	if (!token || typeof message !== "string" || !message.startsWith(`${NOTICE}${token}:`)) return;
 	try {
 		const value = JSON.parse(message.slice(NOTICE.length + token.length + 1));
-		if (typeof value?.open !== "boolean" || typeof value.registered !== "boolean" || !Number.isSafeInteger(value.pending) || value.pending < 0 ||
+		if (typeof value?.promptId !== "string" || !PROMPT_ID.test(value.promptId) || typeof value.open !== "boolean" ||
+			typeof value.registered !== "boolean" || !Number.isSafeInteger(value.pending) || value.pending < 0 ||
 			(value.error !== undefined && typeof value.error !== "string")) return;
-		return { open: value.open, registered: value.registered, pending: value.pending, error: value.error };
+		return { promptId: value.promptId, open: value.open, registered: value.registered, pending: value.pending, error: value.error };
 	} catch { return; }
 }
 
 const installed = new WeakSet<AgentSession>();
 
-/** Pi's fire-and-forget sendUserMessage enters session.prompt synchronously, even if a slow
- * input hook delays the first model event. Track the submitted promise rather than guessing
- * that a few seconds of RPC idle means the command did not schedule it. No prototype patch:
- * another SDK session or an unrelated prompt in this process has no interest in this job. */
+/** Track submitted extension work even before its first model event. Async context
+ * follows all RPC roots, including plain input hooks and agent hooks, not just commands.
+ * This wrapper belongs only to the supervised child session. */
 export function observeCommandWork(session: AgentSession, token: string, notify: (message: string) => void): void {
 	if (installed.has(session)) return;
 	installed.add(session);
 	const current = new AsyncLocalStorage<CommandWorkState>();
-	const publish = (state: CommandWorkState) => notify(`${NOTICE}${token}:${JSON.stringify(state)}`);
+	const publish = (state: CommandWorkState) => {
+		try { notify(`${NOTICE}${token}:${JSON.stringify(state)}`); }
+		catch { /* A closed UI transport must not replace a prompt's result or error. */ }
+	};
+	const rememberFailure = (state: CommandWorkState, error: unknown) => {
+		state.error ??= error instanceof Error ? error.message : String(error);
+	};
 	const track = async (state: CommandWorkState, action: () => Promise<void>) => {
 		state.pending++;
 		publish(state);
 		try { await action(); }
 		catch (error) {
-			state.error ??= error instanceof Error ? error.message : String(error);
+			rememberFailure(state, error);
 			throw error;
 		} finally {
 			state.pending--;
@@ -47,19 +70,23 @@ export function observeCommandWork(session: AgentSession, token: string, notify:
 	};
 	const prompt = session.prompt.bind(session);
 	session.prompt = async (text, options) => {
-		if (options?.source === "rpc" && text.startsWith("/")) {
+		const root = options?.source === "rpc" ? unframePrompt(token, text) : undefined;
+		if (root) {
 			// Older Pi returns a bare success for commands and model prompts alike. Capture
 			// command registration in the child before its handler can reload the session.
-			const space = text.indexOf(" ");
-			const name = text.slice(1, space < 0 ? undefined : space);
-			const registered = Boolean(session.extensionRunner.getCommand(name));
-			const state: CommandWorkState = { open: true, registered, pending: 0 };
-			try { await current.run(state, () => prompt(text, options)); }
+			const registered = root.text.startsWith("/") && options?.expandPromptTemplates !== false &&
+				Boolean(session.extensionRunner.getCommand(root.text.slice(1).split(" ", 1)[0]!));
+			const state: CommandWorkState = { promptId: root.promptId, open: true, registered, pending: 0 };
+			publish(state);
+			try { await current.run(state, () => prompt(root.text, options)); }
+			catch (error) { rememberFailure(state, error); throw error; }
 			finally { state.open = false; publish(state); }
 			return;
 		}
+		// An already-scheduled callback can enter after this root closes. Its work
+		// still belongs to the original prompt, never the next prompt on this child.
 		const state = current.getStore();
-		if (state && (state.open || state.pending) && options?.source === "extension") {
+		if (state && options?.source === "extension") {
 			return track(state, () => prompt(text, options));
 		}
 		return prompt(text, options);
@@ -67,7 +94,7 @@ export function observeCommandWork(session: AgentSession, token: string, notify:
 	const custom = session.sendCustomMessage.bind(session);
 	session.sendCustomMessage = (message, options) => {
 		const state = current.getStore();
-		return state && (state.open || state.pending) && options?.triggerTurn && options.deliverAs !== "nextTurn"
+		return state && options?.triggerTurn && options.deliverAs !== "nextTurn"
 			? track(state, () => custom(message, options)) : custom(message, options);
 	};
 }

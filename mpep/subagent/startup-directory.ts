@@ -46,6 +46,12 @@ export function matchesStartupDirectory(stamp: StartupDirectoryStamp, current: D
 		(!hasNativeBirthtime() || stamp.birthtimeNs === undefined || stamp.birthtimeNs === String(directoryBirthtime(current)));
 }
 
+/** Destructive or trust-bearing operations must not inherit the legacy Windows fallback. */
+export function matchesBoundStartupDirectory(stamp: StartupDirectoryStamp, current: DirectoryStat): boolean {
+	return (process.platform !== "win32" || (stamp.birthtimeNs !== undefined && directoryBirthtime(current) !== undefined)) &&
+		matchesStartupDirectory(stamp, current);
+}
+
 /** Undefined means there isn't enough evidence to prove either sameness or separation. */
 export function compareStartupDirectories(a: DirectoryStat, b: DirectoryStat): boolean | undefined {
 	if (a.ino === 0n || b.ino === 0n) return undefined;

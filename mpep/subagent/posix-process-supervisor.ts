@@ -223,7 +223,7 @@ export class PosixProcessSupervisor {
 		}
 	}
 
-	async authorize(signal: AbortSignal, prepare?: (pid: number) => void): Promise<void> {
+	async authorize(signal: AbortSignal, prepare?: (pid: number) => void, verifyRelease?: () => void): Promise<void> {
 		const deadline = performance.now() + READY_MS;
 		for (;;) {
 			signal.throwIfAborted();
@@ -238,6 +238,9 @@ export class PosixProcessSupervisor {
 				if (this.stopRequested) throw new Error("POSIX RPC supervisor was stopped before launch authorization");
 				this.writeState(ARMED_OFFSET, "A");
 				fs.fsyncSync(this.fd!);
+				verifyRelease?.();
+				signal.throwIfAborted();
+				if (this.stopRequested) throw new Error("POSIX RPC supervisor was stopped before launch authorization");
 				this.authorized = true; // A failed/ambiguous go write is not proof of no child.
 				this.writeCommand("G");
 				(this.control as { unref?: () => void } | undefined)?.unref?.();
@@ -249,6 +252,7 @@ export class PosixProcessSupervisor {
 	}
 
 	hasConfirmedExit(): boolean {
+		if (this.finished && !this.authorized) this.confirmed = true;
 		if (!this.confirmed && this.fd !== undefined) {
 			this.drained ||= this.readState(DONE_OFFSET) === DRAINED;
 			if (this.drained) {
@@ -260,41 +264,58 @@ export class PosixProcessSupervisor {
 		return this.confirmed;
 	}
 
+	private canProveExit(): boolean {
+		try { return this.hasConfirmedExit(); }
+		catch { return false; } // Continue cancellation despite unavailable receipt I/O.
+	}
+
 	async stop(): Promise<void> {
-		if (this.hasConfirmedExit()) return;
-		if (!this.stopRequested && !this.finished) this.writeCommand("T");
+		if (this.canProveExit()) return;
+		if (!this.stopRequested && !this.finished) {
+			// Before go, EOF independently cancels the gate even if receipt I/O
+			// is unavailable. Wait for its drain marker or the exact child exit.
+			if (!this.authorized) this.control?.destroy();
+			else this.writeCommand("T");
+		}
 		this.stopRequested = true;
 		const deadline = performance.now() + GRACE_MS;
 		while (!this.finished && !this.forceRequested && performance.now() < deadline) {
-			if (this.hasConfirmedExit()) return;
+			if (this.canProveExit()) return;
 			await delay(POLL_MS);
 		}
-		if (this.hasConfirmedExit()) return;
+		if (this.canProveExit()) return;
 		this.requestForce();
 		const forceDeadline = performance.now() + FORCE_MS;
 		while (!this.finished && performance.now() < forceDeadline) {
-			if (this.hasConfirmedExit()) return;
+			if (this.canProveExit()) return;
 			await delay(POLL_MS);
 		}
-		if (!this.hasConfirmedExit()) throw this.exitError();
+		if (!this.canProveExit()) throw this.exitError();
 	}
 
 	force(): void {
-		if (this.hasConfirmedExit()) return;
+		if (this.canProveExit()) return;
 		this.requestForce();
 		if (!this.finished) {
 			const deadline = performance.now() + FORCE_MS;
 			do {
-				if (this.hasConfirmedExit()) return;
+				if (this.canProveExit()) return;
 				Atomics.wait(syncWait, 0, 0, POLL_MS);
 			} while (performance.now() < deadline);
 		}
-		if (!this.hasConfirmedExit()) throw this.exitError();
+		if (!this.canProveExit()) throw this.exitError();
 	}
 
 	private requestForce(): void {
 		if (this.finished || this.forceRequested) return;
-		this.writeCommand("K");
+		if (!this.authorized) this.control?.destroy();
+		// A synchronous wait may delay socket EOF in the runtime. The native
+		// supervisor can still observe K without any host event-loop activity.
+		try { this.writeCommand("K"); }
+		catch (error) {
+			if (this.authorized || !this.control?.destroyed) throw error;
+			// EOF is still usable by an unarmed gate. It supplies no proof by itself.
+		}
 		this.stopRequested = true;
 		this.forceRequested = true;
 	}
@@ -329,8 +350,6 @@ export class PosixProcessSupervisor {
 					abandonedState.register(this, this.fd, this);
 					return;
 				}
-				// A helper that never received go cannot have started Pi.
-				if (!this.authorized) this.confirmed = true;
 			}
 		} catch {
 			// A transient read error can also hide a valid D. Keep the pinned inode,

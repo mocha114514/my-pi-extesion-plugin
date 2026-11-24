@@ -2,27 +2,50 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { identifyPreflightDirectory, type OwnedPreflightDirectory } from "./extension-preflight-assets.ts";
-import { isStartupDirectoryStamp, matchesStartupDirectory, stampStartupDirectory, type StartupDirectoryStamp } from "./startup-directory.ts";
+import { isStartupDirectoryStamp, matchesBoundStartupDirectory, stampStartupDirectory, type StartupDirectoryStamp } from "./startup-directory.ts";
 
-const attemptName = /^attempt-[0-9a-f-]{36}$/;
+const uuid = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
+const attemptName = new RegExp(`^attempt-${uuid}$`);
+const privateAttemptName = new RegExp(`^\\.preflight-${uuid}$`);
 const completedHead = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const code = (error: unknown) => (error as NodeJS.ErrnoException).code;
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-interface FixedCompletion {
+interface Completion {
 	key: string;
-	attempt: string;
 	attemptId: StartupDirectoryStamp;
 	packagePath: string;
 	packageId: StartupDirectoryStamp;
-	head: string;
 	layout: string;
 	empty: boolean;
 }
 
-interface CompletedPackage {
+interface FixedCompletion extends Completion {
+	attempt: string;
+	head: string;
+	verifiedCommit: true;
+}
+
+export interface CompletedPackage {
 	startupSource: string;
 	empty: boolean;
+	assertComplete(): void;
+}
+
+export interface PreflightCacheScope {
+	source: string;
+	role: string;
+	cwd: string;
+	projectTrusted: boolean;
+	host: string;
+}
+
+function scopeKey(agentDir: string, scope: PreflightCacheScope): string {
+	const cwd = fs.realpathSync.native(scope.cwd);
+	const cwdId = identifyPreflightDirectory(cwd).identity;
+	const agent = fs.realpathSync.native(agentDir);
+	const agentId = identifyPreflightDirectory(agent).identity;
+	return digest({ ...scope, cwd, cwdId, agent, agentId });
 }
 
 function directory(path: string) {
@@ -50,29 +73,74 @@ function packageLayout(path: string): string {
 	}));
 }
 
-/** One published pointer per scope. The working checkout never moves after its
- * install: package scripts may have embedded absolute paths inside it. */
+function installationLayout(attempt: string, path: string): string {
+	const layouts = [packageLayout(path)];
+	// npm dependencies and the lockfile may live at the prefix, above the
+	// installed package. Record that layout as well as the package itself.
+	for (let parent = resolve(path, ".."); isInside(attempt, parent); parent = resolve(parent, "..")) {
+		layouts.push(packageLayout(parent));
+	}
+	return digest(layouts);
+}
+
+function completion(key: string, owned: OwnedPreflightDirectory, path: string, empty: boolean): Completion {
+	if (!isInside(owned.path, path)) throw new Error("Cannot seal a package outside its private installation attempt.");
+	return {
+		key, attemptId: owned.identity, packagePath: relative(owned.path, path),
+		packageId: identifyPreflightDirectory(path).identity, layout: installationLayout(owned.path, path), empty,
+	};
+}
+
+function authenticate(attempt: string, key: string, proof: Completion): string | undefined {
+	if (!proof || proof.key !== key || typeof proof.packagePath !== "string" ||
+		!isStartupDirectoryStamp(proof.attemptId) || !isStartupDirectoryStamp(proof.packageId) ||
+		typeof proof.empty !== "boolean") return;
+	const path = resolve(attempt, proof.packagePath);
+	const attemptStat = directory(attempt);
+	if (!attemptStat || !matchesBoundStartupDirectory(proof.attemptId, attemptStat) || !isInside(attempt, path)) return;
+	const stat = directory(path);
+	if (!stat || !matchesBoundStartupDirectory(proof.packageId, stat) || fs.realpathSync.native(path) !== path ||
+		installationLayout(attempt, path) !== proof.layout) return;
+	return path;
+}
+
+function readSeal<T>(file: string, authenticate: (proof: T) => string | undefined): { startupSource: string; proof: T } | undefined {
+	try {
+		const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+		if (!stat?.isFile() || stat.size > 8192) return;
+		const proof = JSON.parse(fs.readFileSync(file, "utf8"));
+		const startupSource = authenticate(proof);
+		if (startupSource) return { startupSource, proof };
+	} catch (error) {
+		if (!(error instanceof SyntaxError) && code(error) !== "ENOENT" && code(error) !== "ENOTDIR") throw error;
+	}
+}
+
+function writeSeal(file: string, proof: Completion): void {
+	const fd = fs.openSync(file, "wx", 0o600);
+	try {
+		fs.writeFileSync(fd, JSON.stringify(proof));
+		fs.fsyncSync(fd);
+	} finally { fs.closeSync(fd); }
+}
+
+/** The installed checkout never moves: scripts may embed absolute paths in it. */
 export class FixedPreflightCache {
 	readonly attempt: string;
 	private readonly key: string;
 	private readonly parents: string[];
 	private readonly slot: string;
-	private readonly seal: string;
 	private readonly ref: string;
 
-	constructor(agentDir: string, scope: { source: string; ref: string; role: string; cwd: string; projectTrusted: boolean; host: string }) {
+	constructor(agentDir: string, scope: PreflightCacheScope & { ref: string }) {
 		this.ref = scope.ref.toLowerCase();
-		const cwd = fs.realpathSync.native(scope.cwd);
-		const cwdId = identifyPreflightDirectory(cwd).identity;
 		const agent = fs.realpathSync.native(agentDir);
-		const agentId = identifyPreflightDirectory(agent).identity;
-		this.key = digest({ ...scope, cwd, cwdId, agent, agentId });
+		this.key = scopeKey(agent, scope);
 		const root = join(agent, "mpep-cache");
 		const subagent = join(root, "subagent");
 		const cache = join(subagent, "extension-packages-v1");
 		this.slot = join(cache, this.key.slice(0, 32));
 		this.parents = [root, subagent, cache, this.slot];
-		this.seal = join(this.slot, "completion.json");
 		this.attempt = join(this.slot, `attempt-${randomUUID()}`);
 	}
 
@@ -93,19 +161,15 @@ export class FixedPreflightCache {
 		return identifyPreflightDirectory(this.attempt);
 	}
 
-	private authenticate(proof: FixedCompletion): CompletedPackage | undefined {
-		if (!proof || proof.key !== this.key || typeof proof.attempt !== "string" || !attemptName.test(proof.attempt) ||
-			typeof proof.packagePath !== "string" || !isStartupDirectoryStamp(proof.attemptId) || !isStartupDirectoryStamp(proof.packageId) ||
-			typeof proof.empty !== "boolean" || typeof proof.head !== "string" || !completedHead.test(proof.head) ||
-			!proof.head.startsWith(this.ref)) return;
-		const attempt = join(this.slot, proof.attempt);
-		const path = resolve(attempt, proof.packagePath);
-		const attemptStat = directory(attempt);
-		if (!attemptStat || !matchesStartupDirectory(proof.attemptId, attemptStat) || !isInside(attempt, path)) return;
-		const stat = directory(path);
-		if (!stat || !matchesStartupDirectory(proof.packageId, stat) || fs.realpathSync.native(path) !== path ||
-			detachedHead(path) !== proof.head || packageLayout(path) !== proof.layout) return;
-		return { startupSource: path, empty: proof.empty };
+	private authenticate = (proof: FixedCompletion): string | undefined => {
+		if (!proof || proof.verifiedCommit !== true || typeof proof.attempt !== "string" || !attemptName.test(proof.attempt) ||
+			typeof proof.head !== "string" || !completedHead.test(proof.head) || !proof.head.startsWith(this.ref)) return;
+		const path = authenticate(join(this.slot, proof.attempt), this.key, proof);
+		if (path && detachedHead(path) === proof.head) return path;
+	};
+
+	private result(startupSource: string, empty: boolean): CompletedPackage {
+		return { startupSource, empty, assertComplete: () => this.assertComplete(startupSource) };
 	}
 
 	assertComplete(startupSource: string): void {
@@ -114,15 +178,24 @@ export class FixedPreflightCache {
 		}
 	}
 
-	find(): CompletedPackage | undefined {
-		if (!this.accessible(false)) return;
-		try {
-			const stat = fs.lstatSync(this.seal, { throwIfNoEntry: false });
-			if (!stat?.isFile() || stat.size > 8192) return;
-			return this.authenticate(JSON.parse(fs.readFileSync(this.seal, "utf8")));
-		} catch (error) {
-			if (!(error instanceof SyntaxError) && code(error) !== "ENOENT" && code(error) !== "ENOTDIR") throw error;
+	private selection(): { next: string; winner?: CompletedPackage } {
+		// Never replace an invalid pointer in place: two independent repairers
+		// could each read it and then overwrite a different valid winner. Append
+		// to the next generation via an exclusive hard link instead. There is no
+		// lock to strand if a publisher stops, and old checkouts stay untouched.
+		let previous: string | undefined;
+		for (let generation = 0; ; generation++) {
+			const next = join(this.slot, generation === 0 ? "completion.json" : `completion.${generation}.json`);
+			if (!fs.lstatSync(next, { throwIfNoEntry: false })) {
+				const verified = previous && readSeal(previous, this.authenticate);
+				return { next, winner: verified ? this.result(verified.startupSource, verified.proof.empty) : undefined };
+			}
+			previous = next;
 		}
+	}
+
+	find(): CompletedPackage | undefined {
+		if (this.accessible(false)) return this.selection().winner;
 	}
 
 	/** Publish only after the parent confirms drain and removes its scratch. */
@@ -133,27 +206,85 @@ export class FixedPreflightCache {
 			throw new Error("Cannot seal a package outside the private installation attempt.");
 		}
 		const proof: FixedCompletion = {
-			key: this.key, attempt: relative(this.slot, this.attempt), attemptId: owned.identity,
-			packagePath: relative(this.attempt, startupSource), packageId: identifyPreflightDirectory(startupSource).identity,
-			head, layout: packageLayout(startupSource), empty,
+			...completion(this.key, owned, startupSource, empty),
+			attempt: relative(this.slot, this.attempt), head, verifiedCommit: true,
 		};
-		const result = this.authenticate(proof);
-		if (!result) throw new Error("The completed fixed Git checkout no longer matches its verified installation.");
+		if (!this.authenticate(proof)) throw new Error("The completed fixed Git checkout no longer matches its verified installation.");
 		const pending = join(this.attempt, "completion.json");
-		const fd = fs.openSync(pending, "wx", 0o600);
-		try {
-			fs.writeFileSync(fd, JSON.stringify(proof));
-			fs.fsyncSync(fd);
-		} finally { fs.closeSync(fd); }
-		try { fs.linkSync(pending, this.seal); }
-		catch (error) {
-			if (code(error) !== "EEXIST") throw error;
-			const concurrent = this.find();
-			if (concurrent) return concurrent;
-			// An invalid pointer never authorizes deletion of the old checkout.
-			// Repair the pointer atomically; a live reader retains its own path.
-			fs.renameSync(pending, this.seal);
+		writeSeal(pending, proof);
+		for (;;) {
+			const { next, winner } = this.selection();
+			if (winner) return winner;
+			try {
+				fs.linkSync(pending, next);
+				return this.result(startupSource, empty);
+			} catch (error) {
+				if (code(error) !== "EEXIST") throw error;
+			}
 		}
-		return result;
+	}
+}
+
+/** Mutable sources install afresh online; offline reuse stays inside the same
+ * mailbox and never mistakes an unhanded-off attempt for a completed install. */
+export class MailboxPreflightCache {
+	readonly root: string;
+	private readonly key: string;
+
+	constructor(root: string, agentDir: string, scope: PreflightCacheScope) {
+		this.root = fs.realpathSync.native(root);
+		this.key = scopeKey(agentDir, scope);
+	}
+
+	private result(attempt: string, startupSource: string, proof: Completion, published: () => boolean): CompletedPackage {
+		const seal = join(attempt, "completion.json");
+		const expected = digest(proof);
+		const check = (candidate: Completion) => authenticate(attempt, this.key, candidate);
+		return {
+			startupSource, empty: proof.empty,
+			assertComplete: () => {
+				if (published()) {
+					const current = readSeal(seal, check);
+					if (current?.startupSource === startupSource && digest(current.proof) === expected) return;
+				} else if (check(proof) === startupSource) return;
+				throw new Error(`The completed private package changed before startup: ${startupSource}`);
+			},
+		};
+	}
+
+	find(): CompletedPackage | undefined {
+		let latest: { time: bigint; result: CompletedPackage } | undefined;
+		for (const name of fs.readdirSync(this.root)) {
+			if (!privateAttemptName.test(name)) continue;
+			const attempt = join(this.root, name);
+			if (!directory(attempt)) continue;
+			const seal = join(attempt, "completion.json");
+			const time = fs.lstatSync(seal, { bigint: true, throwIfNoEntry: false })?.mtimeNs;
+			if (time === undefined || (latest && latest.time > time)) continue;
+			const verified = readSeal<Completion>(seal, proof => authenticate(attempt, this.key, proof));
+			if (verified) latest = { time, result: this.result(attempt, verified.startupSource, verified.proof, () => true) };
+		}
+		return latest?.result;
+	}
+
+	prepare(owned: OwnedPreflightDirectory, startupSource: string, empty: boolean): CompletedPackage & { publish(): void } {
+		const attempt = owned.path;
+		const proof = completion(this.key, owned, startupSource, empty);
+		let published = false;
+		const result = this.result(attempt, startupSource, proof, () => published);
+		result.assertComplete();
+		return {
+			...result,
+			publish: () => {
+				result.assertComplete();
+				const seal = join(attempt, "completion.json");
+				const pending = join(attempt, `.completion-${randomUUID()}.tmp`);
+				try {
+					writeSeal(pending, proof);
+					fs.linkSync(pending, seal);
+					published = true;
+				} finally { fs.rmSync(pending, { force: true }); }
+			},
+		};
 	}
 }

@@ -170,8 +170,8 @@ export interface SubagentRenderDetails {
 	finalOutput: string;
 	usage: UsageStats;
 	status?: "running" | "starting" | "recovered";
-	/** Foreign checks render the raw result content, which includes the ownership notice. */
 	foreignOwnerPid?: number;
+	outputTruncated?: true;
 	isError?: boolean;
 	errorMessage?: string;
 }
@@ -197,9 +197,11 @@ export function renderSubagentResult(
 		: theme.fg("success", "✓");
 	const stateLabel = foreign ? theme.fg("warning", " [foreign, read-only]")
 		: progress ? theme.fg("accent", ` [${progress}]`)
+		: details.status === "recovered" ? theme.fg("error", " [interrupted]")
 		: "";
+	const truncation = details.outputTruncated ? theme.fg("warning", " [truncated]") : "";
 	const usageStr = formatUsageStats(details.usage);
-	const header = `${status} ${theme.bold(details.instanceId)} ${theme.fg("muted", `(${details.agent})`)}${stateLabel}${usageStr ? ` ${theme.fg("dim", usageStr)}` : ""}`;
+	const header = `${status} ${theme.bold(details.instanceId)} ${theme.fg("muted", `(${details.agent})`)}${stateLabel}${truncation}${usageStr ? ` ${theme.fg("dim", usageStr)}` : ""}`;
 
 	if (!options.expanded) {
 		const items = details.displayItems.slice(-COLLAPSED_ITEM_COUNT);
@@ -218,10 +220,10 @@ export function renderSubagentResult(
 		if (item.type === "toolResult" && item.isError) return theme.fg("error", `  ⎿ ${item.text}`);
 		return theme.fg("muted", `  ${item.text}`);
 	});
-	// The foreign result's original text includes timing and the exact lease or
-	// writer notice. finalOutput alone drops that context, even when non-empty.
-	const output = foreign || progress ? rawText() || details.finalOutput : details.finalOutput || rawText();
-	return new Text(`${header}\n${lines.join("\n")}\n\n${output}`, 0, 0);
+	// Check content includes timing, ownership, errors and decision guidance.
+	// finalOutput is only the payload and must not replace those sections.
+	const output = rawText() || details.finalOutput;
+	return new Text([header, ...lines, "", output].join("\n"), 0, 0);
 }
 
 /**

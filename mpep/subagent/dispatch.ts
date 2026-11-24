@@ -4,6 +4,10 @@ import * as path from "node:path";
 import { finishRecordBarrier, syncCacheDirectories, syncFile } from "./durable-storage.ts";
 import { META_FILE, readStoredMeta } from "./mailbox-meta.ts";
 import type { Instance, InstanceMeta, InstancePool } from "./pool.ts";
+import {
+	createStartupFile, matchesStartupArtifactDirectory, matchesStartupFile, recordMovedStartupFile, startupDirectoryAt, type StartupFileRecord,
+} from "./startup-artifacts.ts";
+import { matchesStartupDirectory, type StartupDirectoryStamp } from "./startup-directory.ts";
 import { startRunTiming } from "./timing.ts";
 
 const JOURNAL = ".dispatch";
@@ -22,25 +26,29 @@ interface Journal {
 interface FailedDispatch {
 	previous: InstanceMeta;
 	next: InstanceMeta & { dispatchId: string };
-	epochPublished: boolean;
+	first?: FirstJournal;
+}
+
+interface FirstJournal {
+	identity: StartupDirectoryStamp;
+	files: Map<string, StartupFileRecord>;
+	epoch: StartupFileRecord;
+	retired?: string;
+	sealed?: true;
 }
 
 const failedDispatches = new WeakMap<Instance, FailedDispatch>();
-const rolledBackFirstEpochs = new WeakMap<Instance, string>();
+const rolledBackFirstEpochs = new WeakMap<Instance, StartupFileRecord>();
 
 export function hasFailedDispatch(instance: Instance): boolean {
 	return failedDispatches.has(instance);
 }
 
-export function rolledBackFirstDispatchEpoch(instance: Instance): string | undefined {
-	return rolledBackFirstEpochs.get(instance);
-}
-
-/** The epoch is a regular file containing the exact ID of the rolled-back run. */
-export function matchesDispatchEpoch(dir: string, expected: string | undefined): boolean {
-	const file = path.join(dir, DISPATCH_EPOCH);
-	const entry = fs.lstatSync(file, { throwIfNoEntry: false });
-	return expected === undefined ? !entry : entry?.isFile() === true && fs.readFileSync(file).equals(Buffer.from(expected));
+/** Only the exact fence published by this reservation can survive startup rollback. */
+export function matchesRollbackDispatchEpoch(instance: Instance): boolean {
+	const file = path.join(instance.dir, DISPATCH_EPOCH);
+	const expected = rolledBackFirstEpochs.get(instance);
+	return expected ? matchesStartupFile(file, expected) : !fs.lstatSync(file, { throwIfNoEntry: false });
 }
 
 /** Undefined means no journal; null means it was invalid or moved during the observation. */
@@ -102,7 +110,42 @@ function sealJournal(journal: string): void {
 	finishRecordBarrier(path.join(journal, RUN));
 }
 
-function finishJournal(dir: string, journal: string, rollback: boolean): void {
+function finishFirstRetirement(dir: string, first: FirstJournal): void {
+	const retired = first.retired!;
+	const assertDirectory = () => {
+		const stat = fs.lstatSync(retired, { bigint: true, throwIfNoEntry: false });
+		if (!stat?.isDirectory() || !matchesStartupDirectory(first.identity, stat)) {
+			throw new Error(`Retired first dispatch directory changed: ${retired}`);
+		}
+	};
+	assertDirectory();
+	if (!first.sealed) {
+		if (!matchesStartupArtifactDirectory(retired, first.identity, first.files)) {
+			throw new Error(`Retired first dispatch contents changed: ${retired}`);
+		}
+		syncCacheDirectories(dir);
+		finishRecordBarrier(path.join(retired, RUN));
+		first.sealed = true;
+	}
+	// A retry may see a partially removed journal. Never recursively remove
+	// a directory that could have acquired an unrecognized entry.
+	for (const name of fs.readdirSync(retired)) {
+		const file = path.join(retired, name);
+		const record = first.files.get(name);
+		if (!record || !matchesStartupFile(file, record)) throw new Error(`Unrecognized retired first dispatch entry: ${file}`);
+	}
+	for (const [name, record] of first.files) {
+		assertDirectory();
+		const file = path.join(retired, name);
+		if (!fs.lstatSync(file, { throwIfNoEntry: false })) continue;
+		if (!matchesStartupFile(file, record)) throw new Error(`Retired first dispatch entry changed: ${file}`);
+		fs.unlinkSync(file);
+	}
+	assertDirectory();
+	fs.rmdirSync(retired);
+}
+
+function finishJournal(dir: string, journal: string, rollback: boolean, first?: FirstJournal): void {
 	if (rollback) {
 		for (const name of MAILBOXES) {
 			const backup = path.join(journal, name);
@@ -120,7 +163,13 @@ function finishJournal(dir: string, journal: string, rollback: boolean): void {
 	// Retire the complete record before reclaiming it. Do not start rm until
 	// the name change is durable, or replay could find a partial live journal.
 	const retired = path.join(dir, `.dispatch-retired-${randomUUID()}`);
+	if (first) {
+		if (!matchesStartupArtifactDirectory(journal, first.identity, first.files) ||
+			fs.lstatSync(retired, { throwIfNoEntry: false })) throw new Error("Cannot authenticate the first dispatch journal for retirement.");
+		first.retired = retired;
+	}
 	fs.renameSync(journal, retired);
+	if (first) return finishFirstRetirement(dir, first);
 	syncCacheDirectories(dir);
 	finishRecordBarrier(path.join(retired, RUN));
 	try { fs.rmSync(retired, { recursive: true, force: true }); } catch { /* Inert; removed with the instance. */ }
@@ -128,6 +177,15 @@ function finishJournal(dir: string, journal: string, rollback: boolean): void {
 
 /** Resolve an interrupted transaction before reading mailboxes or staging another run. */
 export function recoverDispatch(dir: string, meta: InstanceMeta): string | undefined {
+	return reconcileJournal(dir, meta);
+}
+
+function recordPublishedFirstEpoch(dir: string, first: FirstJournal): void {
+	first.epoch = recordMovedStartupFile(path.join(dir, DISPATCH_EPOCH), first.epoch);
+	first.files.delete(DISPATCH_EPOCH);
+}
+
+function reconcileJournal(dir: string, meta: InstanceMeta, first?: FirstJournal): string | undefined {
 	const journal = path.join(dir, JOURNAL);
 	const run = readJournal(journal, meta.sessionId);
 	if (run === undefined) return;
@@ -138,19 +196,36 @@ export function recoverDispatch(dir: string, meta: InstanceMeta): string | undef
 	}
 	// Visibility alone does not prove that the deciding metadata will survive.
 	sealDispatchDecision(dir, meta);
-	finishJournal(dir, journal, rollback);
+	if (rollback && first && first.files.has(DISPATCH_EPOCH) &&
+		!fs.lstatSync(path.join(journal, DISPATCH_EPOCH), { throwIfNoEntry: false })) {
+		// The rename can have published even if its caller never observed success.
+		recordPublishedFirstEpoch(dir, first);
+	}
+	finishJournal(dir, journal, rollback, rollback ? first : undefined);
 	return rollback ? run.dispatchId : undefined;
 }
 
 function recoverOwnedDispatch(instance: Instance, saved: InstanceMeta, failed: FailedDispatch): void {
-	const rolledBack = recoverDispatch(instance.dir, saved);
+	const { dir } = instance;
+	const first = failed.first;
+	let rolledBack: string | undefined;
+	if (first?.retired && fs.lstatSync(first.retired, { throwIfNoEntry: false })) {
+		if (saved.dispatchId === failed.next.dispatchId || fs.lstatSync(path.join(dir, JOURNAL), { throwIfNoEntry: false })) {
+			throw new Error("Cannot reconcile the retired first dispatch with the current journal decision.");
+		}
+		finishFirstRetirement(dir, first);
+		rolledBack = failed.next.dispatchId;
+	} else {
+		rolledBack = reconcileJournal(dir, saved, first);
+		// rmdir may have finished before its failure was observed. A sealed
+		// retirement and absent live journal still identify that exact rollback.
+		if (rolledBack === undefined && first?.sealed && saved.dispatchId !== failed.next.dispatchId) rolledBack = failed.next.dispatchId;
+	}
 	if (saved.dispatchId === failed.next.dispatchId) {
 		rolledBackFirstEpochs.delete(instance);
-	} else if (failed.epochPublished && rolledBack === failed.next.dispatchId &&
-		failed.previous.dispatchId === undefined && failed.previous.runStartedAt === undefined) {
-		// The read fence survives rollback. Only this instance's successful
-		// rollback can make that exact epoch compatible with an empty reservation.
-		rolledBackFirstEpochs.set(instance, rolledBack);
+	} else if (first && rolledBack === failed.next.dispatchId && !first.files.has(DISPATCH_EPOCH)) {
+		// The read fence survives rollback, with the identity captured before publication.
+		rolledBackFirstEpochs.set(instance, first.epoch);
 	}
 	failedDispatches.delete(instance);
 }
@@ -184,15 +259,20 @@ export function commitDispatch(pool: InstancePool, instance: Instance, next: Ins
 	syncDispatchRecord(dir, previous);
 	const dispatchId = randomUUID();
 	const committed = { ...next, dispatchId, resultSuppressed: undefined, abortConfirmed: undefined };
-	const failed = { previous, next: committed, epochPublished: false };
+	const failed: FailedDispatch = { previous, next: committed };
 	const journal = path.join(dir, JOURNAL);
 	const staging = path.join(dir, `.dispatch-stage-${dispatchId}`);
 	fs.mkdirSync(staging, { mode: 0o700 });
 	try {
-		const options = { flag: "wx", mode: 0o600 };
 		const run: Journal = { sessionId: next.sessionId, dispatchId, previousDispatchId: previous.dispatchId ?? null };
-		fs.writeFileSync(path.join(staging, RUN), JSON.stringify(run), options);
-		fs.writeFileSync(path.join(staging, DISPATCH_EPOCH), dispatchId, options);
+		const runFile = createStartupFile(path.join(staging, RUN), JSON.stringify(run));
+		const epochFile = createStartupFile(path.join(staging, DISPATCH_EPOCH), dispatchId);
+		const firstFiles = new Map([[RUN, runFile], [DISPATCH_EPOCH, epochFile]]);
+		if (previous.dispatchId === undefined && previous.runStartedAt === undefined) {
+			const identity = startupDirectoryAt(staging);
+			if (!identity) throw new Error("Cannot authenticate the newly staged first dispatch journal.");
+			failed.first = { identity, files: firstFiles, epoch: epochFile };
+		}
 		syncFile(path.join(staging, RUN));
 		syncFile(path.join(staging, DISPATCH_EPOCH));
 		sealJournal(staging);
@@ -202,7 +282,7 @@ export function commitDispatch(pool: InstancePool, instance: Instance, next: Ins
 		// Unlike the journal, this fence survives rollback. A read bracketed by
 		// two absent journals can still detect a move-and-restore in between.
 		fs.renameSync(path.join(journal, DISPATCH_EPOCH), path.join(dir, DISPATCH_EPOCH));
-		failed.epochPublished = true;
+		if (failed.first) recordPublishedFirstEpoch(dir, failed.first);
 		for (const name of MAILBOXES) {
 			const original = path.join(dir, name);
 			const stat = fs.lstatSync(original, { throwIfNoEntry: false });

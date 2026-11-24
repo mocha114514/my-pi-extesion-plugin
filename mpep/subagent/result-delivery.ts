@@ -10,7 +10,7 @@ export const HANDLED_NOTICE = "Input was handled locally by the child; no model 
 export interface PromptOutcome {
 	output: string;
 	problem?: string;
-	commandFailed?: true;
+	aborted?: true;
 	handled?: true;
 	ran?: true;
 	mayNudge?: true;
@@ -36,28 +36,22 @@ export function readSubmission(instance: Instance): Submission {
 	}
 }
 
-/** Reconcile genuine output first; a no-turn notice and a length marker are not model text. */
+/** The mailbox body is payload only. A completed submission remains valid JSON
+ * even if a later turn fails or the run reaches its token limit. */
 export function finalizeOutcome(outcome: PromptOutcome, submission?: Submission, runEndedAt?: number): TerminalResult {
-	let output = outcome.output.trim() ? outcome.output : undefined;
+	let output = outcome.aborted || !outcome.output.trim() ? undefined : outcome.output;
 	let lastError = outcome.problem;
 	if (submission?.state === "submitted") {
 		output = submission.output;
-		// A provider failure does not invalidate a completed structured submission.
-		if (!outcome.commandFailed) lastError = undefined;
-	} else {
-		if (outcome.truncated && output) output = `${TOKEN_LIMIT_NOTICE}\n${output}`;
-		if (submission?.state === "invalid") {
-			const invalid = "The structured result is invalid JSON.";
-			if (output) output += `\n\n(note: ${invalid} Above is the subagent's raw text output.)`;
-			else lastError = lastError ? `${lastError} ${invalid}` : invalid;
-		} else if (submission?.state === "missing" && output) {
-			output += "\n\n(note: the subagent did not submit the structured result; above is its raw text output)";
-		}
+	} else if (submission?.state === "invalid") {
+		const invalid = "The structured result is invalid JSON.";
+		lastError = lastError ? `${lastError}\n${invalid}` : invalid;
+	} else if (submission?.state === "missing" && output) {
+		lastError ??= "The subagent did not submit a structured result; the available output is raw text.";
 	}
 	if (!output && !lastError && outcome.handled && !outcome.ran && !outcome.truncated) output = HANDLED_NOTICE;
 	if (!output) lastError ??= outcome.truncated ? "The run hit the token limit without producing any output."
 		: "Run ended without producing any output (likely a provider failure).";
-	if (output && outcome.commandFailed) output += `\n\nLast error: ${outcome.problem}`;
 	return { output, lastError, outputTruncated: outcome.truncated, runEndedAt };
 }
 

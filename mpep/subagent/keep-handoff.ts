@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -7,7 +8,7 @@ import {
 	sealKeepPosixWitness, verifyKeepPosixWitness,
 } from "./keep-posix-witness.ts";
 import { isValidMeta, META_FILE, type InstanceMeta } from "./mailbox-meta.ts";
-import { releaseKeptHistoryPin, restoreKeptHistoryReader, sameHistoryPath, type KeptHistoryPin } from "./spawn-policy.ts";
+import { releaseKeptHistoryPin, restoreKeptHistoryReader, sameHistoryPath, verifyKeptHistory, type KeptHistoryPin } from "./spawn-policy.ts";
 
 const HANDOFF = ".keep-handoff.json";
 // This companion remains valid across removal of HANDOFF. It is either an
@@ -189,21 +190,41 @@ export function restoreKeepReader(dir: string, pending: PendingKeep): void {
 	});
 }
 
-/** The conditional receipt is scoped to one dispatch, not to the moment a
- * cold pool was loaded. Check the actual --session path at launch as well.
- * This path is read-only: it must not repair or create a witness. */
-export function assertCompletedKeepSource(dir: string, pending: PendingKeep, file: string): void {
+/** Authenticate the receipt against the same reader used to choose or check
+ * the path. This read-only path must not repair or create a witness. */
+function withCompletedKeepSource<T>(
+	dir: string, pending: PendingKeep, file: string | undefined, use: (held: Held, pin: KeptHistoryPin) => T,
+): T {
 	const { proof } = pending;
 	if (!proof || pending.historyUnavailable) throw new Error("The prior keep cannot authenticate this session history for resume.");
 	const pin: KeptHistoryPin = { ...pending.historyPin, held: undefined };
 	try {
 		restoreKeptHistoryReader(dir, pending.meta.sessionId, pin, candidate => {
-			if (!sameHistoryPath(candidate.selection.file, file)) return false;
+			if (file !== undefined && !sameHistoryPath(candidate.selection.file, file)) return false;
 			if (process.platform === "win32") return historyProof(candidate) === proof;
 			verifyKeepPosixWitness(dir, proof, candidate, true);
 			return true;
 		});
+		return use(pin.held!, pin);
 	} finally { releaseKeptHistoryPin(pin); }
+}
+
+/** A receipt selects its original filename, not Pi's independent discovery ranking. */
+export function completedKeepHistory(dir: string, pending: PendingKeep, fallbackCwd: string): string | undefined {
+	if (!pending.proof && pending.freezeEmpty && !pending.historyUnavailable) return undefined;
+	return withCompletedKeepSource(dir, pending, undefined, (held, pin) => {
+		const file = held.selection.file;
+		if (Buffer.isBuffer(file) && !isUtf8(file)) throw new Error("Cannot resume the original history: its path contains non-UTF-8 bytes.");
+		if (verifyKeptHistory(dir, pending.meta.sessionId, { fallbackCwd, pin, flush: false, allowClaim: false }) !== "resumable") {
+			return undefined;
+		}
+		return typeof file === "string" ? file : file.toString("utf8");
+	});
+}
+
+/** Recheck the actual --session or warm RPC path, not just the cold-load snapshot. */
+export function assertCompletedKeepSource(dir: string, pending: PendingKeep, file: string): void {
+	withCompletedKeepSource(dir, pending, file, () => undefined);
 }
 
 /** An ACK cannot certify a POSIX link lost during its own directory flush. */

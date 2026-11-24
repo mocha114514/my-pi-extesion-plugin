@@ -15,10 +15,10 @@ import { META_FILE } from "../../mpep/subagent/mailbox-meta.ts";
 import { OUTPUT_FILE, RESULT_FILE, TERMINAL_FILE } from "../../mpep/subagent/mailbox-result.ts";
 import { mainSessionKey } from "../../mpep/subagent/paths.ts";
 import { emptyUsage, InstancePool, type Instance } from "../../mpep/subagent/pool.ts";
-import { createRunDispatcher, TOKEN_LIMIT_NOTICE } from "../../mpep/subagent/run-dispatcher.ts";
+import { createRunDispatcher } from "../../mpep/subagent/run-dispatcher.ts";
 
 /** Use the real JSONL request matching, watchdog, and mailbox; replace only Pi's stdio. */
-function fixture(t: TestContext, structured = false, task = "Do the task") {
+function fixture(t: TestContext, structured = false, task = "Do the task", token?: string) {
 	const root = fs.mkdtempSync(path.join(tmpdir(), "mpep-rpc-second-round-"));
 	const priorAgentDir = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = path.join(root, "agent");
@@ -46,6 +46,7 @@ function fixture(t: TestContext, structured = false, task = "Do the task") {
 	};
 	pool.add(instance);
 	const client = new RpcSubprocess(root, []);
+	if (token) Object.assign(client, { capabilityToken: token, childCapabilities: { guard: "disabled", bash: null } });
 	pool.attachClient(instance, client);
 	const wire = client as unknown as { handleData(text: string): void; proc: object };
 	const send = (frame: object) => wire.handleData(`${JSON.stringify(frame)}\n`);
@@ -83,6 +84,10 @@ function fixture(t: TestContext, structured = false, task = "Do the task") {
 		setState: (value: object | undefined) => { state = value; },
 		ack(disposition?: string) {
 			send({ type: "response", command: "prompt", id: prompts.at(-1)?.id, success: true, data: disposition ? { disposition } : undefined });
+		},
+		startNext(task: string) {
+			commitDispatch(pool, instance, { ...instance.meta, task, status: "running", lastError: undefined });
+			dispatch(instance, structured, task, pool);
 		},
 		end(reason: string, text = "") {
 			state = { isStreaming: false };
@@ -128,37 +133,62 @@ test("handled /ask waits for derived work and delivers its native structured sub
 	assert.doesNotMatch(run.notices.join(""), /no model turn|unrelated/);
 });
 
-test("a submitted command-derived input remains tracked while its slow preflight reports RPC idle", async t => {
-	const run = fixture(t, false, "/ask late");
-	const gate = Promise.withResolvers<void>();
-	const token = randomUUID();
-	Object.assign(run.client, { capabilityToken: token });
-	const session = {
-		extensionRunner: { getCommand: () => ({}) },
-		async prompt(_text: string, options: { source: string }) {
-			if (options.source === "rpc") {
-				void session.prompt("nested message", { source: "extension" });
-				return;
-			}
-			await gate.promise;
-			run.send({ type: "agent_start" });
-			run.end("stop", "actual late answer");
-		},
-		async sendCustomMessage() {},
-	};
-	observeCommandWork(session as unknown as AgentSession, token, message => run.send({
-		type: "extension_ui_request", id: randomUUID(), method: "notify", message,
-	}));
-	await session.prompt("/ask late", { source: "rpc" });
-	run.ack("handled");
-	await run.tick(60);
-	assert.equal(run.instance.meta.status, "running", "elapsed idle time cannot discharge a pending input");
-	gate.resolve();
-	await run.tick(3);
-	await run.instance.runPromise;
-	assert.equal(run.instance.finalOutput, "actual late answer");
-	assert.equal(run.prompts.length, 1);
-});
+for (const task of ["/ask late", "plain input handled by a hook\nwith another line"]) {
+	test(`derived work survives idle probes and cannot leak into the next root (${task.split("\n")[0]})`, async t => {
+		const token = randomUUID();
+		const run = fixture(t, true, task, token);
+		const gate = Promise.withResolvers<void>();
+		const late = Promise.withResolvers<void>();
+		let lateWork: Promise<void> | undefined;
+		let oldPending: string | undefined;
+		const notice = (message: string) => run.send({ type: "extension_ui_request", id: randomUUID(), method: "notify", message });
+		const session = {
+			extensionRunner: { getCommand: () => ({}) },
+			async prompt(text: string, options: { source: string }) {
+				if (options.source === "rpc") {
+					if (text === "next task") return;
+					assert.equal(text, task, "the framing never reaches the command or input hook");
+					void session.prompt("nested message", { source: "extension" });
+					lateWork = late.promise.then(() => session.sendCustomMessage({}, { triggerTurn: true })).catch(() => {});
+					return;
+				}
+				await gate.promise;
+				run.send({ type: "agent_start" });
+				run.end("stop", "actual late answer");
+			},
+			async sendCustomMessage(_message?: object, _options?: object) { throw new Error("old callback error"); },
+		};
+		observeCommandWork(session as unknown as AgentSession, token, message => {
+			if (!oldPending && message.includes('"pending":1')) oldPending = message;
+			notice(message);
+		});
+		await session.prompt(run.prompts[0]!.message, { source: "rpc" });
+		run.ack(); // Pi 0.85's bare receipt applies to plain handled input as well.
+		await run.tick(60);
+		assert.equal(run.instance.meta.status, "running", "elapsed idle time cannot discharge a pending input");
+		gate.resolve();
+		await run.tick(3);
+		assert.equal(run.prompts.length, 1, "a bare receipt must not nudge a handled input's derived turn");
+		await run.instance.runPromise;
+		assert.equal(run.instance.finalOutput, "actual late answer");
+
+		run.startNext("next task");
+		await session.prompt(run.prompts[1]!.message, { source: "rpc" });
+		assert.notEqual(run.prompts[0]!.message.split("\n")[0], run.prompts[1]!.message.split("\n")[0]);
+		late.resolve();
+		await lateWork;
+		assert.ok(oldPending);
+		const beforeLateNotice = run.probes();
+		notice(oldPending);
+		await run.tick(1, 30_000);
+		assert.equal(run.probes(), beforeLateNotice + 1, "stale pending work must not disarm the next preflight probe");
+		run.ack("handled");
+		await run.tick(2);
+		assert.equal(run.instance.meta.status, "awaiting_decision");
+		assert.match(run.instance.finalOutput, /no model turn started/);
+		assert.equal(run.instance.meta.lastError, undefined);
+	});
+}
 
 for (const disposition of ["handled", undefined]) {
 	test(`a ${disposition ?? "legacy bare"} reply after a derived turn never triggers a second prompt`, async t => {
@@ -245,6 +275,22 @@ for (const structured of [false, true]) {
 	});
 }
 
+test("Pi 0.85's terminal aborted message suppresses earlier assistant prose", async t => {
+	const run = fixture(t);
+	run.ack();
+	run.send({ type: "agent_end", messages: [
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "old prose" }] },
+		{ role: "assistant", stopReason: "aborted", content: [] },
+	] });
+	run.send({ type: "agent_settled" });
+	await run.tick(2);
+	await run.instance.runPromise;
+	assert.equal(run.instance.finalOutput, "");
+	assert.equal(run.instance.meta.status, "recovered");
+	assert.match(run.instance.meta.lastError!, /aborted internally/);
+	assert.equal(run.prompts.length, 1);
+});
+
 test("a real structured submission and its length flag survive a failed read and pool handoff", async t => {
 	const run = fixture(t, true);
 	const outputFile = path.join(run.instance.dir, OUTPUT_FILE);
@@ -322,7 +368,7 @@ for (const { handled, structured } of [
 		assert.equal(instance.meta.outputTruncated, handled ? undefined : true);
 		assert.equal(instance.meta.runEndedAt, run.instance.meta.runEndedAt);
 		if (handled) assert.match(instance.finalOutput, /no model turn started/);
-		else assert.equal(instance.finalOutput, `${TOKEN_LIMIT_NOTICE}\ngenuine partial text`);
+		else assert.equal(instance.finalOutput, "genuine partial text");
 
 		// A warm dispatch may coexist with the old checkpoint; neither its
 		// body nor its terminal flags may cross that dispatch boundary.

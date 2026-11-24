@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionContext, ThemeColor } from "@earendil-works/pi-coding-agent";
-import { stripTerminalSequences, type Component, type TUI } from "@earendil-works/pi-tui";
+import { stripTerminalSequences, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
 import type { Instance, InstancePool } from "../../mpep/subagent/pool.ts";
 import {
 	aggregateUsage, renderSubagentResult, terminalStopError, terminalStopReason,
@@ -93,9 +93,10 @@ test("indicator and overlay display pool transitions ahead of committed status",
 	let overlay: Component | undefined;
 	let renders = 0;
 	const tui = {
-		terminal: { columns: 90 },
+		terminal: { columns: 30 },
 		requestRender: () => { renders++; },
-		showOverlay: (component: Component) => {
+		showOverlay: (component: Component, options: { width: number }) => {
+			assert.ok(options.width <= 30, "do not ask for a panel wider than the terminal");
 			overlay = component;
 			return { hide: () => { overlay = undefined; } };
 		},
@@ -119,6 +120,13 @@ test("indicator and overlay display pool transitions ahead of committed status",
 		assert.match(rows[1], /warming-up.*starting/);
 		assert.match(rows[2], /removing.*deleting/);
 		assert.match(rows[3], /working.*running/);
+		for (const width of [28, 12, 10, 8, 3, 1, 0]) {
+			const narrow = overlay!.render(width);
+			assert.ok(narrow.every(line => visibleWidth(line) <= width), `overflows ${width} cells`);
+			for (const status of ["deleting", "starting", "running"]) {
+				assert.ok(narrow.some(line => stripTerminalSequences(line).includes(status.slice(0, width))));
+			}
+		}
 
 		transitions.delete(deleting);
 		widget.refresh();

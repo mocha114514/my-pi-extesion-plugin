@@ -14,6 +14,7 @@ import { delimiter, isAbsolute, join } from "node:path";
 import { registerMacBashCapability, type ChildBashCapability } from "./extension-guard.ts";
 import { resolveShell } from "./macos-bash-group.cjs";
 
+const POST_EXIT_OUTPUT_MS = 100;
 const launchKey = Symbol.for("mpep.subagent.macos-bash-launch");
 const host = globalThis as typeof globalThis & { [launchKey]?: { helper?: string; token: string } };
 
@@ -46,7 +47,7 @@ export function managedBash(helper: string, shellPath: () => string | undefined)
 				const { stdout, stderr } = child;
 				let timedOut = false;
 				let settled = false;
-				let exit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+				let exit: { code: number | null; signal: NodeJS.Signals | null; outputDeadline: number } | undefined;
 				let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
 				let outputTimer: ReturnType<typeof setTimeout> | undefined;
 				const kill = () => {
@@ -87,25 +88,24 @@ export function managedBash(helper: string, shellPath: () => string | undefined)
 					fail(new Error("The supervised macOS Bash process did not open its output pipes"));
 					return;
 				}
-				const armOutputGrace = (outcome: NonNullable<typeof exit>) => {
-					clearTimeout(outputTimer);
-					// A descendant may retain either pipe after the shell exits.
-					outputTimer = setTimeout(() => {
-						finish(outcome.code, outcome.signal);
-						stdout.destroy();
-						stderr.destroy();
-					}, 100);
+				const endOutput = (outcome: NonNullable<typeof exit>) => {
+					finish(outcome.code, outcome.signal);
+					stdout.destroy();
+					stderr.destroy();
 				};
 				const onChunk = (data: Buffer) => {
 					if (settled) return;
+					// A descendant can hold either pipe open and keep writing. Neither
+					// its output nor a delayed timer may renew the shell's drain window.
+					if (exit && performance.now() >= exit.outputDeadline) return endOutput(exit);
 					onData(data);
-					if (exit) armOutputGrace(exit);
 				};
 				stdout.on("data", onChunk);
 				stderr.on("data", onChunk);
 				child.once("exit", (code, exitSignal) => {
-					exit = { code, signal: exitSignal };
-					if (!settled) armOutputGrace(exit);
+					if (settled) return;
+					const outcome = exit = { code, signal: exitSignal, outputDeadline: performance.now() + POST_EXIT_OUTPUT_MS };
+					outputTimer = setTimeout(() => endOutput(outcome), POST_EXIT_OUTPUT_MS);
 				});
 				child.once("close", (code, exitSignal) => finish(exit?.code ?? code, exit?.signal ?? exitSignal));
 				timeoutTimer = ms === undefined ? undefined : setTimeout(() => { timedOut = true; kill(); }, ms);

@@ -14,6 +14,8 @@ import { preflightRemoteExtension, UnconfirmedPreflightStop } from "../../mpep/s
 import { resolveSpawnExtensions } from "../../mpep/subagent/extensions.ts";
 import { hostPackageRoot } from "../../mpep/subagent/pi-invocation.ts";
 import { OwnedProcessReaper } from "../../mpep/subagent/process-reaper.ts";
+import { trackStartupArtifacts } from "../../mpep/subagent/startup-artifacts.ts";
+import { stampStartupDirectory } from "../../mpep/subagent/startup-directory.ts";
 
 const legacy = fileURLToPath(new URL("../../node_modules/@earendil-works/pi-coding-agent", import.meta.url));
 const installed = fs.realpathSync.native(hostPackageRoot());
@@ -52,10 +54,12 @@ async function runChild(command, args, cwd, env) {
 	const child = spawn(command, args, { cwd, env, timeout: 15_000, windowsHide: true });
 	const closed = once(child, "close");
 	let output = "";
-	for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => { output += chunk; });
+	let diagnostics = "";
+	child.stdout.on("data", chunk => { output += chunk; });
+	child.stderr.on("data", chunk => { diagnostics += chunk; });
 	child.stdin.end();
 	const [code] = await closed;
-	assert.equal(code, 0, output);
+	assert.equal(code, 0, diagnostics || output);
 	return output;
 }
 
@@ -233,7 +237,12 @@ for (const [name, host] of versions) {
 		const { root, cwd, agentDir, mkdir } = fixture;
 		const seen = npmFixture(fixture);
 		const reply = join(root, "result.json");
-		const job = { embedded: true, cwd, agentDir, source: "npm:requested@1.0.0", projectTrusted: true, checkout: mkdir("checkout"), reply };
+		const physicalCwd = fs.realpathSync.native(cwd);
+		const job = {
+			embedded: true, cwd: physicalCwd, cwdIdentity: stampStartupDirectory(fs.statSync(physicalCwd, { bigint: true })),
+			agentDir, source: "npm:requested@1.0.0", projectTrusted: true, checkout: mkdir("checkout"), reply,
+			npmCommand: readJson(join(cwd, ".pi", "settings.json")).npmCommand,
+		};
 		await runChild(process.execPath, [join(host, "dist", "bundle", "cli.js"), "--offline", "--mode", "rpc",
 			"--no-session", "--no-approve", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes",
 			"--model", "unconfigured-fixture-model", "-e", embeddedEntry], mkdir("bootstrap"), {
@@ -289,7 +298,7 @@ if (action === 'clone') {
   assert.equal(args[0], head);
   writeFileSync(join(process.cwd(), '.git', 'HEAD'), head + '\\n');
 } else if (action === 'rev-parse') console.log(head);
-else throw new Error('Unexpected Git command: ' + action);
+else if (action !== 'for-each-ref') throw new Error('Unexpected Git command: ' + action);
 `);
 		const bin = mkdir("bin");
 		const command = `"${process.execPath}" "${git}" "${ssh}" "${head}"`;
@@ -362,6 +371,7 @@ test("multiple sources preserve exact fresh rollback evidence but not unknown pr
 		id: "instance", agent: "fixture", sessionId: "fixture-session", cwd, task: "", status: "recovered", createdAt: 1, updatedAt: 1,
 	} };
 	fs.writeFileSync(join(instanceDir, "meta.json"), metaText(mailbox.meta));
+	trackStartupArtifacts(mailbox);
 	const proof = initialMailboxProof(mailbox);
 	assert.ok(proof);
 	const npm = join(root, "fixture-install.mjs");

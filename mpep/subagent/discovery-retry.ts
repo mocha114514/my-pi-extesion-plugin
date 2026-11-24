@@ -1,4 +1,7 @@
 import * as fs from "node:fs";
+import type { VerifiedLegacyMailbox } from "./main-session-migration.ts";
+import { SAFE_ID } from "./mailbox-meta.ts";
+import { canonicalId } from "./paths.ts";
 import { isAmbiguousWindowsReplaceError, isTransientStorageError } from "./storage-recovery.ts";
 
 const MAX_FOLLOW_UPS = 2;
@@ -11,9 +14,11 @@ function generationKey(identity?: Generation): string | undefined {
 }
 const legacySlot = Symbol.for("mpep.subagent.active-identities.v1");
 const sessionSlot = Symbol.for("mpep.subagent.session-identities.v2");
+const legacyBindingsSlot = Symbol.for("mpep.subagent.legacy-bindings.v1");
 const host = globalThis as typeof globalThis & {
 	[legacySlot]?: { sessionKey: string; ids: ObservedIds };
 	[sessionSlot]?: Map<string, ObservedIds>;
+	[legacyBindingsSlot]?: Map<string, Map<string, VerifiedLegacyMailbox>>;
 };
 
 function copyIds(source?: ObservedIds): ObservedIds {
@@ -79,7 +84,11 @@ export class DiscoveryRetry {
 	private readonly exactOnly = new Set<string>();
 	private directoryState: "complete" | "retry" | "unavailable" = "retry";
 
-	constructor(private observedIds: ObservedIds = new Map(), private readonly sessionKey?: string) {}
+	constructor(
+		private observedIds: ObservedIds = new Map(),
+		private readonly sessionKey?: string,
+		private legacyBindings = new Map<string, VerifiedLegacyMailbox>(),
+	) {}
 
 	/** A reload or A -> B -> A switch restores only this main session's exact names.
 	 * No instance, lease, queue, or retry budget is shared across pool lifetimes. */
@@ -91,7 +100,10 @@ export class DiscoveryRetry {
 		// session's live evidence so both new observations and proven absences
 		// survive a downgrade. No instance, retry state or lease is exported.
 		host[legacySlot] = { sessionKey, ids };
-		return new DiscoveryRetry(ids, sessionKey);
+		const sessionsWithLegacy = host[legacyBindingsSlot] ??= new Map();
+		const bindings = new Map<string, VerifiedLegacyMailbox>(sessionsWithLegacy.get(sessionKey));
+		sessionsWithLegacy.set(sessionKey, bindings);
+		return new DiscoveryRetry(ids, sessionKey, bindings);
 	}
 
 	retireEvidence(): void {
@@ -104,6 +116,10 @@ export class DiscoveryRetry {
 		// pool: a newer session or an older plugin may already own that slot.
 		// Late work in this pool must no longer mutate either registry's map.
 		this.observedIds = new Map();
+		if (!this.legacyBindings.size && host[legacyBindingsSlot]?.get(this.sessionKey) === this.legacyBindings) {
+			host[legacyBindingsSlot].delete(this.sessionKey);
+		}
+		this.legacyBindings = new Map();
 	}
 
 	readDirectory(parent: string): fs.Dirent[] | undefined {
@@ -133,11 +149,30 @@ export class DiscoveryRetry {
 
 	get enumerated(): boolean { return this.directoryState === "complete"; }
 
-	/** A perfectly healthy foreign row can change spelling without entering the
-	 * retry queue. Include observed keys, but never enumerate for a suffix. */
-	pendingSuffixCandidates(refKey: string): string[] {
+	/** A suffix must cover newly created names as well as previously tracked aliases. */
+	pendingSuffixCandidates(refKey: string, entries: readonly fs.Dirent[] = []): string[] {
 		const suffix = `-${refKey}`;
-		return [...this.trackedKeys()].filter(key => key === refKey || key.endsWith(suffix));
+		const candidates = new Set([...this.trackedKeys()].filter(key => key === refKey || key.endsWith(suffix)));
+		for (const entry of entries) {
+			if (!entry.isDirectory() || !SAFE_ID.test(entry.name)) continue;
+			const key = canonicalId(entry.name);
+			if (key === refKey || key.endsWith(suffix)) candidates.add(key);
+		}
+		return [...candidates];
+	}
+
+	legacyMailboxes(): VerifiedLegacyMailbox[] {
+		return [...this.legacyBindings.values()];
+	}
+
+	rememberLegacyMailbox(row: VerifiedLegacyMailbox): void {
+		this.legacyBindings.set(JSON.stringify([row.layout, row.name, row.id]), row);
+	}
+
+	forgetLegacyPath(layout: VerifiedLegacyMailbox["layout"], name: string): void {
+		for (const [key, row] of this.legacyBindings) {
+			if (row.layout === layout && row.name === name) this.legacyBindings.delete(key);
+		}
 	}
 
 	/** Raw identity is enough to rule out a competing spelling, even when its

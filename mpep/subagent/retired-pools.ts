@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { RpcSubprocess } from "./client.ts";
 import type { InstanceLease } from "./lease.ts";
-import { cancelHistoricalStop } from "./legacy-retirement-latch.ts";
+import { blockForUnknownRetirement, cancelHistoricalStop, isKnownHistoricalAdapter, unknownRetirementBlock } from "./legacy-retirement-latch.ts";
 import type { Instance, InstanceMeta } from "./pool.ts";
 import { finishRunTiming } from "./timing.ts";
 
@@ -19,7 +19,7 @@ export interface ReleasedRetiredLease {
 	readonly mailbox?: string;
 }
 
-type ReleaseListener = (release: ReleasedRetiredLease) => "done" | "retry";
+type ReleaseListener = (release: ReleasedRetiredLease) => "done" | "retry" | "unrelated";
 const retryDelay = 5_000;
 
 /** One queue per host process. A slow stop must not delay another pool's attempt. */
@@ -29,26 +29,29 @@ class RetirementQueue {
 	private readonly projected = new Map<string, Map<string, string>>();
 	// Lazily initialized so an existing v2 queue can keep its in-flight reapers.
 	private releases?: Map<string, Map<string, ReleasedRetiredLease>>;
-	// Keep isolated handles without timers or an exit callback. The field is
-	// absent on historical v2 instances, so it also marks the one-time handoff.
+	// Historical v2 could quarantine an object without recording whether its
+	// in-flight callback was fenced. The set alone is not a handoff receipt.
 	private quarantined?: Set<RetiredPool> = new Set();
+	private retirementHandoffComplete = true;
 	private legacyAdapters?: WeakMap<LegacyPool, RetiredPool>;
 	private exiting = false;
 
-	upgradeV2Pending(): void {
-		if (this.quarantined) return;
-		this.quarantined = new Set();
-		if (!requiresNativePosix()) return;
+	adoptHistoricalQueue(): void {
+		if (this.retirementHandoffComplete) return;
+		this.retirementHandoffComplete = true;
+		if (this.quarantined?.size) blockForUnknownRetirement();
+		this.quarantined ??= new Set();
 		for (const pool of [...this.pending.keys()]) {
 			if (!isLegacyPool(pool)) {
-				// An undefined timer means the old queue is already inside the adapter.
-				// Disarm its post-await commit before yielding; cancelling a timer is
-				// sufficient only when the callback has not yet entered.
-				if (this.pending.get(pool) === undefined && !cancelHistoricalStop(pool)) {
-					process.emitWarning("An unrecognized in-flight subagent retirement could not be fenced. " +
-						"Do not reuse its writer until its process tree has been independently confirmed stopped.");
+				if (!isKnownHistoricalAdapter(pool)) {
+					this.isolateUnknown(pool);
+					continue;
 				}
-				this.quarantine(pool);
+				if (!requiresNativePosix()) continue;
+				// An undefined timer means the old queue already entered the known
+				// adapter. Cancelling a queued callback cannot fence an awaited stop.
+				if (this.pending.get(pool) === undefined && !cancelHistoricalStop(pool)) this.isolateUnknown(pool);
+				else this.quarantine(pool);
 			} else if (hasUncontainedWriter(pool)) {
 				this.removePending(pool);
 				this.adopt(pool);
@@ -56,20 +59,28 @@ class RetirementQueue {
 		}
 	}
 
-	adopt(pool: LegacyPool): void {
+	adopt(pool: RetiredPool): void {
+		if (!isLegacyPool(pool)) {
+			this.isolateUnknown(pool);
+			return;
+		}
 		const adapters = this.legacyAdapters ??= new WeakMap();
 		let adapter = adapters.get(pool);
 		if (!adapter) adapters.set(pool, adapter = adaptLegacyPool(pool));
-		this.add(adapter);
+		this.add(adapter, true);
 	}
 
-	add(pool: RetiredPool): void {
+	add(pool: RetiredPool, current = false): void {
 		if (this.quarantined?.has(pool)) return;
-		// The old disposer can also enqueue its final active pool after the
-		// prototype swap, so inspecting only the original pending map is not enough.
-		if (isLegacyPool(pool) && hasUncontainedWriter(pool)) {
-			this.adopt(pool);
-			return;
+		// A historical disposer still calls this method after a prototype swap.
+		// Only this module's own publishers opt out of the historical checks.
+		if (!current) {
+			if (isLegacyPool(pool)) {
+				if (hasUncontainedWriter(pool)) return this.adopt(pool);
+			} else {
+				if (!isKnownHistoricalAdapter(pool)) return this.isolateUnknown(pool);
+				if (requiresNativePosix()) return this.quarantine(pool);
+			}
 		}
 		if (this.exiting) {
 			pool.reapBeforeExit();
@@ -86,6 +97,13 @@ class RetirementQueue {
 	private quarantine(pool: RetiredPool): void {
 		this.removePending(pool);
 		(this.quarantined ??= new Set()).add(pool);
+	}
+
+	private isolateUnknown(pool: RetiredPool): void {
+		// Never call methods on, modify, or inspect clients/leases of an unknown
+		// historical object. Cancel only this queue's own timer and exit fallback.
+		this.quarantine(pool);
+		blockForUnknownRetirement();
 	}
 
 	private schedule(pool: RetiredPool, ms: number): void {
@@ -131,15 +149,20 @@ class RetirementQueue {
 	private deliverRelease(
 		sessionKey: string, session: Map<string, ReleasedRetiredLease>, key: string, release: ReleasedRetiredLease,
 	): void {
-		if (this.exiting || session.get(key) !== release) return;
-		for (const listener of this.listeners.get(sessionKey) ?? []) {
+		if (this.exiting || unknownRetirementBlock() || session.get(key) !== release) return;
+		const listeners = this.listeners.get(sessionKey);
+		let handled = false;
+		for (const listener of [...listeners ?? []]) {
+			if (!listeners?.has(listener) || session.get(key) !== release) continue;
 			try {
-				if (listener(release) !== "done") continue;
-				session.delete(key);
-				if (!session.size && this.releases?.get(sessionKey) === session) this.releases.delete(sessionKey);
-				return;
+				// Broadcast first: a historical listener may return done for a
+				// release that actually belongs to a different SDK runner.
+				if (listener(release) === "done") handled = true;
 			} catch { /* Retry the exact event on the next context or reattach. */ }
 		}
+		if (!handled || session.get(key) !== release) return;
+		session.delete(key);
+		if (!session.size && this.releases?.get(sessionKey) === session) this.releases.delete(sessionKey);
 	}
 
 	retryReleases(sessionKey: string): void {
@@ -204,10 +227,13 @@ interface LegacyPool {
 }
 
 interface LegacyQueue {
-	readonly pending: Set<LegacyPool>;
+	readonly pending: Set<RetiredPool>;
 	timer?: NodeJS.Timeout;
 	exiting: boolean;
+	add(pool: RetiredPool): void;
 }
+
+const v1Forwarders = new WeakSet<LegacyQueue>();
 
 interface LegacyUnixProcess {
 	readonly pid: number;
@@ -226,17 +252,17 @@ interface LegacyUnixReaper {
 const host = globalThis as typeof globalThis & {
 	[slot]?: RetirementQueue;
 	[v1]?: LegacyQueue;
-	[pendingReaps]?: Set<LegacyPool>;
+	[pendingReaps]?: Set<RetiredPool>;
 };
 
 function existingQueue(): RetirementQueue | undefined {
 	const current = host[slot];
-	if (current && typeof current.hasProjected !== "function") {
+	if (current && (typeof current.hasProjected !== "function" || typeof current.adoptHistoricalQueue !== "function")) {
 		// A downgraded runner can put its older prototype back even while this
 		// module is cached. Repair on access, preserving the queue object held
 		// by old timers, reporters and the exit hook, including in-flight stops.
 		Object.setPrototypeOf(current, RetirementQueue.prototype);
-		current.upgradeV2Pending();
+		current.adoptHistoricalQueue();
 	}
 	return current;
 }
@@ -262,9 +288,11 @@ function requiresNativePosix(): boolean {
 }
 
 function isLegacyPool(pool: RetiredPool): pool is RetiredPool & LegacyPool {
-	const candidate = pool as Partial<LegacyPool>;
-	return candidate.leases instanceof Map && candidate.guardedClients instanceof Map &&
-		typeof candidate.persistMeta === "function" && typeof candidate.release === "function";
+	const value = (target: object, key: string) => Object.getOwnPropertyDescriptor(target, key)?.value;
+	if (!(value(pool, "leases") instanceof Map) || !(value(pool, "guardedClients") instanceof Map) ||
+		typeof value(pool, "finalizingExit") !== "boolean" || typeof value(pool, "sessionKey") !== "string") return false;
+	const prototype = Object.getPrototypeOf(pool);
+	return ["persistMeta", "release"].every(key => typeof (value(pool, key) ?? (prototype && value(prototype, key))) === "function");
 }
 
 interface LegacyClientRuntime {
@@ -480,15 +508,29 @@ export function adoptV1Retirements(): void {
 	// before that installation's first timer can run.
 	existingQueue();
 	const legacy = host[v1];
-	if (!legacy || legacy.exiting) return;
+	if (!legacy || v1Forwarders.has(legacy)) return;
+	// The v1 module keeps this object and calls add() even after takeover. Its
+	// original exiting branch would synchronously reap the next retired pool.
+	Object.defineProperty(legacy, "add", {
+		configurable: true,
+		value: (pool: RetiredPool) => queue().adopt(pool),
+	});
+	v1Forwarders.add(legacy);
 	legacy.exiting = true;
 	clearTimeout(legacy.timer);
 	for (const pool of legacy.pending) queue().adopt(pool);
 	legacy.pending.clear();
 }
 
+export function retirementBlockReason(): string | undefined {
+	// A cached downgrade can install its queue after this module was loaded.
+	adoptV1Retirements();
+	adoptLegacyPendingReaps();
+	return unknownRetirementBlock();
+}
+
 export function enqueueRetiredPool(pool: RetiredPool): void {
-	queue().add(pool);
+	queue().add(pool, true);
 }
 
 export function recoveryMailbox(meta: Pick<InstanceMeta, "dispatchId" | "runStartedAt" | "createdAt">): string {

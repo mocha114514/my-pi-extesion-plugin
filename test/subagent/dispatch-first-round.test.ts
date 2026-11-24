@@ -6,7 +6,7 @@ import test, { type TestContext } from "node:test";
 import { terminalResultMeta, type TerminalResult } from "../../mpep/subagent/mailbox-result.ts";
 import { emptyUsage, type Instance, type InstancePool } from "../../mpep/subagent/pool.ts";
 import type { DeleteApprovalBroker } from "../../mpep/subagent/delete-approvals.ts";
-import { createRunDispatcher, TOKEN_LIMIT_NOTICE } from "../../mpep/subagent/run-dispatcher.ts";
+import { createRunDispatcher } from "../../mpep/subagent/run-dispatcher.ts";
 
 /** Exercise the real mailbox pipeline; substitute only the process and disk boundary. */
 function dispatchFixture(t: TestContext, handled = false) {
@@ -89,6 +89,6 @@ test("a quiet accepted prompt survives ten minutes of busy RPC; length delivers 
 	await run.tick(500);
 	await run.instance.runPromise;
 	assert.equal(run.instance.meta.outputTruncated, true);
-	assert.equal(run.instance.finalOutput, `${TOKEN_LIMIT_NOTICE}\npartial answer`);
+	assert.equal(run.instance.finalOutput, "partial answer");
 	assert.match(run.notices.join(""), /truncated/i);
 });
