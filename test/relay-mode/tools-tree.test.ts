@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash, createHmac } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:net";
 import test from "node:test";
 import { formatLatestTurns, formatNodeDetail, formatTreeIndex } from "../../mpep/relay-mode/tree.ts";
 
@@ -8,6 +11,8 @@ import { openTreeChannel, TREE_CHANNEL_PREFIX, type VerifiedTree } from "../../m
 const targetId = "entry";
 const oldSession = "old-session";
 const newSession = "new-session";
+const oldInstance = "old-binding";
+const newInstance = "new-binding";
 
 function node(id: string, message: Record<string, unknown>, children: unknown[] = []) {
 	return { entry: { id, type: "message", message }, children };
@@ -78,6 +83,43 @@ test("context_edit preserves provenance while hiding attachment bytes and Bash s
 	assert.match(toolBody, /\[Image omitted\]/);
 	assert.doesNotMatch([revised, shell, toolBody, formatLatestTurns("w1", [bash, tool])].join("\n"), /CONTEXT_IMAGE_PAYLOAD|BASH_BASE64_PAYLOAD/);
 });
+test("tree and node render persisted system updates without adding them to latest conversation turns", () => {
+	const system = { role: "system", content: "base instructions", sections: { environment: "local environment" } };
+	const user = { role: "user", content: "Please proceed" };
+	const update = {
+		role: "system", content: [], sections: { environment: null, workspace: "revised workspace" },
+		toolsAdded: [{ name: "inspect" }], toolsRemoved: [{ name: "old_tool" }],
+	};
+	const assistant = { role: "assistant", content: "Done" };
+	const tree = [node("system", system, [node("user", user, [node("update", update, [node("done", assistant)])])])];
+	const outline = formatTreeIndex("w1", tree, "done");
+	assert.match(outline, /\[system\] system: base instructions/);
+	assert.match(outline, /\[update\] system: Removed system prompt section "environment"/);
+	assert.match(formatNodeDetail("w1", tree, "system"), /Role: system[\s\S]*base instructions[\s\S]*"environment":[\s\S]*local environment/);
+	const latest = formatLatestTurns("w1", [system, user, update, assistant], 1);
+	const detail = formatNodeDetail("w1", tree, "update");
+	assert.match(detail, /revised workspace[\s\S]*Tools added: inspect[\s\S]*Tools removed: old_tool/);
+	assert.match(latest, /^\[USER\][\s\S]*\[WORKER\]/);
+	assert.doesNotMatch(latest, /\[SYSTEM\]|base instructions|revised workspace/);
+});
+
+test("outline previews find meaningful text past long whitespace without false truncation", () => {
+	const padding = " \t\u2003\n".repeat(4_096);
+	const entry = node("text", { role: "user", content: [
+		{ type: "text", text: padding }, { type: "text", text: `${padding}first${padding}second${padding}` },
+		{ type: "text", text: "third" },
+	] });
+	const plain = { ...node("plain", { role: "assistant", content: `${padding}plain text${padding}` }), label: `${padding}label` };
+	const clipped = node("clip", { role: "user", content: `${padding}${"x".repeat(86)}😀${"y".repeat(12)}` });
+	const attachment = node("data", { role: "user", content: `${padding}data:image/png;base64,RAW_BASE64` });
+	const outline = formatTreeIndex("w1", [entry, plain, clipped, attachment], "clip");
+	assert.match(outline, /\[text\] user: first second third\n/);
+	assert.match(outline, /\[plain\] assistant \[label: label\]: plain text\n/);
+	assert.match(outline, /\[clip\] user: x{86}\.\.\.  <-- current/);
+	assert.match(outline, /\[data\] user: \[Base64 data omitted\]/);
+	assert.doesNotMatch(outline, /RAW_BASE64/);
+});
+
 const tree = [{ entry: { id: targetId, type: "message", message: { role: "user", content: "same draft" } }, children: [] }];
 
 function readFixture() {
@@ -96,13 +138,13 @@ function readFixture() {
 
 test("one worker observation attests the actual session of byte-identical forks", async (t) => {
 	const f = readFixture();
-	let snapshot: VerifiedTree = { tree, leafId: targetId, sessionId: oldSession };
+	let snapshot: VerifiedTree = { tree, leafId: targetId, sessionId: oldSession, instanceId: oldInstance };
 	const channel = await openTreeChannel(() => snapshot);
 	t.after(() => channel.close());
 	f.announce(channel);
 	assert.deepEqual(await f.fetchTree(), snapshot);
 	// No get_state sampling and no second read of tree ownership.
-	snapshot = { ...snapshot, sessionId: newSession };
+	snapshot = { ...snapshot, sessionId: newSession, instanceId: newInstance };
 	assert.deepEqual(await f.fetchTree(), snapshot);
 	assert.deepEqual(f.notifications, []);
 });
@@ -110,15 +152,107 @@ test("one worker observation attests the actual session of byte-identical forks"
 test("absent, closed and reloaded channels fail closed without writing any prompt", async (t) => {
 	const f = readFixture();
 	await assert.rejects(f.fetchTree(), /read-only tree channel is unavailable/);
-	const original = await openTreeChannel(() => ({ tree, leafId: targetId, sessionId: oldSession }));
+	const original = await openTreeChannel(() => ({ tree, leafId: targetId, sessionId: oldSession, instanceId: oldInstance }));
 	f.announce(original);
 	original.close();
 	await assert.rejects(f.fetchTree(), /channel is unavailable or was interrupted/);
-	const reloaded = await openTreeChannel(() => ({ tree, leafId: null, sessionId: newSession }));
+	const reloaded = await openTreeChannel(() => ({ tree, leafId: null, sessionId: oldSession, instanceId: newInstance }));
 	t.after(() => reloaded.close());
 	f.announce(reloaded);
-	assert.deepEqual(await f.fetchTree(), { tree, leafId: null, sessionId: newSession });
+	assert.deepEqual(await f.fetchTree(), { tree, leafId: null, sessionId: oldSession, instanceId: newInstance });
 	await assert.rejects(f.rpc.getVerifiedTree(AbortSignal.abort()), /inspection was cancelled/);
+	assert.deepEqual(f.notifications, []);
+});
+
+test("read-only tree transport honors toJSON keys and omission semantics without re-running callbacks", async (t) => {
+	const calls: string[] = [];
+	const callable = Object.assign(() => undefined, { toJSON(key: string) { return `function:${key}`; } });
+	const meta = {
+		omit: { toJSON: () => undefined },
+		omitSymbol: { toJSON: () => Symbol("omitted") },
+		omitFunction: { toJSON: () => () => "omitted" },
+		callable,
+		date: new Date(0),
+		array: [,
+			{ toJSON: () => undefined },
+			{ toJSON: () => Symbol("omitted") },
+			{ toJSON: () => () => "omitted" },
+			{ toJSON: (key: string) => `array:${key}` },
+		],
+		stateful: {
+			toJSON(key: string) {
+				calls.push(key);
+				return { count: calls.length, toJSON: () => assert.fail("do not transform a replacement twice") };
+			},
+		},
+	};
+	const entry = { id: targetId, toJSON(key: string) { calls.push(key); return { id: this.id, meta }; } };
+	const f = readFixture();
+	const channel = await openTreeChannel(() => ({
+		sessionId: oldSession, instanceId: oldInstance, leafId: targetId, tree: [{ entry, children: [] }],
+	}));
+	t.after(() => channel.close());
+	f.announce(channel);
+	assert.deepEqual((await f.fetchTree()).tree, [{ entry: { id: targetId, meta: {
+		callable: "function:callable", date: "1970-01-01T00:00:00.000Z",
+		array: [null, null, null, null, "array:4"], stateful: { count: 2 },
+	} }, children: [] }]);
+	assert.deepEqual(calls, ["entry", "stateful"]);
+});
+
+test("read-only tree transport does not reapply toJSON to a returned function", async (t) => {
+	const calls: string[] = [];
+	const replacement = Object.assign(() => 1, {
+		toJSON() { calls.push("replacement"); return 1; },
+	});
+	const callable = Object.assign(() => replacement, {
+		toJSON(key: string) { calls.push(key); return replacement; },
+	});
+	const entry = { id: targetId, array: [callable], omitted: callable };
+	const expected = JSON.parse(JSON.stringify(entry));
+	assert.deepEqual(expected, { id: targetId, array: [null] });
+	assert.deepEqual(calls.splice(0), ["0", "omitted"]);
+
+	const f = readFixture();
+	const channel = await openTreeChannel(() => ({
+		sessionId: oldSession, instanceId: oldInstance, leafId: targetId, tree: [{ entry, children: [] }],
+	}));
+	t.after(() => channel.close());
+	f.announce(channel);
+	assert.deepEqual((await f.fetchTree()).tree, [{ entry: expected, children: [] }]);
+	assert.deepEqual(calls, ["0", "omitted"]);
+});
+
+test("tree provenance refuses a worker snapshot without an instance identifier", async (t) => {
+	const f = readFixture();
+	const legacySnapshot = { tree, leafId: targetId, sessionId: oldSession };
+	const channel = await openTreeChannel(() => legacySnapshot as VerifiedTree);
+	t.after(() => channel.close());
+	f.announce(channel);
+	await assert.rejects(f.fetchTree(), /worker tree is malformed/i);
+});
+
+test("tree reader refuses an authenticated legacy identity header", async (t) => {
+	const token = "ab".repeat(32);
+	const bytes = Buffer.from(`${JSON.stringify([oldSession, null])}\n`);
+	const manifest = `${bytes.length}:${createHash("sha256").update(bytes).digest("hex")}`;
+	const legacy = createServer((socket) => {
+		socket.on("readable", () => {
+			const request = socket.read(64) as Buffer | null;
+			if (!request) return;
+			const mac = createHmac("sha256", Buffer.from(token, "hex"))
+				.update(`manifest:${manifest}`).update(request.subarray(0, 32)).digest("hex");
+			socket.end(Buffer.concat([Buffer.from(`${manifest}:${mac}\n`), bytes]));
+		});
+	});
+	legacy.listen({ host: "127.0.0.1", port: 0 });
+	await once(legacy, "listening");
+	t.after(() => legacy.close());
+	const address = legacy.address();
+	assert.ok(address && typeof address !== "string");
+	const f = readFixture();
+	f.announce({ port: address.port, token });
+	await assert.rejects(f.fetchTree(), /Invalid worker tree identity/);
 	assert.deepEqual(f.notifications, []);
 });
 
@@ -129,18 +263,18 @@ test("read-only tree transport handles one escaped field larger than 32 MiB", as
 	const text = "x".repeat(16_383) + "😀\ud800\n\"" + "z".repeat(33 * 1024 * 1024);
 	const image = { type: "image", mimeType: "image/png", data: text };
 	const node = { entry: { id: "huge", type: "message", message: { role: "user", content: [image] } }, children: [] };
-	const channel = await openTreeChannel(() => ({ sessionId: oldSession, leafId: "huge", tree: [node] }));
+	const snapshot: VerifiedTree = { sessionId: oldSession, instanceId: oldInstance, leafId: "huge", tree: [node] };
+	const channel = await openTreeChannel(() => snapshot);
 	t.after(() => channel.close());
 	f.announce(channel);
-	const actual = await f.fetchTree();
-	assert.deepEqual(actual, { sessionId: oldSession, leafId: "huge", tree: [node] });
+	assert.deepEqual(await f.fetchTree(), snapshot);
 });
 
 test("worker enforces encoded byte bounds before sending a tree", async (t) => {
 	const f = readFixture();
 	const escapes = "\x00".repeat(33 * 1024 * 1024); // >192 MiB on the JSON wire.
 	const node = { entry: { id: "big", info: escapes }, children: [] };
-	const channel = await openTreeChannel(() => ({ sessionId: oldSession, leafId: "big", tree: [node] }));
+	const channel = await openTreeChannel(() => ({ sessionId: oldSession, instanceId: oldInstance, leafId: "big", tree: [node] }));
 	t.after(() => channel.close());
 	f.announce(channel);
 	await assert.rejects(f.fetchTree(), /worker tree is malformed or exceeds the inspection budget/i);

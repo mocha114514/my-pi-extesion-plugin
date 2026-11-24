@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -26,6 +27,13 @@ for (const [locale, template, other] of [["en", en, zh], ["zh-CN", zh, en]]) {
 		assert.equal(config.remindIntervalPercent, 7);
 		assert.equal(config.stallTimeoutSeconds, 73);
 		assert.match(config.relayPrompt, /relay_worker/);
+		const navigate = config.relayPrompt.split("\n").find((line) => line.includes('"navigate"')) ?? "";
+		assert.match(navigate, /entryId.*targetId.*sessionId.*expectedSessionId.*instanceId.*expectedInstanceId/);
+		assert.match(config.relayPrompt, /"tree".*entryId.*sessionId.*instanceId/);
+		assert.match(config.relayPrompt, /"unread".*consumeIds.*workerId/);
+		assert.match(config.relayPrompt, /未选中的事件仍保留|Unselected events remain unread/);
+		assert.match(config.relayPrompt, /通知不保证启动新回合|notification does not guarantee a new turn/);
+		assert.match(config.relayPrompt, /"branch_summary".*receiptAt/);
 		assert.match(config.remindPrompt, /workerId/);
 		assert.equal(config.relayPrompt, expectedBody.match(/<relay-mode>([\s\S]*?)<\/relay-mode>/)![1]!.trim());
 		assert.equal(readFileSync(file, "utf8"), header + "\r\n<relay-mode>old single worker</relay-mode>");
@@ -37,6 +45,51 @@ for (const [locale, template, other] of [["en", en, zh], ["zh-CN", zh, en]]) {
 		assert.equal(statSync(file).mtimeMs, mtime);
 	});
 }
+
+test("first publication stages a complete config and cannot replace a racing editor", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "relay-config-test-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const file = join(dir, "relay-mode.md");
+	const user = "---\nmodel: racing/editor\n---\n";
+	const link = fs.linkSync;
+	const race = t.mock.method(fs, "linkSync", (source: fs.PathLike, target: fs.PathLike) => {
+		assert.equal(target, file);
+		assert.equal(existsSync(file), false);
+		assert.equal(readFileSync(source, "utf8"), en);
+		writeFileSync(file, user, { flag: "wx" });
+		return link(source, target);
+	});
+	syncBuiltinESMExports();
+	try {
+		const config = synchronizeRelayConfig(file, en);
+		assert.equal(config.model, "racing/editor");
+		assert.equal(config.warning, undefined);
+		assert.equal(readFileSync(file, "utf8"), user);
+		assert.deepEqual(readdirSync(dir), ["relay-mode.md"]);
+	} finally {
+		race.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+test("failed first publication leaves no partial config", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "relay-config-test-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const file = join(dir, "relay-mode.md");
+	const deny = t.mock.method(fs, "linkSync", () => {
+		throw Object.assign(new Error("hard links unavailable"), { code: "ENOTSUP" });
+	});
+	syncBuiltinESMExports();
+	try {
+		assert.match(synchronizeRelayConfig(file, en).warning ?? "", /hard links unavailable/);
+		assert.deepEqual(readdirSync(dir), []);
+	} finally {
+		deny.mock.restore();
+		syncBuiltinESMExports();
+	}
+	assert.equal(synchronizeRelayConfig(file, en).warning, undefined);
+	assert.equal(readFileSync(file, "utf8"), en);
+});
 
 test("the YAML parser leaves colon-bearing model references intact for catalog-aware launch resolution", () => {
 	const model = "provider/team/vendor/model:high";

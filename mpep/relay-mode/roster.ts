@@ -4,6 +4,10 @@ import type { WorkerSnapshot } from "./worker/types.ts";
 
 const LIVE_WORKER_LIMIT = 6;
 
+// Stamped by the manager factory that understands the three-field tree header.
+// A stable symbol survives module reloads without confusing roster API shape with wire support.
+export const TREE_INSTANCE_PROTOCOL = Symbol.for("mpep.relay-mode.tree-instance-protocol.v1");
+
 type RosterAction = "list" | "create" | "release" | "wake";
 type RecoveryAction = "restart" | "reset";
 interface SlotStorage {
@@ -58,7 +62,7 @@ export class RelayRoster {
 		Object.setPrototypeOf(roster, RelayRoster.prototype);
 		roster.factory = factory;
 		for (const entry of roster.entries.values()) {
-			if (entry.manager) entry.predecessor = true;
+			if (entry.manager && !(TREE_INSTANCE_PROTOCOL in entry.manager)) entry.predecessor = true;
 		}
 	}
 
@@ -195,8 +199,8 @@ export class RelayRoster {
 		try {
 			this.assertActive();
 			if (entry.predecessor) {
-				// Reload itself is non-disruptive. Only an explicit restart/reset may
-				// retire the predecessor. Its old release API has no group-drain proof.
+				// Reload leaves the old writer and its RPC protocol alone. Explicit
+				// recovery must use a new manager, not restart through the old client.
 				if (entry.leases) throw new Error(`A command on '${id}' is still using the previous runtime; wait before ${action}.`);
 				signal?.throwIfAborted();
 				const previous = entry.manager;

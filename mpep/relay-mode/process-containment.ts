@@ -18,6 +18,8 @@ export interface RelayProcessContainment {
 	force(): void;
 	/** Proof about the managed Job/group, not arbitrary former POSIX descendants. */
 	confirmed(): boolean;
+	/** Decode an observed helper exit into the writer's own code, or null if unavailable. */
+	writerExitCode?(helperCode: number | null): number | null;
 }
 
 export function launchRelayProcess(spec: RelayProcessSpec): RelayProcessContainment {

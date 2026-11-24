@@ -18,7 +18,7 @@ interface SlotMetaOptions {
 	inheritThinking: string;
 }
 
-export function loadWorkerMeta(options: SlotMetaOptions): { meta: WorkerMeta; resumed: boolean; conflict?: string } {
+export function loadWorkerMeta(options: SlotMetaOptions): { meta: WorkerMeta; resumed: boolean; conflict?: string; legacyPinCwd?: string } {
 	let conflict = checkExistingSessionIdentityConflict(options.dir, options.ephemeral, options.cwd, options.mainSessionFile);
 	const metaPath = path.join(options.dir, META_FILE);
 	try {
@@ -29,8 +29,14 @@ export function loadWorkerMeta(options: SlotMetaOptions): { meta: WorkerMeta; re
 		}
 		if (typeof parsed?.sessionId === "string" && parsed.sessionId.trim()) {
 			const savedFile = typeof parsed.sessionFile === "string" ? parsed.sessionFile : undefined;
-			// The constructor only inspects. The owner re-verifies the exact saved path before wake.
-			const lookup = findExistingSessionFile(options.dir, parsed.sessionId, false, savedFile);
+			// 5477dec's forkFrom can leave sessionFile at the old path. In 3608556,
+			// exact pins were still unversioned, but every metadata write carried launchDefaults.
+			// Check the raw record before readLaunchDefaults fills that field for old slots.
+			const legacyPinCwd = savedFile && !Object.hasOwn(parsed, "pinFormat") && !Object.hasOwn(parsed, "launchDefaults") &&
+				Number.isFinite(parsed.createdAt) && Number.isFinite(parsed.updatedAt) &&
+				typeof parsed.cwd === "string" && path.isAbsolute(parsed.cwd) ? parsed.cwd : undefined;
+			// The constructor only inspects. The owner re-verifies the archive before wake.
+			const lookup = findExistingSessionFile(options.dir, parsed.sessionId, false, savedFile, legacyPinCwd);
 			const sessionExists = Boolean(lookup.file || lookup.pendingRecovery);
 			const parsedMainFile = typeof parsed.mainSessionFile === "string" && parsed.mainSessionFile
 				? parsed.mainSessionFile
@@ -45,6 +51,7 @@ export function loadWorkerMeta(options: SlotMetaOptions): { meta: WorkerMeta; re
 					thinking: parsed.thinking ?? options.creationDefaults.thinking,
 				}),
 				sessionFile: savedFile,
+				pinFormat: parsed.pinFormat,
 				cwd: effectiveCwd,
 				mainSessionFile: parsedMainFile ?? options.mainSessionFile,
 				model: options.config.model ?? parsed.model ?? options.inheritModel,
@@ -53,7 +60,7 @@ export function loadWorkerMeta(options: SlotMetaOptions): { meta: WorkerMeta; re
 				updatedAt: Date.now(),
 				lastError: typeof parsed.lastError === "string" ? parsed.lastError : undefined,
 			};
-			return { meta, conflict, resumed: sessionExists && !conflict };
+			return { meta, conflict, resumed: sessionExists && !conflict, legacyPinCwd };
 		}
 	} catch (error) {
 		if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -104,8 +111,13 @@ export function writeWorkerMeta(dir: string, meta: WorkerMeta, flush = false): b
 
 export function withReleaseIdentity(dir: string, meta: WorkerMeta, identity: ReleaseIdentity): WorkerMeta {
 	if (identity.empty) {
+		// A lazily allocated filename has never been pinned. The disappearance of
+		// a previously verified transcript must not erase its recovery pointer.
+		if (meta.sessionId === identity.sessionId && meta.sessionFile) {
+			throw new Error("The verified worker transcript is missing; its saved path was preserved.");
+		}
 		const lookup = findExistingSessionFile(dir, identity.sessionId);
 		if (lookup.file || lookup.pendingRecovery || lookup.recoveryBlocked) throw new Error(RELEASE_IDENTITY_UNRESOLVED);
 	}
-	return { ...meta, sessionId: identity.sessionId, sessionFile: identity.empty ? undefined : identity.sessionFile };
+	return { ...meta, sessionId: identity.sessionId, sessionFile: identity.empty ? undefined : identity.sessionFile, pinFormat: "exact-v1" };
 }

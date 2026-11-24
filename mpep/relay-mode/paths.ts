@@ -58,6 +58,10 @@ export function sanitizeId(id: string): string {
 	return `${cleaned || "session"}-${suffix}`;
 }
 
+function sessionPathKey(base: string, canonical: string): string {
+	return `${base}-${createHash("sha256").update(canonical).digest("hex").slice(0, 8)}`;
+}
+
 /**
  * Derive an isolated cache directory key for the owning foreground session.
  * - Persistent sessions hash the canonical `.jsonl` path so two projects using
@@ -72,11 +76,7 @@ export function buildWorkerSessionKey(
 	ephemeralToken?: string,
 ): string {
 	const base = sanitizeId(sessionId);
-	if (sessionFile) {
-		const canonical = canonicalizeSessionFilePath(sessionFile);
-		const fileHash = createHash("sha256").update(canonical).digest("hex").slice(0, 8);
-		return `${base}-${fileHash}`;
-	}
+	if (sessionFile) return sessionPathKey(base, canonicalizeSessionFilePath(sessionFile));
 	const token = ephemeralToken ? sanitizeId(ephemeralToken) : String(process.pid);
 	return `ephemeral-${base}-${token}`;
 }
@@ -94,9 +94,12 @@ export function buildLegacyWindowsWorkerSessionKey(
 	const canonical = canonicalizeSessionFilePath(sessionFile);
 	const legacy = canonical.toLowerCase();
 	if (legacy === canonical) return undefined;
-	const base = sanitizeId(sessionId);
-	const legacyHash = createHash("sha256").update(legacy).digest("hex").slice(0, 8);
-	return `${base}-${legacyHash}`;
+	return sessionPathKey(sanitizeId(sessionId), legacy);
+}
+
+function verifiedSessionKeyBase(storageKey: string, sessionFile: string): string | undefined {
+	const base = /^([a-zA-Z0-9_-]+)-[a-f0-9]{8}$/.exec(storageKey)?.[1];
+	return base && buildWorkerSessionKey(base, sessionFile) === storageKey ? base : undefined;
 }
 
 /** Find the pre-whitespace-fix POSIX key, without treating it as proof of ownership. */
@@ -104,9 +107,34 @@ export function legacyTrimmedPosixKey(storageKey: string, sessionFile: string | 
 	if (process.platform === "win32" || !sessionFile) return undefined;
 	const trimmed = sessionFile.trim();
 	if (!trimmed || trimmed === sessionFile) return undefined;
-	const base = /^([a-zA-Z0-9_-]+)-[a-f0-9]{8}$/.exec(storageKey)?.[1];
-	if (!base || buildWorkerSessionKey(base, sessionFile) !== storageKey) return undefined;
-	return buildWorkerSessionKey(base, trimmed);
+	const base = verifiedSessionKeyBase(storageKey, sessionFile);
+	return base ? buildWorkerSessionKey(base, trimmed) : undefined;
+}
+
+/** Candidate predecessors, shared by foreground handoff and disk migration. */
+export function legacyWorkerSessionKeys(
+	storageKey: string,
+	sessionFile: string | undefined,
+	legacyWindowsKey?: string,
+): string[] {
+	const canonicalKey = sanitizeId(storageKey);
+	const candidates = [legacyWindowsKey && sanitizeId(legacyWindowsKey)];
+	if (sessionFile) {
+		const base = verifiedSessionKeyBase(canonicalKey, sessionFile);
+		if (base) {
+			candidates.push(buildLegacyWindowsWorkerSessionKey(base, sessionFile));
+			// Reproduce the old JavaScript trim before canonicalization, including
+			// Unicode whitespace that may still be part of a real Windows filename.
+			const historicalInput = sessionFile.trim();
+			if (historicalInput && historicalInput !== sessionFile) {
+				candidates.push(
+					buildWorkerSessionKey(base, historicalInput),
+					buildLegacyWindowsWorkerSessionKey(base, historicalInput),
+				);
+			}
+		}
+	}
+	return [...new Set(candidates.filter((key): key is string => Boolean(key) && key !== canonicalKey))];
 }
 
 export function relayModeRoot(launchCwd = LAUNCH_CWD): string {

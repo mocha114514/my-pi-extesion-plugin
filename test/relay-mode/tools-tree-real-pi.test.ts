@@ -86,6 +86,7 @@ test("real isolated Pi: tree provenance, actual RPC shapes, and no turns across 
 	await client.prompt("/fixture-reload", undefined, undefined, 5_000);
 	const first = await client.getVerifiedTree();
 	assert.equal(first.sessionId, sessionId);
+	assert.ok(first.instanceId);
 	assert.ok(first.leafId);
 	assert.deepEqual({ tree: first.tree, leafId: first.leafId }, await client.getTree());
 	assert.match(formatNodeDetail("fixture", first.tree, "first"), /\[Image omitted\]/);
@@ -97,11 +98,24 @@ test("real isolated Pi: tree provenance, actual RPC shapes, and no turns across 
 	await client.sendWithTimeout({ type: "clone" }, 5_000);
 	const fork = await client.getVerifiedTree();
 	assert.notEqual(fork.sessionId, first.sessionId);
-	assert.deepEqual(fork.tree, first.tree, "the fork is byte-identical except for session identity");
-	const stalePrompt = encodeNavigationCommand("stale", { targetId: "first" }, sessionId);
-	await client.prompt(stalePrompt, undefined, undefined, 5_000);
-	assert.equal(decodeNavigationReceipt(notifications.pop()!)?.result.outcome, "error");
-	const validPrompt = encodeNavigationCommand("valid", { targetId: "first" }, fork.sessionId);
+	assert.notEqual(fork.instanceId, first.instanceId);
+	assert.deepEqual(fork.tree, first.tree, "the fork has byte-identical entries");
+	const staleSession = encodeNavigationCommand("stale-session", { targetId: "first" }, sessionId, fork.instanceId);
+	await client.prompt(staleSession, undefined, undefined, 5_000);
+	assert.match(decodeNavigationReceipt(notifications.pop()!)?.result.message ?? "", /session identity changed/);
+
+	await client.prompt("/fixture-reload", undefined, undefined, 5_000);
+	const reloaded = await client.getVerifiedTree();
+	assert.equal(reloaded.sessionId, fork.sessionId);
+	assert.notEqual(reloaded.instanceId, fork.instanceId);
+	assert.deepEqual(reloaded.tree, fork.tree);
+	const staleInstance = encodeNavigationCommand("stale-instance", { targetId: "first" }, fork.sessionId, fork.instanceId);
+	await client.prompt(staleInstance, undefined, undefined, 5_000);
+	const refusal = decodeNavigationReceipt(notifications.pop()!)?.result;
+	assert.equal(refusal?.outcome, "error");
+	assert.match(refusal.message ?? "", /tree instance changed/);
+	assert.equal((await client.getVerifiedTree()).leafId, fork.leafId);
+	const validPrompt = encodeNavigationCommand("valid", { targetId: "first" }, reloaded.sessionId, reloaded.instanceId);
 	await client.prompt(validPrompt, undefined, undefined, 5_000);
 	const receipt = decodeNavigationReceipt(notifications.pop()!)?.result;
 	assert.equal(receipt?.outcome, "navigated");

@@ -11,7 +11,8 @@ export class NavigationDispatch {
 	readonly nonce = randomUUID();
 	phase: "pending" | "unknown" = "pending";
 	private client?: RelayRpcClient;
-	private sessionId: string;
+	private readonly sessionId: string;
+	private readonly instanceId: string;
 	private readonly controller = new AbortController();
 	private readonly done: Promise<NavigationResult>;
 	private resolve!: (result: NavigationResult) => void;
@@ -23,9 +24,10 @@ export class NavigationDispatch {
 	private readonly onChange: () => void;
 	private readonly onFinish: () => void;
 
-	constructor(request: NavigationRequest, sessionId: string, onChange: () => void, onFinish: () => void) {
+	constructor(request: NavigationRequest, sessionId: string, instanceId: string, onChange: () => void, onFinish: () => void) {
 		this.request = request;
 		this.sessionId = sessionId;
+		this.instanceId = instanceId;
 		this.onChange = onChange;
 		this.onFinish = onFinish;
 		this.done = new Promise((resolve) => { this.resolve = resolve; });
@@ -63,15 +65,14 @@ export class NavigationDispatch {
 		this.finish(this.unknown("Worker was stopped or replaced before navigation could be confirmed. Inspect the active worker's tree."));
 	}
 
-	dispatch(client: RelayRpcClient, sessionId: string, signal?: AbortSignal): Promise<NavigationResult> {
+	dispatch(client: RelayRpcClient, signal?: AbortSignal): Promise<NavigationResult> {
 		if (this.finished) return this.done;
 		if (signal?.aborted) {
-			this.finish({ outcome: "cancelled", targetId: this.request.targetId, sessionId, message: "Navigation was cancelled before dispatch." });
+			this.finish({ outcome: "cancelled", targetId: this.request.targetId, sessionId: this.sessionId, message: "Navigation was cancelled before dispatch." });
 			return this.done;
 		}
-		const command = encodeNavigationCommand(this.nonce, this.request, sessionId);
+		const command = encodeNavigationCommand(this.nonce, this.request, this.sessionId, this.instanceId);
 		this.client = client;
-		this.sessionId = sessionId;
 		const budgetMs = this.request.summarize ? 180_000 : 15_000;
 		this.timer = setTimeout(() => this.uncertain("Navigation timed out."), budgetMs);
 		const onAbort = () => this.uncertain("Navigation wait was cancelled.");

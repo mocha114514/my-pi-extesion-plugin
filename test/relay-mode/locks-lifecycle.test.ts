@@ -43,6 +43,60 @@ test("a transient ownership read error does not abandon an already published cla
 	assert.deepEqual(epochs(dir), ["1"]);
 });
 
+test("a failed directory sync cannot confirm a published claim or close", { skip: process.platform === "win32" }, (t) => {
+	const dir = fixture(t);
+	const lock = new RelayLifecycleLock(dir);
+	const open = fs.openSync;
+	let fail = true;
+	const deny = t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+		if (fail && args[0] === path.join(dir, "1")) throw errorWithCode("EIO");
+		return open(...args);
+	});
+	syncBuiltinESMExports();
+	try {
+		assert.equal(lock.acquireOwnership().ok, false);
+		assert.equal(lock.ownsDirectory, true);
+		assert.equal(lock.verifyCurrentOwnership().ok, false);
+		assert.equal(lock.acquireOwnership().ok, false);
+		fail = false;
+		assert.deepEqual(lock.acquireOwnership(), { ok: true, continuousOwnership: false });
+		const gate = JSON.parse(lock.workerStartupEnv().MPEP_RELAY_START_GATE);
+		fail = true;
+		assert.equal(lock.updateLockWorkerPid(process.pid), false);
+		assert.equal(JSON.parse(fs.readFileSync(gate.file, "utf8")).startupToken, undefined);
+		fail = false;
+		assert.equal(lock.updateLockWorkerPid(process.pid), true);
+		assert.equal(JSON.parse(fs.readFileSync(gate.file, "utf8")).startupToken, gate.token);
+		fail = true;
+		assert.equal(lock.releaseOwnership(), false);
+		assert.equal(lock.releaseOwnership(), false);
+		assert.equal(lock.ownsDirectory, true);
+		fail = false;
+		assert.equal(lock.releaseOwnership(), true);
+		assert.equal(lock.ownsDirectory, false);
+	} finally {
+		deny.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+test("pruning retains unverified epoch contents but removes verified obsolete records", (t) => {
+	const dir = fixture(t);
+	const first = new RelayLifecycleLock(dir);
+	assert.ok(first.acquireOwnership().ok);
+	assert.ok(first.releaseOwnership());
+	const other = path.join(dir, "1", "unknown");
+	fs.writeFileSync(other, "preserve");
+	const second = new RelayLifecycleLock(dir);
+	assert.ok(second.acquireOwnership().ok);
+	assert.ok(second.releaseOwnership());
+	const third = new RelayLifecycleLock(dir);
+	assert.ok(third.acquireOwnership().ok);
+	assert.equal(fs.readFileSync(other, "utf8"), "preserve");
+	assert.deepEqual(epochs(dir).sort(), ["1", "3"]);
+	assert.ok(third.releaseOwnership());
+});
+
 test("a lease remains bounded across claims and preserves its highest live or closed epoch", (t) => {
 	const dir = fixture(t);
 	for (let epoch = 1; epoch <= 32; epoch++) {

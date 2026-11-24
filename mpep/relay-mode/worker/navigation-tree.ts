@@ -1,37 +1,42 @@
+import { randomUUID } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { RelayRpcClient } from "../rpc-client.ts";
 import { openTreeChannel, TREE_CHANNEL_PREFIX, type VerifiedTree } from "./tree-protocol.ts";
 
 export type { VerifiedTree } from "./tree-protocol.ts";
 
-export function registerWorkerTreeChannel(pi: ExtensionAPI): void {
-	let channel: Awaited<ReturnType<typeof openTreeChannel>> | undefined;
+export function registerWorkerTreeChannel(pi: ExtensionAPI): () => string | undefined {
+	let active: { instanceId: string; channel: Awaited<ReturnType<typeof openTreeChannel>> } | undefined;
 	let epoch = 0;
 	const close = () => {
 		epoch++;
-		channel?.close();
-		channel = undefined;
+		const previous = active;
+		active = undefined;
+		previous?.channel.close();
 	};
 	pi.on("session_shutdown", close);
 	pi.on("session_start", async (_event, ctx) => {
 		close();
 		const started = epoch;
+		// This public identifier rotates even when a reload reopens the same archive.
+		// It is independent of the private capability that authenticates the channel.
+		const instanceId = randomUUID();
 		try {
-			const next = await openTreeChannel(() => {
-				// Resolve the live manager once and observe identity, leaf and tree in the
-				// same synchronous operation. Even byte-identical forks have different IDs.
+			const channel = await openTreeChannel(() => {
+				if (active?.instanceId !== instanceId) throw new Error("Worker tree binding is no longer active.");
+				// Resolve identity, leaf and tree in the same synchronous observation.
 				const session = ctx.sessionManager;
-				return { sessionId: session.getSessionId(), leafId: session.getLeafId(), tree: session.getTree() };
+				return { instanceId, sessionId: session.getSessionId(), leafId: session.getLeafId(), tree: session.getTree() };
 			});
-			if (started !== epoch) { next.close(); return; }
-			channel = next;
+			if (started !== epoch) { channel.close(); return; }
+			active = { instanceId, channel };
 			ctx.ui.notify(`${TREE_CHANNEL_PREFIX}${channel.port}:${channel.token}`, "info");
 		} catch {
-			// A worker without this channel can still do ordinary work. A read fails
-			// closed; there is deliberately no prompt or unproven native-tree fallback.
+			// Without the channel there is no attested instance and no navigation.
 			if (started === epoch) close();
 		}
 	});
+	return () => active?.instanceId;
 }
 
 export function fetchVerifiedTree(client: Pick<RelayRpcClient, "getVerifiedTree">, signal?: AbortSignal): Promise<VerifiedTree> {

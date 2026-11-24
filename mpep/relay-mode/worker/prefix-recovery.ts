@@ -5,6 +5,10 @@ import { copyBytes, fsyncDirectoryBestEffort } from "../storage-fs.ts";
 
 const RECORD = "intent.json";
 const STAGED_PREFIX = "prefix";
+const COPY_OWNER = "owner.json";
+const UUID = "[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}";
+const COPY_UUID = new RegExp(`^${UUID}$`);
+const RECOVERED_FILE = new RegExp(`^recovered-${UUID}\\.jsonl$`);
 const SHA256 = /^[a-f0-9]{64}$/;
 
 interface PrefixRecovery {
@@ -20,6 +24,44 @@ function stat(file: string): fs.Stats | undefined {
 	try { return fs.lstatSync(file); } catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 		throw error;
+	}
+}
+
+function copyPrefix(id: string): string {
+	return `.prefix-copy-${createHash("sha256").update(id).digest("hex")}-`;
+}
+
+/** Remove only this session's unpublished private staging files under the slot lease. */
+export function recoverUnpublishedPrefixes(dir: string, id: string, source: string): void {
+	const prefix = copyPrefix(id);
+	const base = path.basename(source);
+	let sourceDigest: string | undefined;
+	for (const name of fs.readdirSync(dir)) {
+		if (!name.startsWith(prefix) || !COPY_UUID.test(name.slice(prefix.length))) continue;
+		const stage = path.join(dir, name);
+		if (!stat(stage)?.isDirectory()) continue;
+		const entries = fs.readdirSync(stage);
+		if (!entries.includes(COPY_OWNER) || entries.some(entry => {
+			if (entry !== COPY_OWNER && entry !== STAGED_PREFIX && entry !== RECORD) return true;
+			const info = stat(path.join(stage, entry));
+			return !info?.isFile() || info.nlink !== 1;
+		})) continue;
+		let owner: { id?: unknown; source?: unknown; sourceDigest?: unknown } | null;
+		try { owner = JSON.parse(fs.readFileSync(path.join(stage, COPY_OWNER), "utf8")); }
+		catch (error) {
+			if (!(error instanceof SyntaxError)) throw error;
+			continue; // A missing or torn record cannot prove ownership.
+		}
+		// The namespace is only a filter. Even the same ID can have a different source.
+		if (owner?.id !== id || owner.source !== base ||
+			typeof owner.sourceDigest !== "string" || !SHA256.test(owner.sourceDigest)) continue;
+		sourceDigest ??= digests(source, 0).full;
+		if (sourceDigest !== owner.sourceDigest) continue;
+		for (const entry of [STAGED_PREFIX, RECORD, COPY_OWNER]) {
+			if (entries.includes(entry)) fs.unlinkSync(path.join(stage, entry));
+		}
+		fs.rmdirSync(stage);
+		if (!fsyncDirectoryBestEffort(dir)) throw new Error("Could not sync unpublished prefix cleanup.");
 	}
 }
 
@@ -59,8 +101,9 @@ function readTransaction(dir: string, source: string, id: string): PrefixRecover
 	if (!recordInfo?.isFile() || recordInfo.nlink !== 1) throw new Error("Unverified worker prefix recovery transaction.");
 	const record: PrefixRecovery = JSON.parse(fs.readFileSync(file, "utf8"));
 	if (record?.source !== source || record.id !== id || typeof record.target !== "string" ||
-		!/^recovered-[a-f0-9-]{36}\.jsonl$/.test(record.target) ||
-		!SHA256.test(record.sourceDigest) || !SHA256.test(record.prefixDigest) ||
+		!RECOVERED_FILE.test(record.target) ||
+		typeof record.sourceDigest !== "string" || !SHA256.test(record.sourceDigest) ||
+		typeof record.prefixDigest !== "string" || !SHA256.test(record.prefixDigest) ||
 		!Number.isSafeInteger(record.prefixBytes) || record.prefixBytes < 1) {
 		throw new Error("Invalid worker prefix recovery transaction.");
 	}
@@ -77,7 +120,10 @@ export function linkedPrefixSource(dir: string, id: string, files: string[]): st
 	for (const [source, target] of [files, [...files].reverse()]) {
 		const record = readTransaction(dir, path.basename(source), id);
 		if (!record || record.target !== path.basename(target)) continue;
-		if (digests(source, record.prefixBytes).full !== record.sourceDigest) throw new Error(`Recovered prefix source changed: ${source}`);
+		const bytes = digests(source, record.prefixBytes);
+		if (bytes.full !== record.sourceDigest || bytes.prefix !== record.prefixDigest) {
+			throw new Error(`Recovered prefix source changed: ${source}`);
+		}
 		verifyTarget(target, record);
 		return source;
 	}
@@ -99,23 +145,25 @@ export function recoverPrefix(dir: string, source: string, id: string, length: n
 			id, source: base, target: `recovered-${randomUUID()}.jsonl`,
 			sourceDigest: expected.full, prefixDigest: expected.prefix, prefixBytes: length,
 		};
-		const stage = fs.mkdtempSync(path.join(dir, ".prefix-copy-"));
-		try {
-			const input = fs.openSync(source, "r");
-			try {
-				const output = fs.openSync(path.join(stage, STAGED_PREFIX), "wx", 0o600);
-				try {
-					copyBytes(input, output, 0, length);
-					fs.fsyncSync(output);
-				} finally { fs.closeSync(output); }
-			} finally { fs.closeSync(input); }
-			verifyTarget(path.join(stage, STAGED_PREFIX), record);
-			fs.writeFileSync(path.join(stage, RECORD), JSON.stringify(record), { flag: "wx", flush: true });
-			if (!fsyncDirectoryBestEffort(stage)) throw new Error("Could not sync the worker prefix recovery transaction.");
-			fs.renameSync(stage, transaction);
-		} finally {
-			fs.rmSync(stage, { recursive: true, force: true });
+		const stage = path.join(dir, `${copyPrefix(id)}${randomUUID()}`);
+		fs.mkdirSync(stage, { mode: 0o700 });
+		// Keep interrupted staging recognizable for the next exclusive recovery pass.
+		fs.writeFileSync(path.join(stage, COPY_OWNER), JSON.stringify({ id, source: base, sourceDigest: expected.full }), { flag: "wx", flush: true });
+		if (!fsyncDirectoryBestEffort(stage) || !fsyncDirectoryBestEffort(dir)) {
+			throw new Error("Could not sync unpublished prefix ownership.");
 		}
+		const input = fs.openSync(source, "r");
+		try {
+			const output = fs.openSync(path.join(stage, STAGED_PREFIX), "wx", 0o600);
+			try {
+				copyBytes(input, output, 0, length);
+				fs.fsyncSync(output);
+			} finally { fs.closeSync(output); }
+		} finally { fs.closeSync(input); }
+		verifyTarget(path.join(stage, STAGED_PREFIX), record);
+		fs.writeFileSync(path.join(stage, RECORD), JSON.stringify(record), { flag: "wx", flush: true });
+		if (!fsyncDirectoryBestEffort(stage)) throw new Error("Could not sync the worker prefix recovery transaction.");
+		fs.renameSync(stage, transaction);
 	}
 	// The receipt must be durable before the top-level copy can become visible.
 	if (!fsyncDirectoryBestEffort(dir)) throw new Error("Could not sync the worker prefix recovery receipt.");

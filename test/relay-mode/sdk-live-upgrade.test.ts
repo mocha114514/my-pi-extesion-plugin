@@ -1,45 +1,59 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
-import { fileURLToPath } from "node:url";
+import test, { type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ExtensionFactory, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { setRelayPiEntryForTest } from "../../mpep/relay-mode/rpc-client.ts";
 
-const baseline = "5477dec6ce39a38ca530412891598b3ab8e9bb36";
 const root = new URL("../../", import.meta.url);
 const relay = new URL("mpep/relay-mode/", root);
-const tag = `?upgrade-from=${baseline}`;
 
-/** Load the actual previous implementation into a separate ESM identity, without
- * checking out, modifying, or copying any part of the developer's worktree. Both
- * generations share the real Pi SDK and the same process-wide ownership slots.
+/** Load the historical code straight from Git under separate ESM identities.
+ * Both generations share the real Pi SDK and process-wide ownership slots.
  */
-async function loadBaseline(): Promise<ExtensionFactory> {
+async function loadBaseline(baseline: string, dir: string): Promise<ExtensionFactory> {
+	const tag = `?upgrade-from=${baseline}`;
+	const readSource = (url: string) => execFileSync("git", ["show", `${baseline}:${url.slice(root.href.length)}`], {
+		cwd: fileURLToPath(root), encoding: "utf8", windowsHide: true,
+	});
+	const relocated = new Map<string, string>();
+	if (baseline === "3608556") {
+		// These supervisors open/spawn their helpers by file path, not ESM import.
+		// Relocate their module URLs next to the matching historical helper files.
+		for (const name of ["process-windows-job.cs", "process-posix-guardian.mjs", "process-posix-table.mjs"]) {
+			writeFileSync(join(dir, name), readSource(new URL(name, relay).href));
+		}
+		for (const name of ["process-windows.ts", "process-posix.ts"]) {
+			relocated.set(new URL(name, relay).href, pathToFileURL(join(dir, name)).href);
+		}
+	}
+	const original = new Map([...relocated].map(([source, target]) => [target, source]));
 	const hooks = registerHooks({
 		resolve(specifier, context, next) {
-			const found = next(specifier, context);
-			if (context.parentURL?.endsWith(tag) && found.url.startsWith(relay.href) && !found.url.includes("?")) {
-				return { ...found, url: found.url + tag };
+			const parent = context.parentURL?.endsWith(tag) ? context.parentURL.slice(0, -tag.length) : undefined;
+			const found = next(specifier, parent ? { ...context, parentURL: original.get(parent) ?? parent } : context);
+			if (parent && found.url.startsWith(relay.href) && !found.url.includes("?")) {
+				return { ...found, url: (relocated.get(found.url) ?? found.url) + tag };
 			}
 			return found;
 		},
 		load(url, context, next) {
-			if (!url.startsWith(relay.href) || !url.endsWith(tag)) return next(url, context);
-			const relative = url.slice(root.href.length, -tag.length);
-			const source = execFileSync("git", ["show", `${baseline}:${relative}`], {
-				cwd: fileURLToPath(root), encoding: "utf8", windowsHide: true,
-			});
-			return { shortCircuit: true, format: "module-typescript", source };
+			if (!url.endsWith(tag)) return next(url, context);
+			const target = url.slice(0, -tag.length);
+			const source = readSource(original.get(target) ?? target);
+			return { shortCircuit: true, format: target.endsWith(".mjs") ? "module" : "module-typescript", source };
 		},
 	});
 	try { return (await import(new URL(`index.ts${tag}`, relay).href)).default; }
 	finally { hooks.deregister(); }
 }
 
-test("Pi SDK reload takes over live archived slots from the actual 5477dec plugin", { timeout: 90_000 }, async (t) => {
+async function verifySdkUpgrade(baseline: string, t: TestContext): Promise<void> {
 	try {
 		execFileSync("git", ["cat-file", "-e", `${baseline}:mpep/relay-mode/index.ts`], {
 			cwd: fileURLToPath(root), stdio: "ignore", windowsHide: true,
@@ -57,11 +71,31 @@ test("Pi SDK reload takes over live archived slots from the actual 5477dec plugi
 	process.env.PI_CODING_AGENT_DIR = dir;
 	process.env.PI_OFFLINE = "1";
 	delete process.env.MPEP_RELAY_WORKER;
-	process.argv = [process.execPath, fileURLToPath(new URL("./fixtures/rpc-worker.mjs", import.meta.url))];
+	const fixture = new URL("./fixtures/rpc-worker.mjs", import.meta.url);
+	const entry = join(dir, "worker-with-instance-tree.mjs");
+	const restorePiEntry = setRelayPiEntryForTest(entry);
+	process.argv = [process.execPath, fileURLToPath(fixture)]; // The predecessor uses argv, not the override.
+	// Only a current manager launches this fixture, which uses the real current
+	// tree transport. A replacement PID alone would not prove a protocol upgrade.
+	writeFileSync(entry, `
+import { readFileSync } from "node:fs";
+import { openTreeChannel, TREE_CHANNEL_PREFIX } from ${JSON.stringify(new URL("worker/tree-protocol.ts", relay).href)};
+const args = process.argv.slice(2);
+const arg = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
+const archive = arg("--session");
+const sessionId = archive ? JSON.parse(readFileSync(archive, "utf8").split("\\n")[0]).id : arg("--session-id");
+const instanceId = "fixture-instance-" + process.pid;
+const { port, token } = await openTreeChannel(() => ({ sessionId, instanceId, leafId: null, tree: [] }));
+console.log(JSON.stringify({ type: "extension_ui_request", id: "tree", method: "notify",
+	message: TREE_CHANNEL_PREFIX + port + ":" + token }));
+await import(${JSON.stringify(fixture.href)});
+`);
 	let close: (() => Promise<void>) | undefined;
+	const { getSharedLifecycle } = await import("../../mpep/relay-mode/foreground-lifecycle.ts");
+	const shared = getSharedLifecycle();
 	try {
 		const { createAgentSession, DefaultResourceLoader, SessionManager } = await import("@earendil-works/pi-coding-agent");
-		let install = await loadBaseline();
+		let install = await loadBaseline(baseline, dir);
 		const loader = new DefaultResourceLoader({
 			cwd: dir, agentDir: dir, noExtensions: true, noSkills: true, noPromptTemplates: true,
 			noThemes: true, noContextFiles: true, extensionFactories: [pi => install(pi)],
@@ -99,41 +133,102 @@ test("Pi SDK reload takes over live archived slots from the actual 5477dec plugi
 		const before = await Promise.all([slot("w1"), slot("w2")]);
 		assert.notEqual(before[0].sessionId, before[1].sessionId);
 		const oldRunner = session.extensionRunner;
+		const oldFleet = shared.fleet;
+		assert.ok(oldFleet);
+		const oldWorker = oldFleet.roster.getWorker("w2");
+		assert.equal(typeof oldFleet.listUnread, "undefined");
+		if (baseline === "3608556") {
+			assert.equal(typeof oldFleet.restore, "function", "the direct predecessor already supports fleet restoration");
+			assert.equal(typeof oldWorker.rebindRuntime, "function", "rebinding also predates tree instance provenance");
+		}
 		install = (await import("../../mpep/relay-mode/index.ts")).default;
 		await session.reload();
 		assert.notEqual(session.extensionRunner, oldRunner, "the host really replaced the extension runner");
 		assert.deepEqual(loader.getExtensions().errors, []);
 		assert.deepEqual(errors, []);
 		const after = await Promise.all([slot("w1"), slot("w2")]);
-		assert.deepEqual(after.map(slot => slot.sessionId), before.map(slot => slot.sessionId));
-		// A compatibility handoff may preserve a writer or replace it after a
-		// confirmed stop. It must not lose its transcript or leave two writers.
-		for (const [i, prior] of before.entries()) {
-			if (after[i].writer !== prior.writer) assert.throws(() => process.kill(Number(prior.writer), 0), { code: "ESRCH" });
-		}
+		assert.deepEqual(after, before, "automatic SDK takeover must leave both live writers and archives in place");
+		assert.equal(shared.fleet, oldFleet);
+		assert.equal(oldFleet.roster.getWorker("w2"), oldWorker);
 		assert.match(await call("relay_worker", { action: "list" }), /w2/);
 		await assert.rejects(call("relay_status", { workerId: "w2", view: "tree" }), /previous relay runtime.*tree provenance/i);
 		await assert.rejects(call("relay_worker", { workerId: "w2", action: "release" }), /cannot prove managed release/i);
 		assert.deepEqual(await slot("w2"), after[1], "unsupported proofs do not disturb the old writer");
+		const unreadMarker = "baseline-unread-after-upgrade";
+		await call("relay_send", { workerId: "w2", message: unreadMarker });
+		let unread = "";
+		for (let attempt = 0; attempt < 50 && !unread.includes(unreadMarker); attempt++) {
+			await delay(50);
+			unread = await call("relay_status", { workerId: "w2", view: "unread" });
+		}
+		assert.equal(unread.split(unreadMarker).length, 2, "an adopted live writer records its fresh event once");
 		await call("relay_control", { workerId: "w2", action: "restart" });
 		const upgraded = await slot("w2");
 		assert.equal(upgraded.sessionId, before[1].sessionId, "explicit upgrade reopens the original archive");
 		assert.notEqual(upgraded.writer, after[1].writer);
 		assert.throws(() => process.kill(Number(after[1].writer), 0), { code: "ESRCH" });
+		assert.notEqual(oldFleet.roster.getWorker("w2"), oldWorker, "recovery replaces the manager and its old RPC client");
+		const tree = await call("relay_status", { workerId: "w2", view: "tree" });
+		assert.ok(tree.includes(`Session ID: ${upgraded.sessionId}`), tree);
+		assert.match(tree, new RegExp(`Instance ID: fixture-instance-${upgraded.writer}\\b`));
 		assert.deepEqual(await slot("w1"), after[0], "upgrading one slot never replaces its peer");
 		await call("relay_worker", { workerId: "w2", action: "release" });
 		await call("relay_worker", { workerId: "w2", action: "wake" });
 		assert.equal((await slot("w2")).sessionId, upgraded.sessionId);
+
+		const peerLoader = new DefaultResourceLoader({
+			cwd: dir, agentDir: dir, noExtensions: true, noSkills: true, noPromptTemplates: true,
+			noThemes: true, noContextFiles: true, extensionFactories: [pi => install(pi)],
+		});
+		await peerLoader.reload();
+		const peerManager = SessionManager.inMemory(dir);
+		peerManager.appendCustomEntry("mpep-relay-mode-state", { enabled: false });
+		const { session: peer } = await createAgentSession({ cwd: dir, agentDir: dir, resourceLoader: peerLoader, sessionManager: peerManager });
+		const uiContext = { setWidget() {}, notify(message: string) { notices.push(message); } } as unknown as ExtensionUIContext;
+		try {
+			await peer.bindExtensions({ mode: "print", uiContext });
+			await peer.bindExtensions({ mode: "tui", uiContext });
+			assert.equal(shared.owner?.sessionManager, sessionManager, "neither binding can displace the live SDK owner");
+			const originalFleet = shared.fleet;
+			assert.ok(originalFleet);
+			await session.bindExtensions({ mode: "print" });
+			assert.equal(shared.owner, undefined, "a headless rebind surrenders this runner's own claim");
+			assert.equal(shared.fleet, undefined, "a headless rebind retires the running fleet");
+			await Promise.all(shared.retiringFleets.values());
+			await session.bindExtensions({ mode: "tui", uiContext });
+			assert.equal(shared.owner?.sessionManager, sessionManager);
+			assert.notEqual(shared.fleet, originalFleet);
+			assert.equal((await slot("w1")).sessionId, before[0].sessionId);
+
+			session.dispose(); // No session_shutdown event and no third-party claim to trigger cleanup.
+			close = undefined;
+			for (let attempt = 0; attempt < 60 && shared.owner; attempt++) await delay(50);
+			assert.equal(shared.owner, undefined, "an SDK dispose retires the foreground even without a subsequent claim");
+			assert.equal(shared.fleet, undefined);
+			await peer.bindExtensions({ mode: "tui", uiContext });
+			assert.equal(shared.owner?.sessionManager, peerManager);
+		} finally {
+			try { await peer.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); }
+			finally { peer.dispose(); }
+		}
 	} finally {
-		try { await close?.(); }
-		finally {
+		try {
+			await close?.();
+			await Promise.all(shared.retiringFleets.values());
+		} finally {
 			clearInterval(keepAlive);
+			restorePiEntry();
 			process.argv = savedArgv;
 			for (const [key, value] of [["PI_CODING_AGENT_DIR", agentDir], ["PI_OFFLINE", offline], ["MPEP_RELAY_WORKER", workerRole]] as const) {
 				if (value === undefined) delete process.env[key];
 				else process.env[key] = value;
 			}
-			rmSync(dir, { recursive: true, force: true });
+			rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 		}
 	}
-});
+}
+
+for (const baseline of ["5477dec", "3608556"]) {
+	test(`Pi SDK reload takes over live archived slots from the actual ${baseline} plugin`, { timeout: 90_000 },
+		t => verifySdkUpgrade(baseline, t));
+}

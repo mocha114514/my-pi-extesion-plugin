@@ -1,20 +1,82 @@
 import assert from "node:assert/strict";
+import { setRelayPiEntryForTest } from "../../mpep/relay-mode/rpc-client.ts";
 import { randomUUID } from "node:crypto";
-import * as fs from "node:fs";
+import fsMutable, * as fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type { RelayConfig } from "../../mpep/relay-mode/config.ts";
 import { RelayRosterStore } from "../../mpep/relay-mode/roster-store.ts";
 import { RelayRoster } from "../../mpep/relay-mode/roster.ts";
 import type { RelayRpcClient } from "../../mpep/relay-mode/rpc-client.ts";
 import { registerRelayTools } from "../../mpep/relay-mode/tools.ts";
 import { RelayLifecycleLock } from "../../mpep/relay-mode/worker/locks.ts";
-import { RELEASE_IDENTITY_FENCE } from "../../mpep/relay-mode/worker/release-guard.ts";
+import {
+	isReservedReleaseCommand, registerWorkerReleaseGuard, RELEASE_CAPABILITY, RELEASE_COMMAND,
+	RELEASE_IDENTITY_FENCE, releaseIdentityUnresolved, setReleaseIdentityUnresolved,
+} from "../../mpep/relay-mode/worker/release-guard.ts";
+import type { WorkerActivity } from "../../mpep/relay-mode/worker/manager-activity.ts";
 import { RelayWorkerManager } from "../../mpep/relay-mode/worker/manager.ts";
 import { META_FILE, WORKER_LEASE_DIR } from "../../mpep/relay-mode/worker/types.ts";
+
+test("legacy v1 release requests are handled with a matching refusal only", async () => {
+	type Command = Parameters<ExtensionAPI["registerCommand"]>[1];
+	const commands = new Map<string, Command>();
+	const pi = {
+		on() {},
+		registerCommand(name: string, command: Command) { commands.set(name, command); },
+	} as unknown as ExtensionAPI;
+	registerWorkerReleaseGuard(pi, {
+		pendingNextTurn: () => assert.fail("legacy release must not probe the worker"),
+		ownsMcpChild: () => assert.fail("legacy release must not probe children"),
+	});
+	const oldCommand = "mpep-relay-release-idle";
+	const nonce = randomUUID();
+	const args = Buffer.from(JSON.stringify({
+		nonce, sessionId: "old", sessionFile: path.join(tmpdir(), "old.jsonl"), empty: true,
+	})).toString("base64url");
+	const notices: string[] = [];
+	const ctx = {
+		get sessionManager() { return assert.fail("legacy release must not touch the session"); },
+		ui: { notify(message: string) { notices.push(message); } },
+		shutdown() { assert.fail("legacy release must not shut down"); },
+	} as unknown as ExtensionCommandContext;
+	assert.notEqual(RELEASE_COMMAND, oldCommand);
+	assert.equal(commands.get(RELEASE_COMMAND)?.description, RELEASE_CAPABILITY);
+	assert.notEqual(commands.get(oldCommand)?.description, RELEASE_CAPABILITY);
+	assert.equal(isReservedReleaseCommand(`/${oldCommand}`), true);
+	assert.equal(isReservedReleaseCommand(`/${RELEASE_COMMAND}`), true);
+	// A normal handler return is what Pi ACKs as a handled RPC prompt.
+	assert.equal(await commands.get(oldCommand)!.handler(args, ctx), undefined);
+	assert.deepEqual(notices, [`mpep-relay-release:v1:${nonce}:unverified`]);
+});
+
+test("clearing the release identity fence syncs the slot, including a retry after unlink", t => {
+	const dir = fs.mkdtempSync(path.join(tmpdir(), "mpep-release-fence-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	setReleaseIdentityUnresolved(dir, true);
+	assert.equal(releaseIdentityUnresolved(dir), true);
+	if (process.platform !== "win32") {
+		const sync = t.mock.method(fsMutable, "fsyncSync", () => {
+			throw Object.assign(new Error("sync failed"), { code: "EIO" });
+		});
+		syncBuiltinESMExports();
+		try {
+			assert.throws(() => setReleaseIdentityUnresolved(dir, false), /durably clear/);
+			assert.equal(releaseIdentityUnresolved(dir), false);
+			assert.throws(() => setReleaseIdentityUnresolved(dir, false), /durably clear/);
+			assert.equal(sync.mock.callCount(), 2);
+		} finally {
+			sync.mock.restore();
+			syncBuiltinESMExports();
+		}
+	}
+	setReleaseIdentityUnresolved(dir, false);
+	assert.equal(releaseIdentityUnresolved(dir), false);
+});
 
 // Simulate Pi's transport and command context, but run the actual release guard
 // in its own process so the child-process check sees real OS processes.
@@ -22,7 +84,8 @@ const guard = new URL("../../mpep/relay-mode/worker/release-guard.ts", import.me
 const childProbe = new URL("../../mpep/relay-mode/worker/release-children.ts", import.meta.url).href;
 const worker = `
 import { spawn } from "node:child_process";
-import * as fs from "node:fs";
+import fsMutable, * as fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as path from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
@@ -46,6 +109,14 @@ if (saved && !entries.length && !fs.existsSync(path.join(dir, "no-entries"))) {
 const inside = name => path.join(dir, name);
 const has = name => fs.existsSync(inside(name));
 const put = (name, value = "") => fs.writeFileSync(inside(name), value);
+const unlink = fs.unlinkSync;
+fsMutable.unlinkSync = target => {
+	if (has("hold-checkpoint-link") && /^\\.release-.*\\.tmp$/.test(path.basename(String(target)))) {
+		throw Object.assign(new Error("failed to remove staging link"), { code: "EIO" });
+	}
+	return unlink(target);
+};
+syncBuiltinESMExports();
 const send = (msg, callback) => process.stdout.write(JSON.stringify(msg) + "\\n", callback);
 let seq = 0;
 let child;
@@ -98,6 +169,12 @@ createInterface({ input: process.stdin }).on("line", async line => {
 		entries = defaults;
 		return reply({ disposition: "handled" });
 	}
+	if (req.type === "prompt" && req.message === "/fixture-log-tip") {
+		const tip = { type: "custom", id: "tip", parentId: entries.at(-1).id };
+		entries = [...entries, tip];
+		fs.appendFileSync(file, JSON.stringify(tip) + "\\n");
+		return reply({ disposition: "handled" });
+	}
 	if (req.type === "prompt" && req.message === "/fixture-stop-resident") {
 		const prior = child;
 		child = undefined;
@@ -147,6 +224,7 @@ function fixture(t: TestContext) {
 	const entry = path.join(root, "worker.mjs");
 	fs.writeFileSync(entry, worker);
 	process.argv = [process.execPath, entry];
+	t.after(setRelayPiEntryForTest(entry));
 	process.env.PI_CODING_AGENT_DIR = path.join(root, "agent");
 	const mainSessionFile = path.join(root, "main.jsonl");
 	const store = RelayRosterStore.open("release-safety", root, { cwd: root, mainSessionFile });
@@ -252,6 +330,31 @@ test("worker checks late pending work and a live resident child before publishin
 	await resumed.releaseIdle();
 });
 
+test("release keeps Pi running if the active chain is broken or a lazy checkpoint is still hardlinked", async t => {
+	const f = fixture(t);
+	const manager = f.make(f.store.allocate());
+	await manager.startReady();
+	const saved = manager.getSnapshot().sessionId + ".jsonl";
+	await manager.sendInstruction("/fixture-log-tip", "prompt");
+	const complete = read(manager, saved);
+	const rows = complete.trimEnd().split("\n");
+	assert.equal(rows.length, 4);
+	f.mark(manager, saved, [rows[0], rows[1], rows[3]].join("\n") + "\n");
+	await assert.rejects(manager.releaseIdle(), /active session leaf would not be restored/);
+	assert.equal(manager.hasLiveProcess(), true);
+	f.mark(manager, saved, complete);
+
+	const lazy = randomUUID();
+	await manager.sendInstruction(`/fixture-lazy ${lazy}`, "prompt");
+	f.mark(manager, "hold-checkpoint-link");
+	await assert.rejects(manager.releaseIdle(), /could not save a checkpoint/);
+	assert.equal(manager.hasLiveProcess(), true);
+	assert.equal(exists(manager, lazy + ".jsonl"), false);
+	assert.equal(exists(manager, "stdin-eof"), false);
+	f.clear(manager, "hold-checkpoint-link");
+	await manager.releaseIdle();
+});
+
 test("release accepts null when both lazy and saved sessions really have no leaf", async t => {
 	const f = fixture(t);
 	const worker = f.make(f.store.allocate());
@@ -343,14 +446,15 @@ test("release drains in-progress stats without launching another background requ
 	await manager.startReady();
 	const internal = manager as unknown as {
 		client: RelayRpcClient;
-		activity: { pendingStatsHydration: boolean; schedulePendingStatsHydration(client: RelayRpcClient, delayMs: number): boolean };
+		activity: Pick<WorkerActivity, "pendingStatsHydration" | "schedulePendingStatsHydration">;
 		refreshStateFromRpc(client: RelayRpcClient): Promise<void>;
 	};
 	f.mark(manager, "slow-stats");
 	const refresh = internal.refreshStateFromRpc(internal.client);
 	await eventually(() => exists(manager, "stats-start"));
 	internal.activity.pendingStatsHydration = true;
-	assert.equal(internal.activity.schedulePendingStatsHydration(internal.client, 20), true);
+	internal.activity.schedulePendingStatsHydration(internal.client);
+	assert.ok(Reflect.get(internal.activity, "statsHydrationTimer"), "release must drain with a retry pending");
 	await manager.releaseIdle();
 	await refresh;
 	assert.equal(exists(manager, "stats-end"), true);
@@ -408,6 +512,46 @@ test("uncertain shutdown counts toward capacity but is not a healthy peer, and a
 	assert.match(worker.getSnapshot().lastError ?? "", /exited unexpectedly \(code 7\)/);
 	assert.equal(new RelayLifecycleLock(file(worker, WORKER_LEASE_DIR)).activePid(), process.pid);
 	assert.equal((await roster.manage("list")).aliveCount, 5);
+});
+
+test("an idle or cold-start worker with an archive fence reports manual recovery instead of restart", async t => {
+	const f = fixture(t);
+	const idleId = f.store.allocate();
+	const coldId = f.store.allocate();
+	const cold = f.make(coldId);
+	setReleaseIdentityUnresolved(cold.dir, true);
+	const roster = new RelayRoster(f.store, id => id === coldId ? cold : f.make(id), () => {});
+	await roster.restore([idleId]);
+	const idle = roster.getWorker(idleId);
+	assert.equal(idle.getSnapshot().archiveRecoveryBlocked, undefined);
+	setReleaseIdentityUnresolved(idle.dir, true);
+	assert.equal(idle.getSnapshot().status, "idle");
+	assert.equal(idle.getSnapshot().archiveRecoveryBlocked, true);
+
+	await assert.rejects(roster.manage("wake", coldId), /refusing to reopen an unverified archive/);
+	const failed = roster.row(coldId);
+	assert.equal(failed.state, "crashed");
+	assert.equal(failed.snapshot?.archiveRecoveryBlocked, true);
+	assert.equal(failed.snapshot?.physicalAlive, false);
+
+	const tools = new Map<string, { execute: (...args: unknown[]) => Promise<{ content: Array<{ text: string }> }> }>();
+	const capture: Pick<ExtensionAPI, "registerTool"> = {
+		registerTool(tool) { tools.set(tool.name, tool as never); },
+	};
+	registerRelayTools(capture as ExtensionAPI, {
+		isActive: () => true,
+		getRow: (_ctx, id) => roster.row(id),
+		useWorker: (_ctx, id, op) => roster.useWorker(id, op),
+		recover: (_ctx, id, action, signal) => roster.recover(id, action, signal),
+		manage: (_ctx, action, id) => roster.manage(action, id),
+	});
+	for (const workerId of [idleId, coldId]) {
+		const summary = await tools.get("relay_status")!.execute("call", { workerId, view: "summary" }, undefined, undefined, {});
+		const text = summary.content[0]!.text;
+		assert.match(text, /Archive recovery is blocked\. Preserve the archive for recovery/);
+		assert.match(text, /action: "reset".*only if the user explicitly authorizes discarding worker history/);
+		assert.doesNotMatch(text, /action: "restart"/);
+	}
 });
 
 test("release refuses malformed archive bytes and leaves the original untouched", async t => {

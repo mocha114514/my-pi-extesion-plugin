@@ -10,6 +10,7 @@ import test, { type TestContext } from "node:test";
 import { legacyWorkerDir, mainSessionDir, rosterLockDir, sessionsDir, workerDir } from "../../mpep/relay-mode/paths.ts";
 import { RelayRosterStore } from "../../mpep/relay-mode/roster-store.ts";
 import { RelayLifecycleLock, WorkerDirectoryLock } from "../../mpep/relay-mode/worker/locks.ts";
+import { WORKER_LEASE_DIR } from "../../mpep/relay-mode/worker/types.ts";
 import {
 	cleanupPreservedEphemeralWorkerDir,
 	recordEphemeralRosterCleanupOnExit,
@@ -215,6 +216,24 @@ test("cleanup preserves a legacy persistent worker even under an ephemeral key",
 	assert.equal(fs.readFileSync(history, "utf8"), "history");
 });
 
+test("cleanup leaves malformed or persistent worker metadata in place", (t) => {
+	const f = fixture(t);
+	const entries = [
+		["ephemeral-malformed-legacy", (key: string) => legacyWorkerDir(key, f.cwd), "{broken"],
+		["ephemeral-malformed-slot", (key: string) => workerDir(key, "w1", f.cwd), '{"mainSessionFile":42}'],
+		["ephemeral-persistent-slot", (key: string) => workerDir(key, "w1", f.cwd), '{"mainSessionFile":" "}'],
+	] as const;
+	for (const [key, location, contents] of entries) {
+		const dir = location(key);
+		const history = writeHistory(dir);
+		const meta = path.join(dir, "meta.json");
+		fs.writeFileSync(meta, contents);
+		assert.equal(cleanupPreservedEphemeralWorkerDir(key, f.cwd), false);
+		assert.equal(fs.readFileSync(meta, "utf8"), contents);
+		assert.equal(fs.readFileSync(history, "utf8"), "history");
+	}
+});
+
 test("cleanup does not follow a substituted sessions directory outside the cache", (t) => {
 	const f = fixture(t);
 	const key = "ephemeral-outside";
@@ -340,6 +359,69 @@ test("a legacy epoch-only cleanup intent still retires its original physical roo
 	fs.writeFileSync(path.join(queue, `pending-${randomUUID()}`), JSON.stringify({ identity: `${dev}:${ino}:${birthtimeNs}`, epoch: 1 }));
 	recoverEphemeralRosterCleanup(f.cwd);
 	assert.equal(fs.existsSync(root), false);
+	assert.deepEqual(new RelayLifecycleLock(lease).generation(), { activity: null, activityEpoch: 0 });
+});
+
+test("an active slot writer does not advance the legacy cleanup epoch", (t) => {
+	const f = fixture(t);
+	const key = "ephemeral-v1-live-writer";
+	const root = mainSessionDir(key, f.cwd);
+	const lease = rosterLockDir(key, f.cwd);
+	const initial = f.open(key);
+	const slot = workerDir(key, initial.allocate(), f.cwd);
+	const history = writeHistory(slot);
+	assert.ok(initial.close());
+	const { dev, ino, birthtimeNs } = fs.lstatSync(root, { bigint: true });
+	const queue = path.join(sessionsDir(f.cwd), ".ephemeral-cleanup", key);
+	fs.mkdirSync(queue, { recursive: true });
+	const marker = path.join(queue, `pending-${randomUUID()}`);
+	const intent = { identity: `${dev}:${ino}:${birthtimeNs}`, epoch: 1 };
+	fs.writeFileSync(marker, JSON.stringify(intent));
+	// Simulate a surviving slot writer after the foreground lease was closed.
+	const writer = new RelayLifecycleLock(path.join(slot, WORKER_LEASE_DIR));
+	assert.ok(writer.acquireOwnership().ok);
+	try {
+		recoverEphemeralRosterCleanup(f.cwd);
+		assert.equal(fs.readFileSync(history, "utf8"), "history");
+		assert.deepEqual(JSON.parse(fs.readFileSync(marker, "utf8")), intent);
+		// The old reader can only compare the highest numeric directory.
+		assert.deepEqual(fs.readdirSync(lease).filter((name) => /^\d+$/.test(name)), ["1"]);
+	} finally {
+		assert.ok(writer.releaseOwnership());
+	}
+	recoverEphemeralRosterCleanup(f.cwd);
+	assert.equal(fs.existsSync(root), false);
+	assert.deepEqual(new RelayLifecycleLock(lease).generation(), { activity: null, activityEpoch: 0 });
+});
+
+test("a detached legacy epoch intent retires its lease using the exact old archive", (t) => {
+	const f = fixture(t);
+	const key = "ephemeral-v1-detached";
+	const root = mainSessionDir(key, f.cwd);
+	const lease = rosterLockDir(key, f.cwd);
+	const initial = f.open(key);
+	writeHistory(workerDir(key, initial.allocate(), f.cwd));
+	assert.ok(initial.close());
+	const queue = path.join(sessionsDir(f.cwd), ".ephemeral-cleanup", key);
+	fs.mkdirSync(queue, { recursive: true });
+	const archive = path.join(queue, `.retired-${randomUUID()}`);
+	const marker = path.join(queue, `pending-${randomUUID()}`);
+	const { dev, ino, birthtimeNs } = fs.lstatSync(root, { bigint: true });
+	fs.writeFileSync(marker, JSON.stringify({ identity: `${dev}:${ino}:${birthtimeNs}`, epoch: 1 }));
+	fs.renameSync(root, archive);
+	const invalidMeta = path.join(archive, "workers", "w1", "meta.json");
+	fs.writeFileSync(invalidMeta, "null");
+	recoverEphemeralRosterCleanup(f.cwd);
+	assert.ok(fs.existsSync(marker));
+	assert.ok(new RelayLifecycleLock(lease).generation().activity);
+	const preserved = fs.readdirSync(queue).find((name) => name.startsWith(".archive-") || name.startsWith(".retired-"));
+	assert.ok(preserved);
+	const archivedMeta = path.join(queue, preserved, "workers", "w1", "meta.json");
+	assert.equal(fs.readFileSync(archivedMeta, "utf8"), "null");
+	fs.writeFileSync(archivedMeta, "{}");
+	recoverEphemeralRosterCleanup(f.cwd);
+	assert.equal(fs.existsSync(path.join(queue, preserved)), false);
+	assert.equal(fs.existsSync(marker), false);
 	assert.deepEqual(new RelayLifecycleLock(lease).generation(), { activity: null, activityEpoch: 0 });
 });
 

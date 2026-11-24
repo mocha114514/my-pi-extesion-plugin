@@ -5,9 +5,94 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate as nextTick, setTimeout as delay } from "node:timers/promises";
 import { FleetSession } from "../../mpep/relay-mode/fleet-session.ts";
+import { getSharedLifecycle, pendingForegroundStop, retireFleet, type ForegroundOwner } from "../../mpep/relay-mode/foreground-lifecycle.ts";
 import { RelayRosterStore } from "../../mpep/relay-mode/roster-store.ts";
 import { workerDir } from "../../mpep/relay-mode/paths.ts";
-import type { RelayWorkerManager } from "../../mpep/relay-mode/worker/index.ts";
+import { RelayUnreadEvents } from "../../mpep/relay-mode/unread-events.ts";
+import type { RelayWorkerHooks, RelayWorkerManager } from "../../mpep/relay-mode/worker/index.ts";
+
+const foreground = (sessionId: string) => ({ sessionId, sessionManager: {} }) as ForegroundOwner;
+
+test("a same-foreground key change waits for lease release without blocking an unrelated roster", async () => {
+	const shared = getSharedLifecycle();
+	const owner = foreground("same-foreground");
+	const unrelated = foreground("unrelated");
+	let release!: () => void;
+	const stopped = new Promise<void>(resolve => { release = resolve; });
+	const fleet = {
+		key: "old-key", ephemeral: false, listUnread() {}, retire: () => [], waitForRelease: () => stopped,
+	} as unknown as FleetSession;
+	try {
+		await retireFleet(fleet, false, false, owner).disposal;
+		assert.equal(pendingForegroundStop(unrelated, new Set(["new-key"])), undefined);
+		const waiting = pendingForegroundStop(owner, new Set(["new-key"]));
+		assert.ok(waiting);
+		assert.ok(pendingForegroundStop(unrelated, new Set(["new-key", "old-key"])), "a known disk alias also fences migration");
+		let released = false;
+		void waiting.then(() => { released = true; });
+		await nextTick();
+		assert.equal(released, false);
+		release();
+		await waiting;
+		assert.equal(shared.retiringFleets.has("old-key"), false);
+		assert.equal(pendingForegroundStop(owner, new Set(["new-key"])), undefined);
+	} finally { release(); }
+});
+
+test("fresh worker wakeups are recorded under the lease before delivery, not when replayed", async (t) => {
+	let heldLease = true;
+	let writeError = false;
+	let hooks!: RelayWorkerHooks;
+	const actions: string[] = [];
+	const store = {
+		ids: () => ["w1", "w2"],
+		assertOpen: () => { if (!heldLease) throw new Error("lease lost"); },
+	} as unknown as RelayRosterStore;
+	t.mock.method(RelayRosterStore, "open", () => store);
+	t.mock.method(RelayUnreadEvents, "open", () => ({
+		record(id: string, message: string) {
+			if (writeError) throw new Error("write denied");
+			actions.push(`record ${id} ${message}`);
+		},
+		list(id: string) { actions.push(`list ${id}`); return []; },
+		consume(id: string, ids: readonly string[]) { actions.push(`consume ${id} ${ids.join(" ")}`); },
+	}));
+	const binding = {
+		make(_id: string, captured: RelayWorkerHooks) {
+			hooks = captured;
+			return {
+				startReady: async () => {}, hasLiveProcess: () => true,
+				getSnapshot: () => ({ alive: true, status: "idle" }),
+			} as unknown as RelayWorkerManager;
+		},
+		wake(message: string) { actions.push(`wake ${message}`); },
+		reportUnreadError(message: string) { actions.push(message); },
+		changed() {},
+	};
+	const fleet = FleetSession.open("unread-wakeup-routing", false, process.cwd(), { cwd: process.cwd() }, binding);
+	await fleet.restore(["w1"]);
+	fleet.commitBinding();
+	hooks.onWakeup("bound");
+	fleet.detach();
+	hooks.onWakeup("detached");
+	fleet.hold(["[Relay w1] already buffered"]);
+	fleet.bind(binding);
+	fleet.commitBinding();
+	assert.deepEqual(fleet.listUnread("w2"), [], "archived workers are in scope");
+	fleet.consumeUnread("w2", ["event-id"]);
+	writeError = true;
+	hooks.onWakeup("write failure");
+	heldLease = false;
+	hooks.onWakeup("lost ownership");
+	fleet.retire();
+	hooks.onWakeup("stale worker");
+	assert.deepEqual(actions, [
+		"record w1 bound", "wake [Relay w1] bound", "record w1 detached", "wake [Relay w1] detached",
+		"wake [Relay w1] already buffered", "list w2", "consume w2 event-id",
+		"Failed to save an unread relay event for w1: write denied", "wake [Relay w1] write failure",
+		"Failed to save an unread relay event for w1: lease lost", "wake [Relay w1] lost ownership",
+	]);
+});
 
 test("fleet stopped waits for child cleanup and its own roster lease tombstone", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "relay-fleet-release-"));
@@ -115,6 +200,20 @@ test("fleet restoration resumes pending targets on the matching binding without 
 		else process.env.PI_CODING_AGENT_DIR = previousDir;
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("a cold allocation failure before target selection does not park an empty roster", async (t) => {
+	const store = {
+		ids: () => [],
+		allocate: () => { throw new Error("default slot was not allocated"); },
+	} as unknown as RelayRosterStore;
+	t.mock.method(RelayRosterStore, "open", () => store);
+	const fleet = FleetSession.open("unselected-cold-target", false, process.cwd(), { cwd: process.cwd() }, {
+		make() { throw new Error("not reached"); }, wake() {}, changed() {},
+	});
+	await assert.rejects(fleet.restore(), /default slot was not allocated/);
+	assert.equal(fleet.handoffIds(), undefined);
+	fleet.retire();
 });
 
 test("a pending cold restore parks its real archive ID and a settled failure parks an empty roster", async () => {

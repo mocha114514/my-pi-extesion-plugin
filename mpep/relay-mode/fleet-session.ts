@@ -1,5 +1,6 @@
 import { RelayRoster } from "./roster.ts";
 import { RelayRosterStore } from "./roster-store.ts";
+import { RelayUnreadEvents } from "./unread-events.ts";
 import type { RelayWorkerHooks, RelayWorkerManager } from "./worker/index.ts";
 
 const RELOADING = "Relay roster is reloading; retry once the session is ready.";
@@ -9,6 +10,7 @@ interface FleetBinding {
 	make(id: string, hooks: RelayWorkerHooks): RelayWorkerManager;
 	refresh?(manager: RelayWorkerManager): void;
 	wake(message: string): void;
+	reportUnreadError?(message: string): void;
 	changed(): void;
 }
 
@@ -19,6 +21,8 @@ export class FleetSession {
 	private binding?: FleetBinding;
 	private bindingCommitted = false;
 	private readonly notices: string[] = [];
+	private unreadEvents?: RelayUnreadEvents;
+	private launchCwd: string;
 	private retired = false;
 	private resumeRestore?: () => void;
 	private missedBindings?: Set<string>;
@@ -34,28 +38,42 @@ export class FleetSession {
 		options: Parameters<typeof RelayRosterStore.open>[2], binding: FleetBinding): FleetSession {
 		const store = RelayRosterStore.open(key, launchCwd, options);
 		try {
-			return new FleetSession(key, ephemeral, store, binding);
+			return new FleetSession(key, ephemeral, launchCwd, store, binding);
 		} catch (error) {
 			store.close();
 			throw error;
 		}
 	}
 
-	/** 5477dec's fleet/roster layout is compatible, but their prototypes lack
-	 * the current restore and release methods. Preserve object identity: the
-	 * already-running RPC callbacks and any queued work close over those objects.
-	 * Never replace the worker or store prototypes (their internals changed). */
-	static adopt(fleet: FleetSession): FleetSession {
-		if (typeof fleet.restore === "function") return fleet;
-		fleet.detach(); // Cancel the predecessor's own abandonment timer.
+	/** Preserve the live objects: running RPC callbacks and queued mutations
+	 * close over their identities. Never replace the worker or store prototypes. */
+	static adopt(fleet: FleetSession, launchCwd: string): FleetSession {
+		if (typeof fleet.listUnread === "function") return fleet;
+		if (typeof fleet.restore !== "function") fleet.detach(); // Cancel the original abandonment timer.
 		Object.setPrototypeOf(fleet, FleetSession.prototype);
+		fleet.launchCwd = launchCwd;
+		// A predecessor can already have restore() while its managers still speak
+		// the old tree protocol. Keep their objects, but upgrade roster admission.
 		RelayRoster.adopt(fleet.roster, id => fleet.createManager(id));
+		fleet.importLegacyNotices(fleet.notices);
+		for (const manager of fleet.roster.managers()) {
+			const { workerId } = manager;
+			// After importing the old buffer, record new notifications at the source,
+			// not when the foreground replays or batches them.
+			const { hooks } = manager as unknown as { hooks?: RelayWorkerHooks };
+			if (!hooks) continue;
+			const wake = hooks.onWakeup;
+			hooks.onWakeup = message => {
+				if (fleet.recordUnread(workerId, manager, message)) wake.call(hooks, message);
+			};
+		}
 		return fleet;
 	}
 
-	private constructor(key: string, ephemeral: boolean, store: RelayRosterStore, binding: FleetBinding) {
+	private constructor(key: string, ephemeral: boolean, launchCwd: string, store: RelayRosterStore, binding: FleetBinding) {
 		this.key = key;
 		this.ephemeral = ephemeral;
+		this.launchCwd = launchCwd;
 		this.store = store;
 		this.stageBinding(binding);
 		this.roster = new RelayRoster(store, id => this.createManager(id), () => this.binding?.changed());
@@ -68,7 +86,7 @@ export class FleetSession {
 		}
 		const manager = this.binding.make(id, {
 			onWakeup: (message) => {
-				if (this.retired || !this.roster.owns(id, manager)) return;
+				if (!this.recordUnread(id, manager, message)) return;
 				const tagged = `[Relay ${id}] ${message}`;
 				if (this.binding) this.binding.wake(tagged);
 				else this.notices.push(tagged);
@@ -76,6 +94,54 @@ export class FleetSession {
 			onStateChange: () => this.binding?.changed(),
 		});
 		return manager;
+	}
+
+	private unreadStorage(): RelayUnreadEvents {
+		this.store.assertOpen();
+		return this.unreadEvents ??= RelayUnreadEvents.open(this.key, this.launchCwd);
+	}
+
+	private recordUnread(id: string, manager: RelayWorkerManager, message: string): boolean {
+		if (this.retired || !this.roster.owns(id, manager)) return false;
+		this.saveUnread(id, message);
+		return true;
+	}
+
+	/** Import only a known legacy buffer; keep the original notices for replay. */
+	importLegacyNotices(notices: readonly string[]): void {
+		if (!notices.length) return;
+		const ids = new Set(this.roster.rows().map(({ workerId }) => workerId));
+		for (const notice of notices) {
+			// Only the outer fleet tag determines the source. Payloads can contain
+			// further worker tags and newlines, neither of which starts a new event.
+			const match = /^\[Relay (w[1-9]\d*)\] ([\s\S]*)$/.exec(notice);
+			if (match && ids.has(match[1])) this.saveUnread(match[1], match[2]);
+		}
+	}
+
+	private saveUnread(id: string, message: string): void {
+		try {
+			this.unreadStorage().record(id, message);
+		} catch (error) {
+			const detail = `Failed to save an unread relay event for ${id}: ${error instanceof Error ? error.message : String(error)}`;
+			// There may be no live TUI binding during reload. Reporting failures
+			// must not block the original notification even if the UI is gone.
+			if (this.binding?.reportUnreadError) {
+				try { this.binding.reportUnreadError(detail); return; }
+				catch { /* Fall back to a process warning. */ }
+			}
+			try { process.emitWarning(detail); } catch { /* Keep the original wakeup. */ }
+		}
+	}
+
+	listUnread(id: string) {
+		this.roster.row(id); // Includes archived slots, not only resident managers.
+		return this.unreadStorage().list(id);
+	}
+
+	consumeUnread(id: string, ids: readonly string[]): void {
+		this.roster.row(id);
+		this.unreadStorage().consume(id, ids);
 	}
 
 	detach(): void {
@@ -107,9 +173,9 @@ export class FleetSession {
 				throw new Error("Relay roster was retired during restoration.");
 			} finally {
 				this.missedBindings = undefined;
-				// The task can still be awaiting foreground acknowledgement, but its
-				// failed targets are no longer pending and must not be resurrected.
-				this.restoringIds = new Set();
+				// Do not turn a cold allocation failure before target selection into
+				// an explicitly empty hot handoff. A retry still needs the default slot.
+				this.restoringIds?.clear();
 			}
 		})();
 		return this.restoreTask;

@@ -39,51 +39,80 @@ export function splitThinkingSuffix(spec: string): { base: string; suffix?: stri
 	return base && THINKING_SUFFIXES.has(suffix) ? { base, suffix } : { base: spec.trim() };
 }
 
-/** Match the entire reference against known identities; neither side of `/` is necessarily a single segment. */
-function exactModel(reference: string, catalog: readonly ModelDescriptor[]): ModelDescriptor | undefined {
-	const text = reference.toLowerCase();
-	const qualified = catalog.filter((entry) => `${entry.provider}/${entry.id}`.toLowerCase() === text);
-	const raw = catalog.filter((entry) => entry.id.toLowerCase() === text);
-	const named = qualified.sort((a, b) => b.provider.length - a.provider.length)[0];
-	if (named && named.authenticated !== false) return named;
-	const authenticated = raw.filter((entry) => entry.authenticated === true);
-	return (authenticated.length === 1 ? authenticated[0] : undefined) ?? named ?? (raw.length === 1 ? raw[0] : undefined);
+export type LaunchModelTarget =
+	| { kind: "raw"; model: string }
+	| { kind: "structured"; model: string; provider: string; modelId: string };
+
+function exactModels(reference: string, catalog: readonly ModelDescriptor[]): ModelDescriptor[] {
+	const lower = reference.toLowerCase();
+	return catalog.filter(({ provider, id }) => id.toLowerCase() === lower || `${provider}/${id}`.toLowerCase() === lower);
 }
 
-function resolveRawModel(model: string, catalog: readonly ModelDescriptor[]) {
-	// A catalog model ending in `:high` (etc.) is a literal ID, not a suffix.
-	// Only raw, non-exact references participate in suffix parsing.
-	const literal = exactModel(model, catalog);
-	const lower = model.toLowerCase();
-	const hasLiteral = literal || catalog.some(({ provider, id }) =>
-		id.toLowerCase() === lower || `${provider}/${id}`.toLowerCase() === lower,
+function canTreatAsLiteralModel(reference: string, exact: readonly ModelDescriptor[], catalog: readonly ModelDescriptor[]): boolean {
+	if (exact.length === 0) return false;
+	const lower = reference.toLowerCase();
+	const slash = lower.indexOf("/");
+	if (slash === -1) return true;
+
+	// A gateway's slash-bearing bare ID can lose to Pi's provider-first parse,
+	// even when the named provider is known only to the child. For qualified
+	// IDs, respect a known first-segment provider before considering longer ones.
+	const prefix = lower.slice(0, slash);
+	const hasInferredProvider = catalog.some(({ provider }) => provider.toLowerCase() === prefix);
+	return exact.some(({ provider, id }) =>
+		(!hasInferredProvider || provider.toLowerCase() === prefix) && `${provider}/${id}`.toLowerCase() === lower,
 	);
-	const { base, suffix } = hasLiteral ? { base: model, suffix: undefined } : splitThinkingSuffix(model);
-	const exact = base === model ? literal : exactModel(base, catalog);
+}
+
+export function selectWorkerLaunchSettings(
+	config: Pick<RelayConfig, "model" | "thinking">,
+	defaults: LaunchDefaults,
+	catalog: readonly ModelDescriptor[] = [],
+) {
+	const override = nonempty(config.model);
+	const raw = override ?? (defaults.provider && defaults.modelId ? undefined : nonempty(defaults.model));
+	let target: LaunchModelTarget | undefined;
+	let catalogMatch: ModelDescriptor | undefined;
+	let suffix: string | undefined;
+	if (raw) {
+		// A raw reference belongs to the child's Pi resolver. The foreground
+		// catalog is not authoritative for provider choice or credential scope.
+		target = { kind: "raw", model: raw };
+		const exact = exactModels(raw, catalog);
+		const parsed = splitThinkingSuffix(raw);
+		if (parsed.suffix && !canTreatAsLiteralModel(raw, exact, catalog)) suffix = parsed.suffix;
+		const matches = suffix ? exactModels(parsed.base, catalog) : exact;
+		catalogMatch = matches.length === 1 ? matches[0] : undefined;
+	} else if (defaults.provider && defaults.modelId) {
+		target = {
+			kind: "structured",
+			model: `${defaults.provider}/${defaults.modelId}`,
+			provider: defaults.provider,
+			modelId: defaults.modelId,
+		};
+	}
 	return {
-		model: exact ? `${exact.provider}/${exact.id}` : base,
-		provider: exact?.provider,
-		modelId: exact?.id,
-		suffix,
+		target,
+		catalogMatch,
+		thinking: config.thinking ?? suffix ?? defaults.thinking,
+		// When the raw reference may carry a suffix, let Pi interpret it. An
+		// implicit --thinking would override it and can change custom ID parsing.
+		thinkingArg: config.thinking ?? (suffix === undefined ? defaults.thinking : undefined),
 	};
 }
 
+/** Descriptive settings only; a raw catalog match is never a launch binding. */
 export function resolveLaunchSettings(
 	config: Pick<RelayConfig, "model" | "thinking">,
 	defaults: LaunchDefaults,
 	catalog: readonly ModelDescriptor[] = [],
 ) {
-	const raw = config.model?.trim();
-	const selection = raw
-		? resolveRawModel(raw, catalog)
-		: defaults.provider && defaults.modelId
-			? { model: `${defaults.provider}/${defaults.modelId}`, provider: defaults.provider, modelId: defaults.modelId, suffix: undefined }
-			: defaults.model ? resolveRawModel(defaults.model, catalog) : undefined;
+	const { target, catalogMatch, thinking } = selectWorkerLaunchSettings(config, defaults, catalog);
 	return {
-		model: selection?.model,
-		provider: selection?.provider,
-		modelId: selection?.modelId,
-		thinking: config.thinking ?? selection?.suffix ?? defaults.thinking,
+		model: target?.model,
+		provider: target?.kind === "structured" ? target.provider : catalogMatch?.provider,
+		modelId: target?.kind === "structured" ? target.modelId : catalogMatch?.id,
+		thinking,
 	};
 }
 

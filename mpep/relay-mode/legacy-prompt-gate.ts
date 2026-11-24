@@ -10,6 +10,37 @@ const GATES_SLOT = Symbol.for("mpep.relay-mode.legacy-prompt-gates.v1");
 const globals = globalThis as unknown as Record<symbol, unknown>;
 const gates = (globals[GATES_SLOT] ??= new WeakMap<LiveSession, PromptGate>()) as WeakMap<LiveSession, PromptGate>;
 
+type PreflightCallback = (...result: unknown[]) => void;
+type PromptOptions = { preflightResult?: PreflightCallback };
+
+function observePreflight(options: PromptOptions | undefined, settle: () => void): PromptOptions {
+	const callback = options?.preflightResult;
+	let observed: PromptOptions | undefined;
+	const preflightResult: PreflightCallback = function (this: unknown, ...result) {
+		settle();
+		if (callback) Reflect.apply(callback, this === observed ? options : this, result);
+	};
+	if (!options) return { preflightResult };
+
+	// A shadow object lets us override even a frozen callback without mutating
+	// the caller's options. Other reads retain their original receiver, which
+	// matters for inherited getters (including ones that use private fields).
+	const descriptors = Object.getOwnPropertyDescriptors(options);
+	const shadow = Object.create(Object.getPrototypeOf(options), {
+		...descriptors,
+		preflightResult: {
+			value: preflightResult, writable: true, configurable: true,
+			enumerable: descriptors.preflightResult?.enumerable ?? true,
+		},
+	}) as PromptOptions;
+	observed = new Proxy(shadow, {
+		get(target, key) {
+			return Reflect.get(key === "preflightResult" ? target : options, key);
+		},
+	});
+	return observed;
+}
+
 class PromptGate {
 	private readonly observers = new Set<Observer>();
 	private pending = 0;
@@ -29,36 +60,38 @@ class PromptGate {
 		const gate = this;
 		return async function (this: LiveSession, ...args: unknown[]) {
 			if (this !== gate.session) return gate.original.apply(this, args);
-			if (gate.pending++ === 0) for (const observer of gate.observers) observer.enter();
+			if (gate.pending++ === 0) for (const observer of gate.observers) gate.notify(observer, "enter");
 			let settled = false;
 			const settle = () => {
 				if (settled) return;
 				settled = true;
-				if (--gate.pending === 0) for (const observer of gate.observers) observer.leave();
+				if (--gate.pending === 0) for (const observer of gate.observers) gate.notify(observer, "leave");
 				gate.restoreIfIdle();
 			};
 			try {
 				// Where supported Pi invokes this per-prompt callback before the
 				// agent run. Older hosts ignore it: the actual promise is the fallback.
-				const options = args[1] as { preflightResult?: (success: boolean) => void } | undefined;
+				const options = args[1] as PromptOptions | undefined;
 				if (options === undefined || (options !== null && typeof options === "object")) {
-					const callback = options?.preflightResult;
-					args[1] = {
-						...options,
-						preflightResult: (success: boolean) => {
-							settle();
-							callback?.(success);
-						},
-					};
+					args[1] = observePreflight(options, settle);
 				}
 				return await gate.original.apply(this, args);
 			} finally { settle(); }
 		};
 	})();
 
+	private notify(observer: Observer, event: keyof Observer): void {
+		try { observer[event](); }
+		catch { /* Relay observation cannot prevent or change the host's prompt. */ }
+	}
+
+	static isInstalled(gate: PromptGate, session: LiveSession): boolean {
+		return session.prompt === gate.observed;
+	}
+
 	observe(observer: Observer): (reload?: boolean) => (() => void) | undefined {
 		this.observers.add(observer);
-		if (this.pending) observer.enter();
+		if (this.pending) this.notify(observer, "enter");
 		return (reload = false) => {
 			if (!this.observers.delete(observer)) return;
 			if (!reload) {
@@ -114,7 +147,7 @@ export function observeLegacyPrompt(
 			const session = capture.live;
 			if (!session || typeof session.prompt !== "function") continue;
 			let gate = gates.get(session);
-			if (!gate) {
+			if (!gate || !PromptGate.isInstalled(gate, session)) {
 				gate = new PromptGate(session);
 				gates.set(session, gate);
 			}

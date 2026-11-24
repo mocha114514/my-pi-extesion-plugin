@@ -1,7 +1,10 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createConnection, createServer, type Socket } from "node:net";
 import { once } from "node:events";
+import { types } from "node:util";
 
+// Keep announcement framing stable across mixed versions: older parents must
+// still consume the private capability, even though they reject the new records.
 export const TREE_CHANNEL_PREFIX = "MPEP_RELAY_TREE_CHANNEL:v1:";
 const HOST = "127.0.0.1";
 const TIMEOUT_MS = 30_000;
@@ -18,7 +21,7 @@ const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 type RecordLike = Record<string, unknown>;
 export type TreeChannel = { port: number; token: string };
-export type VerifiedTree = { sessionId: string; leafId: string | null; tree: unknown[] };
+export type VerifiedTree = { sessionId: string; instanceId: string; leafId: string | null; tree: unknown[] };
 type WireNode = { entry: RecordLike; label?: string; labelTimestamp?: string; children: WireNode[] };
 
 export class TreeInspectionError extends Error {}
@@ -58,48 +61,70 @@ function* quote(text: string): Generator<string> {
 	yield '"';
 }
 
-/** Pi entries are JSON records. Honor wire-level omissions and toJSON (e.g. Date).
- * The tree topology is framed separately, so this depth limit does not limit history depth. */
-function* json(value: unknown, depth = 0, key = ""): Generator<string> {
-	if (depth > MAX_DEPTH) throw new Error("Worker tree contains an excessively nested entry.");
-	if (value && typeof value === "object" && "toJSON" in value && typeof value.toJSON === "function") {
-		value = value.toJSON(key);
+/** Apply the property-level JSON transformation before deciding whether to omit it. */
+function jsonValue(value: unknown, key: string): unknown {
+	if ((value !== null && (typeof value === "object" || typeof value === "function")) || typeof value === "bigint") {
+		const toJSON = (value as { toJSON?: unknown }).toJSON;
+		if (typeof toJSON === "function") value = Reflect.apply(toJSON, value, [key]);
 	}
+	// Unbox after toJSON, without calling a replacement's toJSON a second time.
+	if (types.isBoxedPrimitive(value)) {
+		if (types.isNumberObject(value)) return +(value as unknown as number);
+		if (types.isStringObject(value)) return String(value);
+		if (types.isBooleanObject(value)) return Boolean.prototype.valueOf.call(value);
+		if (types.isBigIntObject(value)) return BigInt.prototype.valueOf.call(value);
+	}
+	return value;
+}
+
+/** Stream a transformed JSON value. Tree topology is framed separately from entry depth. */
+function* json(value: unknown, depth = 0): Generator<string> {
+	if (depth > MAX_DEPTH) throw new Error("Worker tree contains an excessively nested entry.");
 	if (typeof value === "string") {
 		yield* quote(value);
 	} else if (Array.isArray(value)) {
-		if (value.length > MAX_BYTES) throw new Error("Worker tree exceeds the inspection budget.");
+		const length = value.length;
+		if (length > MAX_BYTES) throw new Error("Worker tree exceeds the inspection budget.");
 		yield "[";
-		for (let i = 0; i < value.length; i++) {
+		for (let i = 0; i < length; i++) {
 			if (i !== 0) yield ",";
-			yield* json(value[i], depth + 1, String(i));
+			yield* json(jsonValue(value[i], String(i)), depth + 1);
 		}
 		yield "]";
 	} else if (isRecord(value)) {
 		yield "{";
 		let first = true;
 		for (const name of Object.keys(value)) {
-			const field: unknown = value[name];
+			const field = jsonValue(value[name], name);
 			if (field === undefined || typeof field === "function" || typeof field === "symbol") continue;
 			if (!first) yield ",";
 			first = false;
 			yield* quote(name);
 			yield ":";
-			yield* json(field, depth + 1, name);
+			yield* json(field, depth + 1);
 		}
 		yield "}";
+	} else if (typeof value === "function") {
+		// Objects already omit this value. In arrays it becomes null without
+		// calling a replacement function's toJSON again via JSON.stringify.
+		yield "null";
 	} else {
+		if (typeof value === "bigint") throw new Error("Worker tree entry contains an unserializable BigInt.");
 		yield JSON.stringify(value) ?? "null";
 	}
 }
 
 /** Flat preorder records carry Pi's exact root/child order and resolved labels.
  * One capture supplies the session ID, leaf and all records; no before/after probes. */
-function* records(snapshot: VerifiedTree): Generator<unknown> {
-	if (!isId(snapshot.sessionId) || !(snapshot.leafId === null || isId(snapshot.leafId))) {
-		throw new Error("Worker tree has invalid session or leaf identity.");
+function* records(snapshot: VerifiedTree): Generator<
+	[sessionId: string, leafId: string | null, instanceId: string] |
+	[parent: number, entry: RecordLike, label: string | null, labelTimestamp: string | null]
+> {
+	if (!isId(snapshot.sessionId) || !isId(snapshot.instanceId) || !(snapshot.leafId === null || isId(snapshot.leafId))) {
+		throw new Error("Worker tree has invalid session, instance or leaf identity.");
 	}
-	yield [snapshot.sessionId, snapshot.leafId];
+	// A legacy two-field header has no provenance and is rejected in both directions.
+	yield [snapshot.sessionId, snapshot.leafId, snapshot.instanceId];
 	const stack: Array<{ nodes: unknown[]; next: number; parent: number }> = [{ nodes: snapshot.tree, next: 0, parent: -1 }];
 	let count = 0;
 	while (stack.length > 0) {
@@ -121,20 +146,45 @@ function* records(snapshot: VerifiedTree): Generator<unknown> {
 
 function* wire(snapshot: VerifiedTree): Generator<string> {
 	for (const record of records(snapshot)) {
-		yield* json(record);
+		if (record.length === 4) {
+			const [parent, entry, label, labelTimestamp] = record;
+			// Pi exposes the value as node.entry. Use that logical JSON key for
+			// toJSON even though our transport positions it inside a tuple.
+			yield `[${parent},`;
+			yield* json(jsonValue(entry, "entry"), 1);
+			yield ",";
+			yield* json(label);
+			yield ",";
+			yield* json(labelTimestamp);
+			yield "]";
+		} else {
+			yield* json(record);
+		}
 		yield "\n";
 	}
 }
 
-function measure(snapshot: VerifiedTree): { digest: string; bytes: number } {
+function prepareTree(snapshot: VerifiedTree): { digest: string; bytes: number; chunks: Buffer[] } {
 	const hash = createHash("sha256");
+	const chunks: Buffer[] = [];
 	let bytes = 0;
-	for (const part of wire(snapshot)) {
-		bytes += Buffer.byteLength(part);
+	let chunk = "";
+	const flush = () => {
+		const buffer = Buffer.from(chunk, "utf8");
+		bytes += buffer.length;
 		if (bytes > MAX_BYTES) throw new Error("Worker tree exceeds the inspection byte budget.");
-		hash.update(part);
+		chunks.push(buffer);
+		hash.update(buffer);
+		chunk = "";
+	};
+	// Authenticate the exact bytes we send. Re-serializing after the manifest
+	// could invoke stateful toJSON methods or property getters a second time.
+	for (const part of wire(snapshot)) {
+		chunk += part;
+		if (chunk.length >= 64 * 1024) flush();
 	}
-	return { digest: hash.digest("hex"), bytes };
+	if (chunk) flush();
+	return { digest: hash.digest("hex"), bytes, chunks };
 }
 
 function authenticate(token: string, nonce: Buffer, domain: string): Buffer {
@@ -142,26 +192,18 @@ function authenticate(token: string, nonce: Buffer, domain: string): Buffer {
 }
 
 async function writeTree(socket: Socket, capture: () => VerifiedTree, sign: (manifest: string) => string): Promise<void> {
-	let snapshot: VerifiedTree;
-	let manifest: ReturnType<typeof measure>;
+	let manifest: ReturnType<typeof prepareTree>;
 	try {
-		// No await until capture and validation/measurement are finished. Pi's entry
-		// records are append-only; its getTree creates a fresh array and fresh nodes.
-		snapshot = capture();
-		manifest = measure(snapshot);
+		// No await between observing the live tree and fixing the serialized snapshot.
+		manifest = prepareTree(capture());
 	} catch {
 		// Never send any portion of a tree that failed worker-side preflight.
 		socket.end(sign("refused"));
 		return;
 	}
 	socket.write(sign(`${manifest.bytes}:${manifest.digest}`));
-	let sent = 0;
-	let chunk = "";
-	for (const part of wire(snapshot)) {
-		chunk += part;
-		if (chunk.length < 64 * 1024) continue;
-		sent += Buffer.byteLength(chunk);
-		if (sent > manifest.bytes || socket.destroyed) { socket.destroy(); return; }
+	for (const chunk of manifest.chunks) {
+		if (socket.destroyed) return;
 		if (!socket.write(chunk)) {
 			// A peer may cancel or reload while blocked on backpressure.
 			const controller = new AbortController();
@@ -170,10 +212,8 @@ async function writeTree(socket: Socket, capture: () => VerifiedTree, sign: (man
 			try { await once(socket, "drain", { signal: controller.signal }); }
 			finally { socket.off("close", closed); }
 		}
-		chunk = "";
 	}
-	if (sent + Buffer.byteLength(chunk) !== manifest.bytes) socket.destroy();
-	else socket.end(chunk);
+	socket.end();
 }
 
 /** A worker-local, authenticated, read-only channel. Never call Pi prompt/input
@@ -281,9 +321,11 @@ export async function readTreeChannel(channel: TreeChannel, signal?: AbortSignal
 				catch { throw new TreeInspectionError("Invalid worker tree record."); }
 				if (!Array.isArray(data)) throw new TreeInspectionError("Invalid worker tree record.");
 				if (!result) {
-					const [sessionId, leafId] = data;
-					if (data.length !== 2 || !isId(sessionId) || !(leafId === null || isId(leafId))) throw new TreeInspectionError("Invalid worker tree identity.");
-					result = { sessionId, leafId, tree: [] };
+					const [sessionId, leafId, instanceId] = data;
+					if (data.length !== 3 || !isId(sessionId) || !isId(instanceId) || !(leafId === null || isId(leafId))) {
+						throw new TreeInspectionError("Invalid worker tree identity. Reload or restart the worker before reading its tree.");
+					}
+					result = { sessionId, instanceId, leafId, tree: [] };
 				} else {
 					const [parent, entry, label, labelTimestamp] = data;
 					if (data.length !== 4 || !Number.isInteger(parent) || parent < -1 || parent >= nodes.length ||

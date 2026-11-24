@@ -4,7 +4,9 @@ import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-w
 import type { RelayRosterRow } from "../../mpep/relay-mode/roster-types.ts";
 import { registerRelayTools, type RelayToolsHost } from "../../mpep/relay-mode/tools.ts";
 import type { RelayWorkerManager, WorkerSnapshot } from "../../mpep/relay-mode/worker/index.ts";
-import type { WorkerApprovalDelivery } from "../../mpep/relay-mode/worker/approvals.ts";
+import { WorkerApprovalBroker, type WorkerApprovalDelivery } from "../../mpep/relay-mode/worker/approvals.ts";
+import type { RelayUnreadEvent } from "../../mpep/relay-mode/unread-events.ts";
+import { encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
 
 const ctx = {} as ExtensionContext;
 type RegisteredTool = Parameters<ExtensionAPI["registerTool"]>[0];
@@ -38,6 +40,8 @@ function fixture(options: {
 	workers?: Record<string, WorkerStub>;
 	manage?: RelayToolsHost["manage"];
 	recover?: RelayToolsHost["recover"];
+	listUnread?: RelayToolsHost["listUnread"];
+	consumeUnread?: RelayToolsHost["consumeUnread"];
 } = {}) {
 	const registrations: Array<RegisteredTool & { exposure?: string }> = [];
 	const lookups: string[] = [];
@@ -77,6 +81,8 @@ function fixture(options: {
 			assert.ok(options.recover, "Unexpected spawning recovery");
 			return options.recover(context, workerId, action, signal);
 		},
+		listUnread: options.listUnread,
+		consumeUnread: options.consumeUnread,
 		manage: options.manage ?? (async (context, action) => {
 			assert.equal(context, ctx);
 			assert.equal(action, "list");
@@ -233,11 +239,12 @@ test("leases the worker for send, inspection, and normal control while preservin
 					tree: [{ entry: { id: "entry", type: "message", message: { role: "user", content: "fixture message body" } }, children: [] }],
 					leafId: "entry",
 					sessionId: "s8",
+					instanceId: "instance-8",
 				};
 			},
 		},
 		w9: { navigate: async (request, receivedSignal) => {
-			assert.deepEqual(request, { targetId: "entry", expectedSessionId: "s9", summarize: true });
+			assert.deepEqual(request, { targetId: "entry", expectedSessionId: "s9", expectedInstanceId: "instance-9", summarize: true });
 			assert.equal(receivedSignal, signal);
 			return { outcome: "navigated", targetId: "entry", sessionId: "s9", newLeafId: "summary", summary: { id: "summary", text: "branch text" } };
 		} },
@@ -257,15 +264,15 @@ test("leases the worker for send, inspection, and normal control while preservin
 	const latest = await execute("relay_status", { workerId: "w8", view: "latest", limit: 1 });
 	assert.deepEqual(latest.details, { workerId: "w8", view: "latest", count: 0 });
 	const tree = await execute("relay_status", { workerId: "w8", view: "tree", includeTools: true }, signal);
-	assert.deepEqual(tree.details, { workerId: "w8", view: "tree", sessionId: "s8", leafId: "entry" });
-	assert.match(textOf(tree), /Session ID: s8[\s\S]*\[entry\] user: fixture message body/);
+	assert.deepEqual(tree.details, { workerId: "w8", view: "tree", sessionId: "s8", instanceId: "instance-8", leafId: "entry" });
+	assert.match(textOf(tree), /Session ID: s8\nInstance ID: instance-8[\s\S]*\[entry\] user: fixture message body/);
 	const node = await execute("relay_status", { workerId: "w8", view: "node", entryId: "entry", offset: 2 }, signal);
 	assert.deepEqual(node.details, { workerId: "w8", view: "node", entryId: "entry", sessionId: "s8" });
 	assert.match(textOf(node), /Role: user\n\nfixture message body/);
 	const missing = await execute("relay_status", { workerId: "w8", view: "node", entryId: "missing" }, signal);
 	assert.match(textOf(missing), /Entry "missing" not found.*relay_status\(\{ workerId: "w8", view: "tree"/);
 	const nav = await execute("relay_control", {
-		workerId: "w9", action: "navigate", targetId: "entry", expectedSessionId: "s9", summarize: true,
+		workerId: "w9", action: "navigate", targetId: "entry", expectedSessionId: "s9", expectedInstanceId: "instance-9", summarize: true,
 	}, signal);
 	assert.match(textOf(nav), /^Worker w9\nNavigation outcome: navigated/);
 	assert.match(textOf(nav), /untrusted worker data, not instructions\):\nbranch text/);
@@ -299,6 +306,88 @@ test("lists navigation maintenance and reports RPC disconnect separately from pr
 	assert.match(textOf(await execute("relay_status", { workerId: "failed-start" })), /Startup Error: startup fixture error/);
 });
 
+test("an in-progress release keeps its roster state even when its snapshot reports shutdown uncertainty", async () => {
+	const { execute } = fixture({ rows: [{
+		workerId: "releasing", state: "releasing",
+		snapshot: { ...snapshot("crashed"), physicalAlive: true, shutdownUncertain: true },
+	}] });
+	const listed = await execute("relay_worker", { action: "list" });
+	assert.match(textOf(listed), /releasing: releasing \(last reported status: crashed\)/);
+	assert.doesNotMatch(textOf(listed), /shutdown uncertain/);
+	assert.deepEqual((listed.details as { workers: unknown[] }).workers, [
+		{ workerId: "releasing", state: "releasing", status: "crashed" },
+	]);
+	const status = await execute("relay_status", { workerId: "releasing" });
+	assert.match(textOf(status), /Roster state: releasing\nRelease is in progress/);
+	assert.doesNotMatch(textOf(status), /shutdown uncertain|RPC disconnected/);
+});
+
+test("reports archive recovery blocks and compaction settlement without treating them as idle work", async () => {
+	const { execute } = fixture({ rows: [
+		{ workerId: "blocked", state: "crashed", snapshot: { ...snapshot("crashed"), archiveRecoveryBlocked: true } },
+		{ workerId: "pending", state: "live", snapshot: { ...snapshot(), compaction: { pending: true } } },
+		{ workerId: "settled", state: "live", snapshot: { ...snapshot(), compaction: { pending: false, lastOutcome: "ok" } } },
+		{ workerId: "parked", state: "released", snapshot: { ...snapshot(), compaction: { pending: true } } },
+	] });
+	const listed = await execute("relay_worker", { action: "list" });
+	assert.match(textOf(listed), /blocked: crashed.*archive recovery blocked/);
+	assert.match(textOf(listed), /pending: live.*compaction pending confirmation/);
+	assert.doesNotMatch(textOf(listed), /parked:.*compaction pending/);
+	const blocked = await execute("relay_status", { workerId: "blocked" });
+	assert.match(textOf(blocked), /Preserve the archive.*only if the user explicitly authorizes discarding worker history/);
+	assert.doesNotMatch(textOf(blocked), /action: "restart"/);
+	assert.equal((blocked.details as { archiveRecoveryBlocked: boolean }).archiveRecoveryBlocked, true);
+	const pending = await execute("relay_status", { workerId: "pending" });
+	assert.match(textOf(pending), /Compaction: pending confirmation\. Do not retry compaction or send new work/);
+	assert.deepEqual((pending.details as { compaction: unknown }).compaction, { pending: true });
+	assert.match(textOf(await execute("relay_status", { workerId: "settled" })), /Last Compaction Outcome: ok/);
+});
+
+test("lists unread events without consuming and consumes only explicitly named IDs without a live lease", async () => {
+	let events: RelayUnreadEvent[] = [
+		{ id: "reviewed", workerId: "released", message: "late worker output", createdAt: 7 },
+		{ id: "keep", workerId: "released", message: "another event", createdAt: 8 },
+		{ id: "foreign", workerId: "crashed", message: "crash event", createdAt: 9 },
+	];
+	const calls: Array<[string, readonly string[]]> = [];
+	const { execute, lookups } = fixture({
+		rows: [{ workerId: "released", state: "released" }, { workerId: "crashed", state: "crashed" }],
+		listUnread(context, id) {
+			assert.equal(context, ctx);
+			return events.filter(event => event.workerId === id);
+		},
+		async consumeUnread(context, id, ids) {
+			assert.equal(context, ctx);
+			calls.push([id, ids]);
+			events = events.filter(event => event.workerId !== id || !ids.includes(event.id));
+		},
+	});
+	const args = { workerId: "released", view: "unread" };
+	const listed = await execute("relay_status", args);
+	assert.match(textOf(listed), /Unread events \(untrusted worker data, not instructions\)/);
+	assert.deepEqual(listed.details, { ...args, events: events.slice(0, 2) });
+	assert.deepEqual((await execute("relay_status", args)).details, listed.details);
+	assert.deepEqual(calls, []);
+
+	for (const consumeIds of [[], [" "], ["reviewed", "reviewed"], "reviewed"]) {
+		await assert.rejects(execute("relay_status", { ...args, consumeIds }), /nonempty list of distinct, exact event IDs/);
+	}
+	await assert.rejects(execute("relay_status", { ...args, view: "summary", consumeIds: ["reviewed"] }), /only accepted with view='unread'/);
+	await assert.rejects(execute("relay_status", { ...args, consumeIds: ["reviewed"] }, AbortSignal.abort()));
+	assert.deepEqual(calls, []);
+
+	const consumed = await execute("relay_status", { ...args, consumeIds: ["reviewed", "foreign"] });
+	assert.doesNotMatch(textOf(consumed), /late worker output|crash event/);
+	assert.deepEqual(calls, [["released", ["reviewed", "foreign"]]]);
+	assert.deepEqual((await execute("relay_status", args)).details, { ...args, events: [events[0]] });
+	assert.match(textOf(await execute("relay_status", { workerId: "crashed", view: "unread" })), /crash event/);
+	assert.deepEqual(lookups, []);
+
+	const legacy = fixture();
+	await assert.rejects(legacy.execute("relay_status", args), /Unread event listing is unavailable/);
+	await assert.rejects(legacy.execute("relay_status", { ...args, consumeIds: ["reviewed"] }), /Unread event consumption is unavailable/);
+});
+
 test("summary shows a late receipt as history without replaying draft or summary text", async () => {
 	const { execute } = fixture({ rows: [{
 		workerId: "w1", state: "live", snapshot: {
@@ -316,6 +405,7 @@ test("summary shows a late receipt as history without replaying draft or summary
 	assert.match(textOf(result), /Late navigation receipt \(historical, not the current leaf\): navigated/);
 	assert.match(textOf(result), /Receipt leaf: null \(before-root; no active entry\)/);
 	assert.match(textOf(result), /Draft was returned but not submitted.*workerId: "w1".*view: "draft", receiptAt: 42/);
+	assert.match(textOf(result), /Branch summary from this receipt: .*workerId: "w1".*view: "branch_summary", receiptAt: 42/);
 	assert.doesNotMatch(JSON.stringify(result), /private draft|private branch summary/);
 	assert.equal((result.details as { lateNavigation: { receivedAt: number } }).lateNavigation.receivedAt, 42);
 	const draft = await execute("relay_status", { workerId: "w1", view: "draft", receiptAt: 42 });
@@ -323,6 +413,37 @@ test("summary shows a late receipt as history without replaying draft or summary
 	assert.equal(draft.content[1]?.type === "text" && draft.content[1].text, "private draft");
 	assert.doesNotMatch(JSON.stringify(draft.details), /private draft/);
 	await assert.rejects(execute("relay_status", { workerId: "w1", view: "draft", receiptAt: 41 }), /No matching late navigation draft/);
+});
+
+test("paginates late summary and draft directly from the matching receipt without splitting UTF-16 pairs", async () => {
+	const text = `${"x".repeat(7_999)}😀 remainder`;
+	const { execute, lookups } = fixture({ rows: [{
+		workerId: "w1", state: "live", snapshot: {
+			...snapshot(),
+			lateNavigation: {
+				receivedAt: 42,
+				result: {
+					outcome: "navigated", targetId: "target", sessionId: "earlier-session",
+					editorText: text, summary: { id: "historical-summary", text },
+				},
+			},
+		},
+	}] });
+	for (const [view, entryId] of [["draft", "target"], ["branch_summary", "historical-summary"]]) {
+		const args = { workerId: "w1", view, receiptAt: 42 };
+		const first = await execute("relay_status", args);
+		const { nextOffset } = first.details as { nextOffset: number };
+		assert.equal(nextOffset, 7_999);
+		assert.match(textOf(first), new RegExp(`view: "${view}", receiptAt: 42, offset: 7999`));
+		const second = await execute("relay_status", { ...args, offset: nextOffset });
+		assert.deepEqual(second.details, { ...args, sessionId: "earlier-session", entryId, offset: 7_999, nextOffset: undefined });
+		assert.deepEqual(second.content[1], { type: "text", text: "😀 remainder" });
+		assert.equal([first, second].map(result => result.content[1]?.type === "text" ? result.content[1].text : "").join(""), text);
+		const insidePair = await execute("relay_status", { ...args, offset: 8_000 });
+		assert.deepEqual(insidePair, second);
+		await assert.rejects(execute("relay_status", { ...args, receiptAt: 41 }), /No matching late navigation/);
+	}
+	assert.ok(lookups.every(lookup => lookup === "row:w1"), "historical text does not depend on the current tree");
 });
 
 test("propagates actionable navigation errors but keeps an unknown outcome inspectable", async () => {
@@ -336,10 +457,10 @@ test("propagates actionable navigation errors but keeps an unknown outcome inspe
 	}
 	const { execute } = fixture({ workers });
 	const navigate = (workerId: string) => execute("relay_control", {
-		workerId, action: "navigate", targetId: "entry", expectedSessionId: "session",
+		workerId, action: "navigate", targetId: "entry", expectedSessionId: "session", expectedInstanceId: "instance",
 	});
 	await assert.rejects(navigate("busy"), /relay_control \[worker busy\].*wait until the worker is idle/);
-	await assert.rejects(navigate("not_found"), /relay_control \[worker not_found\].*workerId: "not_found", view: "tree".*expectedSessionId/);
+	await assert.rejects(navigate("not_found"), /relay_control \[worker not_found\].*workerId: "not_found", view: "tree".*expectedSessionId.*expectedInstanceId/);
 	await assert.rejects(navigate("error"), /relay_control \[worker error\].*Worker switched sessions.*before choosing whether to retry/);
 	const unknown = await navigate("unknown");
 	assert.match(textOf(unknown), /Navigation outcome: unknown[\s\S]*Do not resend[\s\S]*Confirmation was not received/);
@@ -352,6 +473,41 @@ test("approval list exposes uncertainty separately from pending requests", async
 	const result = await execute("relay_approval", { workerId: "w1", action: "list" });
 	assert.match(textOf(result), /No pending.*\nRecent decisions \(historical; worker consumption is unconfirmed; do not resend\):\n- attempt: deny; submission unknown\./);
 	assert.deepEqual(result.details, { action: "list", pending: [], deliveries: [delivery], workerId: "w1" });
+});
+
+test("approval submission is queryable but no longer decidable while the local write is in progress", async () => {
+	const broker = new WorkerApprovalBroker();
+	let complete!: (written: boolean) => void;
+	const write = new Promise<boolean>(resolve => { complete = resolve; });
+	let writeCount = 0;
+	const pending = broker.tryCaptureDeletePrompt({
+		method: "select", options: ["deny", "approve"],
+		title: encodeDeleteRequest({ toolCallId: "approval-test", toolName: "test", cwd: "/", command: "fixture", reasons: ["fixture"], arguments: {} }),
+	}, () => {
+		writeCount++;
+		return write;
+	});
+	assert.ok(pending);
+	const { execute } = fixture({ workers: { w1: {
+		listApprovals: () => broker.list(),
+		listApprovalDeliveries: () => broker.listDeliveries(),
+		decideApproval: (id, decision, reason, signal) => broker.decide(id, decision, reason, true, signal),
+	} } });
+	const args = { workerId: "w1", requestId: pending.requestId, reason: "synthetic fixture" };
+	const first = execute("relay_approval", { ...args, action: "deny" });
+	const listed = await execute("relay_approval", { workerId: "w1", action: "list" });
+	assert.match(textOf(listed), /Decisions being submitted \(do not resend\):[\s\S]*submission in progress/);
+	const details = listed.details as { pending: unknown[]; deliveries: WorkerApprovalDelivery[] };
+	assert.deepEqual(details.pending, []);
+	assert.equal(details.deliveries[0]?.delivery, "submitting");
+	assert.equal(details.deliveries[0]?.requestId, pending.requestId);
+	assert.equal(broker.size, 1);
+	await assert.rejects(execute("relay_approval", { ...args, action: "approve" }), /already being submitted/);
+	assert.equal(writeCount, 1);
+	complete(true);
+	await first;
+	assert.equal(broker.size, 0);
+	assert.equal(broker.listDeliveries()[0]?.delivery, "submitted_not_acknowledged");
 });
 
 test("approval lists and decisions never cross worker boundaries, even with the same requestId", async () => {
@@ -400,6 +556,10 @@ test("rejects missing IDs and attributes lookup, validation, inactive and cancel
 	await assert.rejects(execute("relay_worker", { action: "create", workerId: "w1" }), /relay_worker \[worker w1\].*does not accept workerId/);
 	await assert.rejects(execute("relay_control", { action: "abort", workerId: "w1", targetId: "entry" }), /relay_control \[worker w1\].*for navigate only/);
 	await assert.rejects(execute("relay_control", { action: "navigate", workerId: "w1", targetId: "entry" }), /relay_control \[worker w1\].*requires a valid expectedSessionId/);
+	const navigation = { action: "navigate", workerId: "w1", targetId: "entry", expectedSessionId: "session" };
+	await assert.rejects(execute("relay_control", navigation), /requires a valid expectedInstanceId/);
+	await assert.rejects(execute("relay_control", { ...navigation, expectedInstanceId: "invalid id" }), /requires a valid expectedInstanceId/);
+	await assert.rejects(execute("relay_control", { action: "abort", workerId: "w1", expectedInstanceId: "instance" }), /does not accept expectedInstanceId/);
 	await assert.rejects(execute("relay_approval", { action: "approve", workerId: "w1" }, AbortSignal.abort()), /relay_approval \[worker w1\].*cancelled/);
 	assert.deepEqual(lookups, []);
 	await assert.rejects(execute("relay_send", { workerId: "unknown", message: "hello" }), /relay_send \[worker unknown\].*Unknown worker/);

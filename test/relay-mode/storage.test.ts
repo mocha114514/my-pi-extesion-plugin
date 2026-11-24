@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { setRelayPiEntryForTest } from "../../mpep/relay-mode/rpc-client.ts";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import * as fs from "node:fs";
@@ -70,7 +71,7 @@ function legacyHistory(dir: string, cwd: string, mainSessionFile?: string): void
 	fs.writeFileSync(path.join(dir, "old.jsonl"), `${JSON.stringify({ type: "session", id: "old", cwd })}\n`);
 }
 
-function fakePi(root: string): void {
+function fakePi(t: TestContext, root: string): void {
 	const entry = path.join(root, "fake-pi.cjs");
 	fs.writeFileSync(entry, `
 const fs = require("node:fs");
@@ -115,6 +116,7 @@ input.on("line", (line) => {
 input.on("close", () => { put("eof-observed"); process.exit(has("bad-exit") ? 7 : 0); });
 `);
 	process.argv = [process.execPath, entry];
+	t.after(setRelayPiEntryForTest(entry));
 }
 
 test("adopts the old singleton as w1 and hydrates stable disk reservations", async (t) => {
@@ -259,7 +261,7 @@ test("serializes competing foregrounds, recovers a crashed lease and gates an un
 
 test("starts, sleeps, wakes, and resets workers without touching a sibling archive", async (t) => {
 	const f = fixture(t);
-	fakePi(f.root);
+	fakePi(t, f.root);
 	const key = "ephemeral-processes";
 	const store = f.open(key, undefined, true);
 	const w1 = f.manager(key, store.allocate(), true);
@@ -293,7 +295,7 @@ test("starts, sleeps, wakes, and resets workers without touching a sibling archi
 
 test("wake uses the saved exact transcript and refuses another same-ID copy when it is missing", async (t) => {
 	const f = fixture(t);
-	fakePi(f.root);
+	fakePi(t, f.root);
 	const key = "exact-wake";
 	const store = f.open(key);
 	const id = store.allocate();
@@ -316,9 +318,40 @@ test("wake uses the saved exact transcript and refuses another same-ID copy when
 	assert.equal(fs.readFileSync(path.join(dir, "opened-session"), "utf8"), saved);
 });
 
+test("legacy relocation uses the recorded cwd, never the requested launch cwd as evidence", async t => {
+	const f = fixture(t);
+	fakePi(t, f.root);
+	const key = "verified-legacy-cwd";
+	const store = f.open(key);
+	for (const recorded of [undefined, path.join(f.root, "previous")] as const) {
+		const slot = store.allocate();
+		const dir = workerDir(key, slot, f.root);
+		fs.mkdirSync(dir, { recursive: true });
+		const saved = path.join(dir, "abc.jsonl");
+		const timestamp = "2026-01-01T00:00:01.000Z";
+		const fork = path.join(dir, `${timestamp.replace(/[:.]/g, "-")}_abc.jsonl`);
+		const header = { type: "session", version: 3, id: "abc", cwd: recorded ?? f.root, timestamp, parentSession: saved };
+		const history = JSON.stringify({ type: "custom", id: "e1", parentId: null });
+		fs.writeFileSync(fork, `${JSON.stringify(header)}\n${history}\n`);
+		fs.writeFileSync(path.join(dir, META_FILE), JSON.stringify({
+			sessionId: "abc", sessionFile: saved, cwd: recorded, mainSessionFile: f.sessionFile,
+			createdAt: Date.parse(timestamp) - 1_000, updatedAt: Date.parse(timestamp) + 1,
+		}));
+		const worker = f.manager(key, slot);
+		if (!recorded) {
+			await assert.rejects(worker.startReady(), /exact path/);
+			assert.equal(fs.existsSync(path.join(dir, "opened-session")), false);
+			continue;
+		}
+		await worker.startReady();
+		assert.equal(fs.readFileSync(path.join(dir, "opened-session"), "utf8"), fork);
+		assert.equal(JSON.parse(fs.readFileSync(path.join(dir, META_FILE), "utf8")).pinFormat, "exact-v1");
+	}
+});
+
 test("wake warns, preserves a torn transcript, and pins the valid prefix before starting Pi", async (t) => {
 	const f = fixture(t);
-	fakePi(f.root);
+	fakePi(t, f.root);
 	const key = "torn-wake";
 	const store = f.open(key);
 	const id = store.allocate();
@@ -350,7 +383,7 @@ test("wake warns, preserves a torn transcript, and pins the valid prefix before 
 
 test("exact foreground identity permits legacy adoption from a consistent vanished cwd", async (t) => {
 	const f = fixture(t);
-	fakePi(f.root);
+	fakePi(t, f.root);
 	const key = "moved-legacy-cwd";
 	const oldCwd = path.join(f.root, "vanished project");
 	const legacy = legacyWorkerDir(key, f.root);
@@ -378,7 +411,7 @@ test("exact foreground identity permits legacy adoption from a consistent vanish
 
 test("idle release refuses local, remote and racing work, and retains the lock on an unclean exit", async (t) => {
 	const f = fixture(t);
-	fakePi(f.root);
+	fakePi(t, f.root);
 	const key = "release-fencing";
 	const store = f.open(key);
 	const worker = f.manager(key, store.allocate());
@@ -432,7 +465,7 @@ test("idle release refuses local, remote and racing work, and retains the lock o
 
 test("a verified reset clears a cached transcript conflict and creates an exact new archive", async t => {
 	const f = fixture(t);
-	fakePi(f.root);
+	fakePi(t, f.root);
 	const key = "reset-cached-conflict";
 	const store = f.open(key);
 	const slot = store.allocate();

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { mainSessionDir, rosterLockDir, sanitizeId, sessionsDir } from "../paths.ts";
-import { RelayRosterStore, withClosedRelayRoster } from "../roster-store.ts";
+import { RelayRosterStore, verifyEphemeralRosterMetadata, verifyNoRelayWriters, withClosedRelayRoster } from "../roster-store.ts";
 import { fsyncDirectoryBestEffort } from "../storage-fs.ts";
 import type { LeaseGeneration } from "./lease-lifecycle.ts";
 import { RelayLifecycleLock } from "./locks.ts";
@@ -72,8 +72,9 @@ function readPending(file: string): PendingCleanup | undefined {
 		const record = JSON.parse(fs.readFileSync(file, "utf8")) as PendingCleanup;
 		if (typeof record?.identity === "string" && /^\d+:\d+:-?\d+$/.test(record.identity) &&
 			(record.detached === undefined || record.detached === true)) {
-			if ("activity" in record && (record.activity === null || typeof record.activity === "string" && record.activity)) return record;
-			if ("epoch" in record && Number.isSafeInteger(record.epoch) && record.epoch > 0) return record;
+			if ("activity" in record && !("epoch" in record) &&
+				(record.activity === null || typeof record.activity === "string" && record.activity)) return record;
+			if ("epoch" in record && !("activity" in record) && Number.isSafeInteger(record.epoch) && record.epoch > 0) return record;
 		}
 		throw new Error("Invalid relay cleanup marker");
 	} catch (error) {
@@ -142,7 +143,12 @@ function clearPending(file: string): void {
 function removeArchive(archive: string, expected: string): boolean {
 	const present = identity(archive);
 	if (present && present !== expected) return false;
-	if (present) fs.rmSync(archive, { recursive: true, force: true });
+	if (present) {
+		verifyNoRelayWriters(path.join(archive, "workers"));
+		verifyEphemeralRosterMetadata(archive);
+		if (identity(archive) !== expected) return false;
+		fs.rmSync(archive, { recursive: true, force: true });
+	}
 	return identity(archive) === undefined && fsyncDirectoryBestEffort(path.dirname(archive));
 }
 
@@ -152,27 +158,40 @@ function archivePath(file: string): string {
 	return path.join(path.dirname(file), path.basename(file).replace(/^pending-/, ".archive-"));
 }
 
+function findArchive(scope: CleanupScope, file: string, current: PendingCleanup): string | undefined {
+	const archive = archivePath(file);
+	const present = identity(archive);
+	if (present) {
+		if (present !== current.identity) throw new Error("Relay cleanup archive identity changed.");
+		return archive;
+	}
+	if (current.detached) return undefined;
+	// Older cleaners detached to random names. Only the exact inode named by
+	// the marker can authorize completion and retirement of its old lease.
+	const previous = queueEntries(scope).filter((name) => JOB_NAME.test(name) && name.startsWith(".retired-"))
+		.map((name) => path.join(scope.queue, name)).filter((dir) => identity(dir) === current.identity);
+	if (previous.length > 1) throw new Error("Ambiguous relay cleanup archive.");
+	return previous[0];
+}
+
 function finishArchive(scope: CleanupScope, file: string, current: PendingCleanup, requireProof: boolean): boolean {
 	const archive = archivePath(file);
-	let present = identity(archive);
-	if (!present && !current.detached) {
-		// A v2 pass could detach to a random name before it retired the lease.
-		// Recover only the exact inode named by the original intent.
-		const previous = queueEntries(scope).filter((name) => JOB_NAME.test(name) && name.startsWith(".retired-") &&
-			identity(path.join(scope.queue, name)) === current.identity);
-		if (previous.length > 1) return false;
-		if (previous.length === 1) {
-			fs.renameSync(path.join(scope.queue, previous[0]), archive);
-			present = identity(archive);
-		}
+	const present = findArchive(scope, file, current);
+	if (present && present !== archive) {
+		verifyNoRelayWriters(path.join(present, "workers"));
+		verifyEphemeralRosterMetadata(present);
+		if (identity(present) !== current.identity) return false;
+		fs.renameSync(present, archive);
 	}
-	if (present && present !== current.identity) return false;
 	if (!current.detached) {
 		if (!present) return !requireProof;
-		// Persist detachment on both sides of the rename before deletion. Only
-		// then can a missing archive prove that removal already completed.
+		// Persist both sides of the rename before deletion so a later missing
+		// archive is proof that removal already completed.
 		if (!fsyncDirectoryBestEffort(scope.sessions)) return false;
 		writePending(file, { ...current, detached: true });
+	} else if (!fsyncDirectoryBestEffort(scope.queue)) {
+		// A retry may be seeing the marker rename from a failed sync.
+		return false;
 	}
 	return removeArchive(archive, current.identity);
 }
@@ -181,35 +200,31 @@ function processIntent(scope: CleanupScope, intent: CleanupIntent): boolean {
 	let file = "file" in intent ? intent.file : undefined;
 	const pending = "candidate" in intent ? intent.candidate : readPending(intent.file);
 	if (!pending) return true;
-	const original = identity(scope.root);
 	directory(path.dirname(scope.lease));
 	const existingLease = !!directory(scope.lease);
-	const generation = new RelayLifecycleLock(scope.lease).generation();
-	const finishSuperseded = () => {
-		if (!file) return true;
-		const current = readPending(file);
-		if (current && (current.identity !== pending.identity ||
-			("activity" in pending ? !("activity" in current) || current.activity !== pending.activity :
-				!("epoch" in current) || current.epoch !== pending.epoch) ||
-			!finishArchive(scope, file, current, false))) return false;
-		clearPending(file);
-		return true;
-	};
-
-	if ((!original && (!existingLease || !("activity" in pending))) ||
-		(original !== undefined && original !== pending.identity) || !matchesGeneration(pending, generation)) {
-		return finishSuperseded();
-	}
-
 	let superseded = false;
 	const complete = withClosedRelayRoster(scope.key, scope.launchCwd, {
 		existingLeaseOnly: existingLease,
+		preflightArchive() {
+			const current = file && readPending(file);
+			const archive = file && current && findArchive(scope, file, current);
+			if (archive) verifyNoRelayWriters(path.join(archive, "workers"));
+		},
 		inspect(root, heldGeneration) {
 			const current = file ? readPending(file) : pending;
+			if (!current) return "superseded";
 			const present = identity(root);
-			superseded = !current || !matchesGeneration(current, heldGeneration) ||
-				(present !== current.identity && (!!present || !file || !("activity" in current)));
-			return superseded ? "superseded" : "ready";
+			superseded = !matchesGeneration(current, heldGeneration) ||
+				(present !== current.identity && (!!present || !file));
+			// A successor's root and lease are out of scope. Its maintenance
+			// fence still serializes any changes to the older archive and marker.
+			if (superseded) return file ? "finish-only" : "superseded";
+			if (file && "epoch" in current && (present === current.identity || current.detached || findArchive(scope, file, current))) {
+				// The numeric head advanced for maintenance, not for a reopen.
+				// Bind the proven legacy intent to activity before any further retry.
+				writePending(file, { identity: current.identity, activity: heldGeneration.activity, detached: current.detached });
+			}
+			return "ready";
 		},
 		detach(root, heldGeneration) {
 			const current = file ? readPending(file) : pending;
@@ -222,19 +237,16 @@ function processIntent(scope: CleanupScope, intent: CleanupIntent): boolean {
 				intent.retries.set(scope.queue, current);
 				file = path.join(scope.queue, publishIntent(scope, bound));
 				intent.retries.set(scope.queue, true);
-			} else if (file && !("activity" in current)) {
-				writePending(file, bound);
 			}
 			if (!file || directory(archivePath(file))) throw new Error("Unverified relay cleanup archive target.");
 			fs.renameSync(root, archivePath(file));
 		},
 		finish() {
 			const current = file && readPending(file);
-			return Boolean(file && current && finishArchive(scope, file, current, true));
+			return Boolean(file && current && finishArchive(scope, file, current, !superseded));
 		},
 	});
 	if (!complete) return false;
-	if (superseded) return finishSuperseded();
 	if (file) clearPending(file);
 	return true;
 }
@@ -277,7 +289,13 @@ function clean(scope: CleanupScope, retries?: DirectRetries): boolean {
 		const current = queueEntries(scope).filter((name) => JOB_NAME.test(name));
 		const reserved = new Set(current.filter(isPendingEntry).map((name) => readPending(path.join(scope.queue, name))?.identity));
 		for (const name of current) {
-			if (!name.startsWith(".retired-") && !name.startsWith(".lease-retired-")) continue;
+			if (name.startsWith(".lease-retired-")) {
+				// No roster marker binds these older lease directories to an
+				// inode. Do not treat them as verified worker archives.
+				complete = false;
+				continue;
+			}
+			if (!name.startsWith(".retired-")) continue;
 			try {
 				const file = path.join(scope.queue, name);
 				const present = identity(file);

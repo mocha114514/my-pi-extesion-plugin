@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { RelayRpcClient } from "../../mpep/relay-mode/rpc-client.ts";
 import type { RelayWorkerManager } from "../../mpep/relay-mode/worker/manager.ts";
 import {
 	decodeNavigationReceipt,
@@ -9,10 +10,13 @@ import {
 	registerWorkerNavigation,
 } from "../../mpep/relay-mode/worker/navigation.ts";
 import { WorkerMutationQueue } from "../../mpep/relay-mode/worker/manager-queue.ts";
+import { NavigationDispatch } from "../../mpep/relay-mode/worker/navigation-dispatch.ts";
+import { parseTreeChannel, readTreeChannel } from "../../mpep/relay-mode/worker/tree-protocol.ts";
 
 const targetId = "entry";
 const oldSession = "old-session";
 const newSession = "new-session";
+const instanceId = "fixture-binding";
 
 async function managerFixture(client: Record<string, unknown>): Promise<RelayWorkerManager> {
 	const { RelayWorkerManager } = await import("../../mpep/relay-mode/worker/manager.ts");
@@ -47,53 +51,102 @@ test("navigation refuses a stale tree or outstanding RPC after preflight without
 		},
 		prompt() { assert.fail("navigation must not dispatch"); },
 	});
-	const stale = await worker.navigate({ targetId, expectedSessionId: oldSession });
+	const stale = await worker.navigate({ targetId, expectedSessionId: oldSession, expectedInstanceId: instanceId });
 	assert.equal(stale.outcome, "error");
 	assert.match(stale.message ?? "", /session identity changed.*read the current tree again/);
 	assert.deepEqual(callOrder, ["commands", "state"]);
 	callOrder.length = 0;
-	const fenced = await worker.navigate({ targetId, expectedSessionId: newSession });
+	const fenced = await worker.navigate({ targetId, expectedSessionId: newSession, expectedInstanceId: instanceId });
 	assert.equal(fenced.outcome, "busy");
 	assert.match(fenced.message ?? "", /outstanding RPC commands/);
 	assert.deepEqual(callOrder, ["commands", "state", "outstanding"]);
 });
 
-test("the worker helper independently rejects missing or stale expected session identity", async () => {
+test("dispatch pins the expected session and instance without changing the command name", async (t) => {
+	let sent: string | undefined;
+	const client = { prompt: async (message: string) => { sent = message; } } as unknown as RelayRpcClient;
+	const op = new NavigationDispatch({ targetId }, newSession, instanceId, () => {}, () => {});
+	t.after(() => op.retire());
+	const pending = op.dispatch(client);
+	assert.ok(sent?.startsWith(`/${NAVIGATION_COMMAND} ${op.nonce}:`));
+	const payload = JSON.parse(Buffer.from(sent.slice(sent.indexOf(":") + 1), "base64url").toString("utf8"));
+	assert.deepEqual(payload, { version: 2, expectedSessionId: newSession, expectedInstanceId: instanceId, request: { targetId } });
+	const result = { outcome: "noop", targetId, sessionId: newSession } as const;
+	assert.ok(op.claim(client, op.nonce, result));
+	op.finish(result);
+	assert.deepEqual(await pending, result);
+});
+
+test("worker refuses legacy, missing, and stale provenance before reading or moving the target", async (t) => {
 	let handler: ((args: string, ctx: ExtensionCommandContext) => Promise<void>) | undefined;
+	type FixtureEvent = (event: unknown, ctx?: ExtensionCommandContext) => void | Promise<void>;
+	const events = new Map<string, FixtureEvent>();
 	const pi = {
-		on() {},
+		on(name: string, fn: FixtureEvent) { events.set(name, fn); },
 		registerCommand(name: string, command: { handler: typeof handler }) {
 			if (name === NAVIGATION_COMMAND) handler = command.handler;
-		}
+		},
 	} as unknown as ExtensionAPI;
 	registerWorkerNavigation(pi);
 	assert.ok(handler);
 	const notices: string[] = [];
 	let entryReads = 0;
+	let moves = 0;
+	let leaf = "other-leaf";
+	const entry = { id: targetId, type: "message", message: { role: "assistant" } };
 	const ctx = {
 		ui: { notify: (message: string) => notices.push(message) },
 		sessionManager: {
 			getSessionId: () => newSession,
-			getLeafId: () => targetId,
-			getEntry: () => { entryReads++; return { id: targetId }; },
+			getLeafId: () => leaf,
+			getTree: () => [{ entry, children: [] }],
+			getEntry: () => { entryReads++; return entry; },
+			buildContextEntries: () => [],
 		},
 		isIdle: () => true,
 		hasPendingMessages: () => false,
-		navigateTree: () => assert.fail("unexpected branch change"),
+		navigateTree: async (id: string) => { moves++; leaf = id; return { cancelled: false }; },
 	} as unknown as ExtensionCommandContext;
-	const run = (expected: string) => handler!(encodeNavigationCommand("nonce", { targetId }, expected).split(" ")[1]!, ctx);
-	const unbound = Buffer.from(JSON.stringify({ version: 1, request: { targetId } })).toString("base64url");
-	await handler(`nonce:${unbound}`, ctx);
-	assert.match(notices.pop()!, /Invalid relay navigation command/);
-	await run(oldSession);
-	const stale = decodeNavigationReceipt(notices.pop()!)?.result;
-	assert.equal(stale?.outcome, "error");
-	assert.equal(stale?.sessionId, oldSession);
-	assert.match(stale?.message ?? "", /No navigation was performed/);
+	const shutdown = () => { events.get("session_shutdown")!(undefined); };
+	t.after(shutdown);
+	const start = async () => {
+		await events.get("session_start")!(undefined, ctx);
+		const capability = parseTreeChannel(notices.pop()!);
+		assert.ok(capability);
+		const tree = await readTreeChannel(capability);
+		assert.ok(tree.instanceId);
+		assert.notEqual(tree.instanceId, capability.token);
+		return tree.instanceId;
+	};
+	const run = async (sessionId: string, provenance: string) => {
+		await handler!(encodeNavigationCommand("nonce", { targetId }, sessionId, provenance).split(" ")[1]!, ctx);
+		return decodeNavigationReceipt(notices.pop()!)?.result;
+	};
+	const first = await start();
+	for (const version of [1, 2]) {
+		const unbound = Buffer.from(JSON.stringify({ version, expectedSessionId: newSession, request: { targetId } })).toString("base64url");
+		await handler(`nonce:${unbound}`, ctx);
+		const refusal = decodeNavigationReceipt(notices.pop()!);
+		assert.equal(refusal?.nonce, "nonce");
+		assert.equal(refusal.result.outcome, "error");
+		assert.match(refusal.result.message ?? "", /No navigation was performed/);
+	}
+	const staleSession = await run(oldSession, first);
+	assert.equal(staleSession?.sessionId, oldSession);
+	assert.match(staleSession.message ?? "", /session identity changed/);
+	shutdown();
+	assert.match((await run(newSession, first))?.message ?? "", /tree instance changed/);
+	const current = await start();
+	assert.notEqual(current, first);
+	const staleInstance = await run(newSession, first);
+	assert.equal(staleInstance?.outcome, "error");
+	assert.equal(staleInstance.sessionId, newSession);
+	assert.match(staleInstance.message ?? "", /tree instance changed/);
 	assert.equal(entryReads, 0);
-	await run(newSession);
-	assert.equal(decodeNavigationReceipt(notices.pop()!)?.result.outcome, "noop");
+	assert.equal(moves, 0);
+	assert.equal((await run(newSession, current))?.outcome, "navigated");
 	assert.equal(entryReads, 1);
+	assert.equal(moves, 1);
 });
 
 test("an abort acknowledgement or timeout during navigation does not prove cancellation", async () => {

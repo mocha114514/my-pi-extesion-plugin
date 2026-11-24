@@ -35,14 +35,16 @@ import {
 	NAVIGATION_COMMAND,
 	NAVIGATION_PREFIX,
 	validateExpectedSessionId,
+	validateExpectedInstanceId,
 	validateNavigationRequest,
-	type NavigationRequest,
+	type NavigationInput,
 	type NavigationResult,
 } from "./navigation.ts";
 import { NavigationDispatch } from "./navigation-dispatch.ts";
 import { fetchVerifiedTree, type VerifiedTree } from "./navigation-tree.ts";
 import {
 	decodeReleaseRefusal,
+	isReservedReleaseCommand,
 	RELEASE_CAPABILITY,
 	RELEASE_COMMAND,
 	RELEASE_IDENTITY_UNRESOLVED,
@@ -120,6 +122,7 @@ export class RelayWorkerManager {
 	private generationAbort = new AbortController();
 	private startingClient: RelayRpcClient | undefined;
 	private retiringClient: RelayRpcClient | undefined;
+	private detachRetiringExit?: () => void;
 	private startupPromise: Promise<void> | undefined;
 	private activeShutdownPromise: Promise<boolean> | undefined;
 	private deferredFinalizerStarted = false;
@@ -132,12 +135,14 @@ export class RelayWorkerManager {
 	private navigationGeneration = 0;
 	private lateNavigation?: { generation: number; receipt: LateNavigationReceipt };
 	// Same process and session ID do not imply the same branch for a stats request already in flight.
-	private readonly approvals = new WorkerApprovalBroker();
+	private approvals = new WorkerApprovalBroker();
 	private readonly compaction = new WorkerCompaction();
 	private readonly prompt = new WorkerPrompt();
 	private detachListeners: Array<() => void> = [];
 	private externalSessionWarnedFor: string | undefined;
 	private sessionIdentityConflict: string | undefined;
+	/** Keep the recorded relocation evidence separate from the next launch's cwd. */
+	private legacyPinCwd: string | undefined;
 
 	private resumedSession = false;
 	get isResumedSession(): boolean { return this.resumedSession; }
@@ -256,6 +261,7 @@ export class RelayWorkerManager {
 			inheritModel: this.inheritModel, inheritThinking: this.inheritThinking,
 		});
 		this.sessionIdentityConflict = loaded.conflict;
+		this.legacyPinCwd = loaded.legacyPinCwd;
 		return loaded;
 	}
 
@@ -368,7 +374,8 @@ export class RelayWorkerManager {
 		this.approvals.clearSeen();
 		this.lastStderr = undefined;
 
-		const sessionLookup = findExistingSessionFile(this.dir, this.meta.sessionId, true, this.meta.sessionFile);
+		const sessionLookup = findExistingSessionFile(this.dir, this.meta.sessionId, true, this.meta.sessionFile,
+			this.meta.pinFormat === undefined ? this.legacyPinCwd : undefined);
 		if (sessionLookup.recoveryBlocked) {
 			const msg = sessionLookup.reason ?? "Preserved recoverable worker transcript artifacts on disk.";
 			this.meta.lastError = msg;
@@ -386,8 +393,8 @@ export class RelayWorkerManager {
 			// Reserve fresh paths exclusively; never allow Pi to scan by ID. For
 			// recovered prefixes, pin the verified path before cwd alignment changes its header.
 			const file = sessionLookup.file ?? createWorkerSessionFile(this.dir, this.meta.sessionId, this.cwd);
-			if (this.meta.sessionFile !== file) {
-				const verified = { ...this.meta, sessionFile: file };
+			if (this.meta.sessionFile !== file || this.meta.pinFormat !== "exact-v1") {
+				const verified: WorkerMeta = { ...this.meta, sessionFile: file, pinFormat: "exact-v1" };
 				if (!this.writeMeta(verified, true)) throw new Error("Could not persist the verified worker transcript path.");
 				this.meta = verified;
 			}
@@ -422,6 +429,9 @@ export class RelayWorkerManager {
 
 		this.detachListeners.push(client.onEvent((event) => this.handleRpcEvent(client, event)));
 		this.detachListeners.push(client.onProcessExit(() => {
+			// A pipe failure does not end a remote mutation. A confirmed drain does.
+			if (this.client !== client) return;
+			this.compaction.retire(client);
 			this.dirLock.updateLockWorkerPid(undefined);
 		}));
 		this.detachListeners.push(client.onExit((code) => this.handleRpcExit(client, code)));
@@ -604,6 +614,7 @@ export class RelayWorkerManager {
 		const release = this.idleRelease;
 		if (release && !release.disturbed && this.approvals.size === 0 && drainedReleaseExit(client, code, release)) return;
 		this.navigation?.retire();
+		if (client.isProcessConfirmedDead()) this.compaction.retire(client);
 		this.cancelPendingApprovals();
 		if (this.activity.settleTimer) clearTimeout(this.activity.settleTimer);
 		this.activity.settleTimer = undefined;
@@ -635,7 +646,6 @@ export class RelayWorkerManager {
 
 	private clearTimersAndDetach(): RelayRpcClient | undefined {
 		this.navigation?.retire();
-		this.compaction.retire();
 		this.activity.clearTimers();
 		this.cancelPendingApprovals();
 		for (const detach of this.detachListeners) detach();
@@ -645,21 +655,40 @@ export class RelayWorkerManager {
 		return client;
 	}
 
+	private beginClientRetirement(): RelayRpcClient | undefined {
+		const client = this.clearTimersAndDetach();
+		if (!client) return this.retiringClient;
+		this.retiringClient = client;
+		// Stop detaches ordinary RPC handlers, but proof of drain can arrive
+		// after the stop attempt returns. Keep just this client's proof listener.
+		this.detachRetiringExit = client.onProcessExit(() => {
+			if (this.retiringClient !== client || !client.isProcessConfirmedDead()) return;
+			this.retireStoppedClient(client);
+			if (!this.disposed) this.hooks.onStateChange();
+		});
+		return client;
+	}
+
+	private retireStoppedClient(client: RelayRpcClient): void {
+		if (this.retiringClient !== client) return;
+		this.compaction.retire(client);
+		this.detachRetiringExit?.();
+		this.detachRetiringExit = undefined;
+		this.retiringClient = undefined;
+		// A delayed stop must never erase a replacement writer's lease evidence.
+		if (!this.client) this.dirLock.updateLockWorkerPid(undefined);
+	}
 
 	private cleanupClientSync(): boolean {
-		const client = this.clearTimersAndDetach() ?? this.retiringClient;
+		const client = this.beginClientRetirement();
 		if (!client) return true;
-		this.retiringClient = client;
 		try {
 			client.killSync();
 		} catch {
 			// Already terminated.
 		}
 		const dead = client.isProcessConfirmedDead();
-		if (dead) {
-			this.retiringClient = undefined;
-			this.dirLock.updateLockWorkerPid(undefined);
-		}
+		if (dead) this.retireStoppedClient(client);
 		return dead;
 	}
 
@@ -667,19 +696,9 @@ export class RelayWorkerManager {
 		if (sync) {
 			return this.cleanupClientSync();
 		}
-		if (this.activeShutdownPromise) {
-			const priorStopped = await this.activeShutdownPromise;
-			if (!priorStopped && !this.client && !this.retiringClient) {
-				return false;
-			}
-			// If prior shutdown finished and cleared retiringClient, no live child remains.
-			if (priorStopped && !this.client && !this.retiringClient) {
-				return true;
-			}
-		}
-		const client = this.clearTimersAndDetach() ?? this.retiringClient;
+		if (this.activeShutdownPromise) await this.activeShutdownPromise;
+		const client = this.beginClientRetirement();
 		if (!client) return true;
-		this.retiringClient = client;
 		const stopPromise = (async (): Promise<boolean> => {
 			try {
 				await client.gracefulStop(gracefulTimeoutMs);
@@ -687,12 +706,7 @@ export class RelayWorkerManager {
 				client.killSync();
 			}
 			const confirmedDead = client.isProcessConfirmedDead();
-			if (confirmedDead) {
-				if (this.retiringClient === client) {
-					this.retiringClient = undefined;
-				}
-				this.dirLock.updateLockWorkerPid(undefined);
-			}
+			if (confirmedDead) this.retireStoppedClient(client);
 			return confirmedDead;
 		})();
 		this.activeShutdownPromise = stopPromise;
@@ -855,7 +869,7 @@ export class RelayWorkerManager {
 				}
 			}
 			const pending = this.approvals.size > 0 ? ` An approval is pending; inspect ${this.approvalListCall()} before recovery.` : "";
-			const reason = outcome === "closed" ? "The process tree drained, but idle release could not commit" : "Could not confirm a clean idle worker shutdown";
+			const reason = outcome === "closed" ? "The managed process scope drained, but idle release could not commit" : "Could not confirm a clean idle worker shutdown";
 			const message = `${reason}; writer ownership was not released.${pending} Inspect ${this.statusCall()}. ${this.recoveryGuidance()}`;
 			if (!this.disposed && this.status !== "crashed") {
 				this.meta.lastError = message;
@@ -866,8 +880,10 @@ export class RelayWorkerManager {
 			this.idleRelease = undefined;
 			if (this.backgroundRpcAllowed(client)) {
 				if (attempt.resumeSettlement) this.activity.scheduleSettleConfirm(client);
+				// Reconciliation owns the stats sample and its retry. A second timer can
+				// otherwise supersede that sample while the worker is still answering it.
 				if (attempt.resumeCompaction) void this.activity.reconcileAfterCompaction(client);
-				if (this.activity.pendingStatsHydration) this.activity.schedulePendingStatsHydration(client);
+				else if (this.activity.pendingStatsHydration) this.activity.schedulePendingStatsHydration(client);
 			}
 		}
 	}
@@ -936,7 +952,7 @@ export class RelayWorkerManager {
 		this.assertNoNavigation();
 		const opSignal = this.operationSignal(signal);
 		const command = message.trim().split(/\s+/, 1)[0];
-		if (command === `/${RELEASE_COMMAND}`) {
+		if (isReservedReleaseCommand(command)) {
 			throw new Error(`Reserved worker command; use relay_worker({ action: "release", workerId: "${this.workerId}" }) instead.`);
 		}
 		if (command === `/${COMPACT_COMMAND}`) throw new Error(`Reserved worker command; use ${this.controlCall("compact")} instead.`);
@@ -988,11 +1004,12 @@ export class RelayWorkerManager {
 			this.activity.sawAgentEnd || this.activity.runStartedAt !== undefined || this.activity.activeTools.size > 0;
 	}
 
-	async navigate(input: NavigationRequest & { expectedSessionId: string }, signal?: AbortSignal): Promise<NavigationResult> {
+	async navigate(input: NavigationInput, signal?: AbortSignal): Promise<NavigationResult> {
 		this.assertAcceptingWork();
 		signal = this.operationSignal(signal);
-		const { expectedSessionId: suppliedSessionId, ...options } = input;
+		const { expectedSessionId: suppliedSessionId, expectedInstanceId: suppliedInstanceId, ...options } = input;
 		const expectedSessionId = validateExpectedSessionId(suppliedSessionId);
+		const expectedInstanceId = validateExpectedInstanceId(suppliedInstanceId);
 		const request = validateNavigationRequest(options);
 		const gen = this.generation;
 		this.assertActive(gen, signal);
@@ -1016,6 +1033,7 @@ export class RelayWorkerManager {
 		const op: NavigationDispatch = new NavigationDispatch(
 			request,
 			expectedSessionId,
+			expectedInstanceId,
 			() => this.hooks.onStateChange(),
 			() => {
 				if (this.navigation !== op) return;
@@ -1053,7 +1071,7 @@ export class RelayWorkerManager {
 					return result;
 				}
 				this.navigationRun = this.activity.runGeneration;
-				return await op.dispatch(client, expectedSessionId, signal);
+				return await op.dispatch(client, signal);
 			}, signal);
 		} catch (error) {
 			// Only failures before dispatch get here; the dispatch owns post-write uncertainty.
@@ -1202,7 +1220,9 @@ export class RelayWorkerManager {
 				this.lastStderr = undefined;
 				this.activity.contextTokens = 0;
 				this.activity.turns = 0;
-				this.approvals.clearSeen();
+				// Late local writes still belong to the old session, including their
+				// audit records. They cannot repopulate this session's new broker.
+				this.approvals = new WorkerApprovalBroker();
 				this.meta = {
 					sessionId: randomUUID(),
 					launchDefaults: this.meta.launchDefaults ?? this.creationDefaults(),
@@ -1251,7 +1271,9 @@ export class RelayWorkerManager {
 			const result = await this.compaction.dispatch(client, unknown, signal);
 			if (result === "busy") throw new Error("Worker became busy; compaction did not run.");
 			if (result !== "ok") throw new Error(result.slice(4) || "Worker compaction failed.");
-			await waitWithSignal(this.refreshStateFromRpc(client), signal);
+			// ACK and the matching receipt already established the result. Cancellation
+			// may stop waiting for the optional stats sample but cannot undo compaction.
+			await waitWithSignal(this.refreshStateFromRpc(client), signal).catch(() => undefined);
 			return "Worker context compaction completed.";
 		}, signal);
 	}
@@ -1313,6 +1335,9 @@ export class RelayWorkerManager {
 		return {
 			status: this.status,
 			navigation: this.navigation?.phase,
+			compaction: this.compaction.snapshot(),
+			// The durable fence also blocks reopening before a cold start changes status.
+			...(releaseIdentityUnresolved(this.dir) ? { archiveRecoveryBlocked: true as const } : {}),
 			lateNavigation: lateNavigation?.generation === this.generation ? structuredClone(lateNavigation.receipt) : undefined,
 			alive: Boolean(this.client?.alive),
 			physicalAlive: this.hasLiveProcess(),
@@ -1373,7 +1398,9 @@ export class RelayWorkerManager {
 	private finishDisposal(preserveEphemeralDir: boolean): void {
 		if (!this.dirLock.releaseOwnership()) return;
 		if (this.ownsRoster) {
-			this.roster?.close();
+			// A failed lease publication remains retryable. Do not advertise cleanup
+			// or retire the archive before every lease owned by this store is closed.
+			if (this.roster?.close() === false) return;
 			if (this.ephemeral && !preserveEphemeralDir) {
 				cleanupPreservedEphemeralWorkerDir(this.storageKey, this.launchCwd);
 			}
@@ -1404,7 +1431,7 @@ export class RelayWorkerManager {
 
 		const tryFinalize = () => {
 			if (retiring && !retiring.isProcessConfirmedDead()) return;
-			if (this.retiringClient === retiring) this.retiringClient = undefined;
+			if (retiring) this.retireStoppedClient(retiring);
 			this.finishDisposal(preserveEphemeralDir);
 			if (!this.cleanupCompleted) return;
 			if (pollTimer) clearInterval(pollTimer);

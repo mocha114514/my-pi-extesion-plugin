@@ -62,5 +62,14 @@ function workerStatus(row: RelayRosterRow, now: number): [Parameters<Theme["fg"]
 export function formatRelayRosterRow(row: RelayRosterRow, theme: RelayRosterTheme, now = Date.now()): string {
 	const [color, status] = workerStatus(row, now);
 	const id = sanitizeRelayText(row.workerId) || t("relay.roster.unknownWorker");
-	return `${theme.fg("text", id)} ${theme.fg("dim", "—")} ${theme.fg(color, status)}`;
+	const parts = [`${theme.fg("text", id)} ${theme.fg("dim", "—")} ${theme.fg(color, status)}`];
+	const zh = getLocale() === "zh-CN";
+	// Keep the lifecycle/approval status visible alongside independent gates.
+	if (row.snapshot?.archiveRecoveryBlocked) {
+		parts.push(theme.fg("warning", zh ? "归档恢复受阻" : "Archive recovery blocked"));
+	}
+	if ((row.state === "live" || row.state === "crashed") && row.snapshot?.compaction?.pending) {
+		parts.push(theme.fg("warning", zh ? "压缩结果待确认" : "Compaction pending confirmation"));
+	}
+	return parts.join(theme.fg("dim", " · "));
 }

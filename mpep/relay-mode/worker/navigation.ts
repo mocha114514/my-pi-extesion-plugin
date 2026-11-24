@@ -13,6 +13,8 @@ export type NavigationRequest = {
 	label?: string;
 };
 
+export type NavigationInput = NavigationRequest & { expectedSessionId: string; expectedInstanceId: string };
+
 export type NavigationResult = {
 	outcome: "navigated" | "noop" | "not_found" | "busy" | "cancelled" | "error" | "unknown";
 	targetId: string;
@@ -26,10 +28,13 @@ export type NavigationResult = {
 };
 
 const MAX_REQUEST_BYTES = 32 * 1024;
+const MAX_COMMAND_BYTES = MAX_REQUEST_BYTES + 4 * 1024;
 const MAX_RECEIPT_BYTES = 1024 * 1024;
 // Reserve room for leaf IDs and diagnostics even if hooks change the landing leaf.
 const MAX_EDITOR_JSON_BYTES = MAX_RECEIPT_BYTES - 16 * 1024;
 const MAX_NONCE_LENGTH = 128;
+const COMMAND_VERSION = 2;
+const COMMAND_FIELDS = new Set(["version", "expectedSessionId", "expectedInstanceId", "request"]);
 const REQUEST_FIELDS = new Set(["targetId", "summarize", "customInstructions", "replaceInstructions", "label"]);
 const RESULT_FIELDS = new Set([
 	"outcome", "targetId", "sessionId", "oldLeafId", "newLeafId", "editorText", "summary", "warnings", "message",
@@ -77,6 +82,11 @@ function jsonBytes(json: string): number {
 
 export function validateExpectedSessionId(value: unknown): string {
 	if (!isId(value)) throw new Error("Navigation requires a valid expectedSessionId from the same relay_status tree response as targetId.");
+	return value;
+}
+
+export function validateExpectedInstanceId(value: unknown): string {
+	if (!isId(value)) throw new Error("Navigation requires a valid expectedInstanceId from the same relay_status tree response as targetId.");
 	return value;
 }
 
@@ -137,10 +147,21 @@ function decodeEnvelope(value: string, limit: number): { nonce: string; payload:
 	}
 }
 
-export function encodeNavigationCommand(nonce: string, request: NavigationRequest, expectedSessionId: string): string {
+export function encodeNavigationCommand(
+	nonce: string, request: NavigationRequest, expectedSessionId: string, expectedInstanceId: string,
+): string {
 	if (typeof nonce !== "string" || !isNonce(nonce)) throw new Error("Invalid relay navigation nonce.");
-	const payload = { version: 1, expectedSessionId: validateExpectedSessionId(expectedSessionId), request: validateNavigationRequest(request) };
-	return `/${NAVIGATION_COMMAND} ${nonce}:${encodeJson(JSON.stringify(payload))}`;
+	// Keep the registered name stable so an older helper consumes the prompt and
+	// rejects v2, rather than Pi interpreting a renamed command as model input.
+	const payload = {
+		version: COMMAND_VERSION,
+		expectedSessionId: validateExpectedSessionId(expectedSessionId),
+		expectedInstanceId: validateExpectedInstanceId(expectedInstanceId),
+		request: validateNavigationRequest(request),
+	};
+	const json = JSON.stringify(payload);
+	if (jsonBytes(json) > MAX_COMMAND_BYTES) throw new Error("Navigation command is too large.");
+	return `/${NAVIGATION_COMMAND} ${nonce}:${encodeJson(json)}`;
 }
 
 function isNavigationResult(value: unknown): value is NavigationResult {
@@ -313,7 +334,7 @@ function sendReceipt(ui: ExtensionCommandContext["ui"], nonce: string, result: N
 
 /** Register only inside the RPC worker. The command owns one navigation at a time. */
 export function registerWorkerNavigation(pi: ExtensionAPI): void {
-	registerWorkerTreeChannel(pi);
+	const readInstanceId = registerWorkerTreeChannel(pi);
 	// Separate unrelated tree operations from those initiated by our command.
 	// Descendant hooks can still navigate, so each event also needs a structural match.
 	const activeTree = new AsyncLocalStorage<TreeCapture>();
@@ -355,40 +376,48 @@ export function registerWorkerNavigation(pi: ExtensionAPI): void {
 	pi.registerCommand(NAVIGATION_COMMAND, {
 		description: "Internal relay-mode command: navigate the worker session tree only if idle.",
 		handler: async (args, ctx) => {
-			const envelope = decodeEnvelope(args, MAX_REQUEST_BYTES + 1024);
+			const envelope = decodeEnvelope(args, MAX_COMMAND_BYTES);
 			const ui = ctx.ui;
-			if (!envelope || !isRecord(envelope.payload) || envelope.payload.version !== 1 ||
-				!Object.hasOwn(envelope.payload, "expectedSessionId") || !isId(envelope.payload.expectedSessionId) ||
-				!isRecord(envelope.payload.request) || !isId(envelope.payload.request.targetId)) {
+			const payload = envelope?.payload;
+			if (!envelope || !isRecord(payload) || !Object.hasOwn(payload, "expectedSessionId") || !isId(payload.expectedSessionId) ||
+				!isRecord(payload.request) || !Object.hasOwn(payload.request, "targetId") || !isId(payload.request.targetId)) {
 				ui.notify("Invalid relay navigation command.", "error");
 				return;
 			}
-			const targetId = envelope.payload.request.targetId;
-			const session = ctx.sessionManager;
-			const sessionId = session.getSessionId();
-			if (!isId(sessionId)) {
-				ui.notify("Relay navigation cannot identify the worker session.", "error");
-				return;
-			}
-			// Forked sessions can contain identical entry IDs. Refuse a stale preflight rather than
-			// navigating a different session that happens to contain the client's target.
-			const expected = envelope.payload.expectedSessionId;
-			if (expected !== sessionId) {
-				sendReceipt(ui, envelope.nonce, {
-					outcome: "error", targetId, sessionId: expected,
-					message: `Worker switched to session ${sessionId} before dispatch. No navigation was performed.`,
-				});
-				return;
-			}
+			const { expectedSessionId: sessionId, expectedInstanceId, request: options } = payload;
+			const targetId = payload.request.targetId;
 			const reply = (result: Omit<NavigationResult, "targetId" | "sessionId">) => {
 				sendReceipt(ui, envelope.nonce, { ...result, targetId, sessionId });
 			};
+			if (!hasOnly(payload, COMMAND_FIELDS) || !Object.hasOwn(payload, "version") || payload.version !== COMMAND_VERSION ||
+				!Object.hasOwn(payload, "expectedInstanceId") || !isId(expectedInstanceId)) {
+				// A v1 caller still receives a correlated, terminal refusal.
+				reply({ outcome: "error", message: "Unsupported or unbound navigation command. No navigation was performed; read the current tree again." });
+				return;
+			}
+			// Even the same archive and entry IDs can belong to a new worker binding.
+			// Check the live instance before reading the target or invoking Pi's mutation.
+			const staleInstance = () => readInstanceId() !== expectedInstanceId;
+			const staleInstanceResult = {
+				outcome: "error", message: "Worker tree instance changed or is unavailable. No navigation was performed; read the current tree again.",
+			} as const;
+			if (staleInstance()) {
+				reply(staleInstanceResult);
+				return;
+			}
+			let session: SessionReader;
 			let oldLeafId: LeafId | undefined;
 			let request: NavigationRequest;
 			let base: LeafId;
 			let editor: ReturnType<typeof readEditorContent>;
 			try {
-				request = validateNavigationRequest(envelope.payload.request);
+				session = ctx.sessionManager;
+				const currentSessionId = session.getSessionId();
+				if (!isId(currentSessionId) || currentSessionId !== sessionId) {
+					reply({ outcome: "error", message: "Worker session identity changed or is unavailable. No navigation was performed; read the current tree again." });
+					return;
+				}
+				request = validateNavigationRequest(options);
 				oldLeafId = readLeaf(session);
 				if (navigating || !ctx.isIdle() || ctx.hasPendingMessages()) {
 					reply({ outcome: "busy", oldLeafId, newLeafId: oldLeafId });
@@ -415,6 +444,10 @@ export function registerWorkerNavigation(pi: ExtensionAPI): void {
 				return;
 			}
 
+			if (staleInstance()) {
+				reply(staleInstanceResult);
+				return;
+			}
 			const capture: TreeCapture = {
 				session, sessionId, oldLeafId, targetId, base, summarize: request.summarize === true,
 				open: true, possibleStarts: 0, events: 0, matches: 0,
@@ -436,7 +469,7 @@ export function registerWorkerNavigation(pi: ExtensionAPI): void {
 				navigating = false;
 			}
 
-			const newLeafId = observedLeaf(ctx, capture);
+			const newLeafId = staleInstance() ? undefined : observedLeaf(ctx, capture);
 			if (cancelled !== false) {
 				if (cancelled === true && capture.events === 0 && newLeafId === oldLeafId) {
 					reply({ outcome: "cancelled", oldLeafId, newLeafId });

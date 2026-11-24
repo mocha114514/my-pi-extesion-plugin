@@ -2,24 +2,26 @@ import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { installMcpOwnership } from "./release-mcp.ts";
+import { installMcpOwnership, type McpChildOwnership } from "./release-mcp.ts";
 
 export interface ReleaseRuntime {
 	pendingNextTurn(ctx: ExtensionContext): boolean | undefined;
-	ownsMcpChild(pid: number): boolean;
+	ownsMcpChild: McpChildOwnership;
 }
 
 // Resolve the executable actually running the worker, not a possibly different Pi
 // installation resolved by the extension loader. Never consult user settings here.
-function findPi(): { root: string; entry: string } | undefined {
+function findPi(): { root: string; bundle: boolean } | undefined {
 	try {
-		const entry = fs.realpathSync(process.argv[1]!);
+		if (!process.argv[1]) return;
+		const entry = fs.realpathSync(process.argv[1]);
 		let root = path.dirname(entry);
-		if (path.basename(root) === "bundle") root = path.dirname(root);
+		const bundle = path.basename(root) === "bundle";
+		if (bundle) root = path.dirname(root);
 		if (path.basename(root) !== "dist") return;
 		root = path.dirname(root);
 		const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-		if (pkg.name === "@earendil-works/pi-coding-agent" || pkg.name === "@mariozechner/pi-coding-agent") return { root, entry };
+		if (pkg.name === "@earendil-works/pi-coding-agent" || pkg.name === "@mariozechner/pi-coding-agent") return { root, bundle };
 	} catch { /* An unsupported launcher has no quiescence proof. */ }
 }
 
@@ -38,10 +40,10 @@ const observerKey = Symbol.for("mpep.relay.release.idle-observer.v1");
 const carrier = process as NodeJS.Process & { [observerKey]?: IdleObserver };
 const observer = carrier[observerKey] ??= { patched: new WeakSet<object>() };
 
-function installIdleProbe(root: string, entry: string): void {
+function installIdleProbe(root: string, bundle: boolean): void {
 	try {
 		const host = createRequire(path.join(root, "package.json"));
-		const api = path.basename(path.dirname(entry)) === "bundle" ? "./dist/bundle/index.js" : "./dist/index.js";
+		const api = bundle ? "./dist/bundle/index.js" : "./dist/index.js";
 		const proto = host(api).AgentSession?.prototype;
 		if (!proto || observer.patched.has(proto)) return;
 		const idle = Object.getOwnPropertyDescriptor(proto, "isIdle");
@@ -52,9 +54,10 @@ function installIdleProbe(root: string, entry: string): void {
 			get(this: { sessionManager: ExtensionContext["sessionManager"]; _pendingNextTurnMessages?: unknown }) {
 				// Observe only the queue length on the actual session behind this context.
 				// In particular, no extension registration order or message contents matter.
-				if (observer.probe && this.sessionManager === observer.probe.manager) {
+				const activeProbe = observer.probe;
+				if (activeProbe && this.sessionManager === activeProbe.manager) {
 					const queue = this._pendingNextTurnMessages;
-					if (Array.isArray(queue)) observer.probe.pending = queue.length !== 0;
+					if (Array.isArray(queue)) activeProbe.pending = activeProbe.pending === true || queue.length !== 0;
 				}
 				return getIdle.call(this);
 			},
@@ -66,19 +69,18 @@ function installIdleProbe(root: string, entry: string): void {
 /** Called only in the relay worker. Probe the live Pi session even if another extension queued first. */
 export function workerReleaseRuntime(): ReleaseRuntime {
 	const host = findPi();
-	if (host) installIdleProbe(host.root, host.entry);
+	if (host) installIdleProbe(host.root, host.bundle);
 	return {
 		pendingNextTurn(ctx) {
 			const probe: IdleProbe = { manager: ctx.sessionManager };
 			const prior = observer.probe;
 			observer.probe = probe;
 			try {
-				ctx.isIdle();
-				return probe.pending;
+				return ctx.isIdle() ? probe.pending : undefined;
 			} finally {
 				observer.probe = prior;
 			}
 		},
-		ownsMcpChild: host ? installMcpOwnership(host.root) : () => false,
+		ownsMcpChild: host ? installMcpOwnership(host.root, host.bundle) : () => false,
 	};
 }

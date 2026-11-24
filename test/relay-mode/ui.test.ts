@@ -6,6 +6,7 @@ import test from "node:test";
 import type { ExtensionContext, KeybindingsManager as AppKeys } from "@earendil-works/pi-coding-agent";
 import {
 	Container,
+	getKeybindings,
 	KeybindingsManager,
 	setKeybindings,
 	stripTerminalSequences,
@@ -60,12 +61,12 @@ function event(type: TuiMouseEvent["type"], y: number, extra: Partial<TuiMouseEv
 	};
 }
 
-function panelFixture(rows: number, roster: () => readonly RelayRosterRow[]) {
+function panelFixture(rows: number, roster: () => readonly RelayRosterRow[], getInputHost?: () => TUI) {
 	let session = false;
 	let defaultEnabled = false;
 	let closed = false;
 	const panel = new RelayModePanel({
-		theme, rows: () => rows, readRoster: roster,
+		theme, rows: () => rows, readRoster: roster, getInputHost,
 		getSessionEnabled: () => session, getDefaultEnabled: () => defaultEnabled, isBusy: () => false,
 		onToggleSession: (next) => { session = next; },
 		onToggleDefault: (next) => { defaultEnabled = next; },
@@ -212,6 +213,32 @@ test("shared formatter distinguishes lifecycle, navigation, and running details 
 		"worker A — Tree navigation unconfirmed");
 });
 
+test("shared roster and panel keep archive and compaction warnings distinct from worker lifecycle", () => {
+	const blocked: RelayRosterRow = {
+		workerId: "blocked", state: "crashed", snapshot: snapshot("crashed", {
+			archiveRecoveryBlocked: true, shutdownUncertain: true,
+		}),
+	};
+	const compact: RelayRosterRow = {
+		workerId: "compact", state: "live", snapshot: snapshot("idle", { compaction: { pending: true } }),
+	};
+	const crashed: RelayRosterRow = {
+		workerId: "crashed", state: "crashed", snapshot: snapshot("crashed", { compaction: { pending: true } }),
+	};
+	const released: RelayRosterRow = { ...crashed, workerId: "parked", state: "released" };
+	assert.equal(formatRelayRosterRow(blocked, theme), "blocked — Shutdown unconfirmed · Archive recovery blocked");
+	assert.match(formatRelayRosterRow(compact, theme), /Idle · Compaction pending confirmation/);
+	assert.match(formatRelayRosterRow(crashed, theme), /Crashed · Compaction pending confirmation/);
+	assert.equal(formatRelayRosterRow(released, theme), "parked — Released");
+	const f = panelFixture(32, () => [blocked, compact, crashed, released]);
+	const screen = f.panel.render(68).join("\n");
+	assert.match(screen, /Shutdown unconfirmed · Archive recovery blocked/);
+	assert.match(screen, /Crashed · Compaction pending confirmation/);
+	assert.match(screen, /parked — Released/);
+	assert.doesNotMatch(screen, /parked[^\n]*Compaction pending confirmation/);
+	assert.match(screen, /Done/);
+});
+
 test("inactive narrow panel scrolls a tall roster without moving or disabling its controls", () => {
 	let roster: RelayRosterRow[] = Array.from({ length: 40 }, (_, index) => ({
 		workerId: `w${String(index + 1).padStart(2, "0")}`, state: "released",
@@ -297,6 +324,65 @@ test("roster pagination honors remapped Pi selection keys before local aliases",
 	panel.handleInput("k");
 	assert.match(panel.render(30).join("\n"), /r1 — Released/);
 	assert.equal(toggles, 0);
+});
+
+test("shortcut hints assign Enter/Return and reordered modifiers to the first dispatch action", () => {
+	const keys = new KeybindingsManager(TUI_KEYBINDINGS, {
+		"tui.select.confirm": ["enter", "return", "shift+ctrl+f"],
+		"tui.select.pageUp": ["ctrl+shift+f", "pageUp"],
+		"tui.select.pageDown": "return",
+		"tui.select.cancel": ["esc", "escape"],
+	});
+	const previous = getKeybindings();
+	setKeybindings(keys);
+	try {
+		const f = panelFixture(24, () => Array.from({ length: 30 }, (_, n) => ({ workerId: `r${n + 1}`, state: "released" })));
+		const text = () => f.panel.render(88).join("\n");
+		assert.match(text(), /Click\/Enter\/Ctrl\+Shift\+F activate · Esc close/);
+		assert.match(text(), /Wheel\/PgUp scroll workers/);
+		assert.doesNotMatch(text(), /Return|Esc\/Esc|PgDn/);
+		f.panel.handleInput("\x1b[B"); // Select Default.
+		f.panel.handleInput("\r"); // Matches both confirm and the hidden Page Down binding.
+		assert.equal(f.defaultEnabled(), true);
+		assert.match(text(), /r1 — Released/); // It did not page the roster.
+	} finally {
+		setKeybindings(previous);
+	}
+});
+
+test("fullscreen suppresses the host search shortcut but leaves viewport paging available to the panel", () => {
+	const previous = getKeybindings();
+	setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS, {
+		"tui.select.pageUp": ["shift+ctrl+d", "pageUp"],
+		"tui.select.pageDown": ["shift+ctrl+f", "pageDown"],
+	}));
+	try {
+		for (const fullscreen of [false, true]) {
+			const { tui, terminal } = tuiFixture(fullscreen, 100);
+			let debugCalls = 0;
+			tui.onDebug = () => { debugCalls++; };
+			try {
+				const f = panelFixture(24, () => Array.from({ length: 40 }, (_, n) => ({ workerId: `r${n + 1}`, state: "released" })), () => tui);
+				tui.showOverlay(f.panel, { width: 90 });
+				const text = () => f.panel.render(90).join("\n");
+				assert.match(text(), fullscreen ? /Wheel\/PgUp\/PgDn scroll workers/ : /Wheel\/PgUp\/Ctrl\+Shift\+F\/PgDn scroll workers/);
+				assert.doesNotMatch(text(), /Ctrl\+Shift\+D/);
+				terminal.send("\x1b[100;6u"); // Ctrl+Shift+D is global when the renderer has a debug handler.
+				assert.equal(debugCalls, 1);
+				assert.match(text(), /r1 — Released/);
+				terminal.send("\x1b[6~"); // A focused overlay still receives Page Down in fullscreen.
+				assert.doesNotMatch(text(), /r1 — Released/);
+				terminal.send("\x1b[5~");
+				assert.match(text(), /r1 — Released/);
+				terminal.send("\x1b[102;6u"); // Ctrl+Shift+F goes to fullscreen search before the overlay.
+				assert.equal(text().includes("r1 — Released"), fullscreen);
+			} finally {
+				tui.stop();
+			}
+		}
+	} finally {
+		setKeybindings(previous);
+	}
 });
 
 test("fullscreen uses the host's rendered Container dock cache and never measures during a hover hit", () => {

@@ -1,15 +1,17 @@
 import { execFileSync, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomInt, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { RelayProcessContainment, RelayProcessSpec } from "./process-containment.ts";
+import { decodeWindowsWriterExitReceipt, WINDOWS_WRITER_EXIT_RECEIPT_MAX_BYTES } from "./process-windows-exit.ts";
 
 const powershell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 const source = fileURLToPath(new URL("./process-windows-job.cs", import.meta.url));
-const stateFiles = ["creating", "pid.tmp", "pid", "go", "stop", "drained", "members-request", "members-response.tmp", "members-response"];
+const writerExitFile = "writer-exit";
+const stateFiles = ["pid.tmp", "pid", "go", "stop", writerExitFile, "members-request", "members-response.tmp", "members-response"];
 const pollMs = 25;
 const stopMs = 4_000;
 const syncWait = new Int32Array(new SharedArrayBuffer(4));
@@ -34,8 +36,10 @@ function windowsOwnerStart(): string {
 	return ownerStart = measured;
 }
 
-/** Ask the owner of the exact anonymous Job, without inheriting another Job handle. */
-export function windowsManagedRelayMembers(dir: string): number[] | undefined {
+export type WindowsProcessInstances = ReadonlyMap<number, string>;
+
+/** Ask the owner of the exact anonymous Job for PID and native FILETIME pairs. */
+export function windowsManagedRelayMembers(dir: string): WindowsProcessInstances | undefined {
 	if (!isAbsolute(dir)) return;
 	const request = join(dir, "members-request");
 	const response = join(dir, "members-response");
@@ -54,11 +58,16 @@ export function windowsManagedRelayMembers(dir: string): number[] | undefined {
 			if (!reply.endsWith("\n")) return;
 			const [token, list, extra] = reply.slice(0, -1).split(":");
 			if (token === nonce) {
-				if (extra !== undefined || !list || !/^[1-9]\d{0,9}(?:,[1-9]\d{0,9})*$/.test(list)) return;
-				const pids = list.split(",").map(Number);
-				if (pids.includes(process.pid) && pids.every(pid => pid <= 0x7fffffff) && new Set(pids).size === pids.length) {
-					return pids.filter(pid => pid !== process.pid);
+				if (extra !== undefined || !list) return;
+				const members = new Map<number, string>();
+				for (const entry of list.split(",")) {
+					const pair = /^([1-9]\d{0,9})@([1-9]\d{0,18})$/.exec(entry);
+					if (!pair) return;
+					const pid = Number(pair[1]);
+					if (pid > 0x7fffffff || members.has(pid)) return;
+					members.set(pid, pair[2]);
 				}
+				if (members.delete(process.pid)) return members;
 				return;
 			}
 		} catch (error) {
@@ -86,15 +95,25 @@ export function launchWindowsRelayProcess(spec: RelayProcessSpec): RelayProcessC
 		try { fs.rmdirSync(dir); } catch { /* Private state only. */ }
 	};
 
+	// Only the native supervisor's exit status proves drain. Separate random
+	// receipts distinguish a writer exit of zero from every non-clean drain;
+	// a file can provide diagnostics, never either of those proofs.
+	const drainCode = randomInt(0x10000000, 0x7fffffff);
+	let cleanDrainCode: number;
+	do { cleanDrainCode = randomInt(0x10000000, 0x7fffffff); } while (cleanDrainCode === drainCode);
+	const writerExitKey = randomBytes(32);
 	const command = [
 		"$ErrorActionPreference = 'Stop'",
+		"$drainCode = [int]$env:MPEP_RELAY_JOB_DRAIN_CODE; $env:MPEP_RELAY_JOB_DRAIN_CODE = $null",
+		"$cleanCode = [int]$env:MPEP_RELAY_JOB_CLEAN_CODE; $env:MPEP_RELAY_JOB_CLEAN_CODE = $null",
+		"$exitKey = $env:MPEP_RELAY_JOB_EXIT_KEY; $env:MPEP_RELAY_JOB_EXIT_KEY = $null",
 		"$source = $env:MPEP_RELAY_JOB_SOURCE; $env:MPEP_RELAY_JOB_SOURCE = $null",
 		"$dir = $env:MPEP_RELAY_JOB_DIR; $env:MPEP_RELAY_JOB_DIR = $null",
 		"$app = $env:MPEP_RELAY_JOB_APP; $env:MPEP_RELAY_JOB_APP = $null",
 		"$line = $env:MPEP_RELAY_JOB_LINE; $env:MPEP_RELAY_JOB_LINE = $null",
 		"Add-Type -LiteralPath $source",
 		"$env:MPEP_RELAY_PROCESS_SCOPE = 'win32:' + $dir",
-		`exit ([MpepRelayJob]::Run(${process.pid}, ${start}, $dir, $app, $line))`,
+		`exit ([MpepRelayJob]::Run(${process.pid}, ${start}, $dir, $app, $line, $drainCode, $cleanCode, $exitKey))`,
 	].join("; ");
 	let proc;
 	try {
@@ -106,6 +125,9 @@ export function launchWindowsRelayProcess(spec: RelayProcessSpec): RelayProcessC
 				MPEP_RELAY_JOB_DIR: dir,
 				MPEP_RELAY_JOB_APP: spec.command,
 				MPEP_RELAY_JOB_LINE: commandLine,
+				MPEP_RELAY_JOB_DRAIN_CODE: String(drainCode),
+				MPEP_RELAY_JOB_CLEAN_CODE: String(cleanDrainCode),
+				MPEP_RELAY_JOB_EXIT_KEY: writerExitKey.toString("base64"),
 			},
 			// Windows PowerShell needs ordinary console startup. If libuv's job
 			// kills the helper on owner death, its own job handle closes as well.
@@ -117,22 +139,59 @@ export function launchWindowsRelayProcess(spec: RelayProcessSpec): RelayProcessC
 		throw error;
 	}
 
+	const helperPid = proc.pid || undefined;
 	let stopped = false;
 	let finished = false;
-	let drained = false;
-	const confirmed = () => {
-		if (!finished && !drained) drained = fs.existsSync(file("drained"));
-		return proc.pid === undefined || drained;
-	};
-	const finish = () => {
-		// An exited helper that did not begin CreateProcess cannot have a
-		// writer. Otherwise only native Job accounting can confirm drain.
-		drained = confirmed() || !fs.existsSync(file("creating"));
+	let receipt: { helperCode: number; writerCode: number | null } | undefined;
+	const confirmed = () => helperPid === undefined || receipt !== undefined;
+
+	function readWriterExitCode(): number | null {
+		try {
+			const diagnostic = file(writerExitFile);
+			const stat = fs.lstatSync(diagnostic);
+			if (!stat.isFile() || stat.size > WINDOWS_WRITER_EXIT_RECEIPT_MAX_BYTES) return null;
+			const fd = fs.openSync(diagnostic, "r");
+			try {
+				const buffer = Buffer.alloc(WINDOWS_WRITER_EXIT_RECEIPT_MAX_BYTES + 1);
+				const size = fs.readSync(fd, buffer, 0, buffer.length, 0);
+				if (size < buffer.length) return decodeWindowsWriterExitReceipt(buffer.toString("utf8", 0, size), writerExitKey);
+			} finally { fs.closeSync(fd); }
+		} catch { /* An unavailable diagnostic does not invalidate native drain. */ }
+		return null;
+	}
+
+	function observeHelperExit(code: number | null): void {
+		if (receipt || (code !== cleanDrainCode && code !== drainCode)) return;
+		receipt = { helperCode: code, writerCode: code === cleanDrainCode ? 0 : readWriterExitCode() };
+	}
+
+	const finish = (code: number | null, signal?: NodeJS.Signals | null) => {
+		if (finished) return;
+		if (!signal) observeHelperExit(code);
 		finished = true;
 		cleanup();
 	};
 	proc.once("exit", finish);
-	proc.once("error", () => { if (proc.pid === undefined) finish(); });
+	proc.on("error", () => {
+		// A failed native wait can report through "error" instead of "exit".
+		// Kill errors, in contrast, leave the ChildProcess live.
+		if (helperPid === undefined || proc.exitCode !== null || proc.signalCode !== null) finish(null);
+	});
+
+	function waitForNativeExit(pid: number): void {
+		// This runs before Node can deliver "exit". Windows does not reuse a
+		// PID until the last process handle closes, and libuv still holds the
+		// original handle until it delivers that event on this thread.
+		const query = `$ErrorActionPreference = 'Stop'; Add-Type -LiteralPath $env:MPEP_RELAY_JOB_SOURCE; ` +
+			`[MpepRelayJob]::PrintExitCode(${pid}, ${stopMs})`;
+		try {
+			const code = execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", query], {
+				encoding: "utf8", timeout: stopMs + 3_000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+				env: { ...process.env, MPEP_RELAY_JOB_SOURCE: source },
+			}).trim();
+			if (code === String(cleanDrainCode) || code === String(drainCode)) observeHelperExit(Number(code));
+		} catch { /* The retained process did not provide a receipt. */ }
+	}
 
 	const requestStop = () => {
 		if (stopped || confirmed() || finished) return;
@@ -140,6 +199,7 @@ export function launchWindowsRelayProcess(spec: RelayProcessSpec): RelayProcessC
 		try {
 			fs.writeFileSync(file("stop"), "", { flag: "wx" });
 		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "EEXIST") return;
 			// Terminate via libuv's retained process handle, never by looking up
 			// its PID. The anonymous job closes even if we cannot verify drain.
 			proc.kill();
@@ -149,7 +209,7 @@ export function launchWindowsRelayProcess(spec: RelayProcessSpec): RelayProcessC
 	const requireDrain = () => {
 		if (confirmed()) return;
 		if (!finished) proc.kill(); // Closing the last job handle still enforces termination.
-		throw new Error("Windows relay job did not confirm process-tree drain.");
+		throw new Error("Windows relay Job did not confirm that its managed processes drained.");
 	};
 
 	return {
@@ -181,10 +241,17 @@ export function launchWindowsRelayProcess(spec: RelayProcessSpec): RelayProcessC
 		},
 		force() {
 			requestStop();
-			const deadline = performance.now() + stopMs;
-			while (!confirmed() && !finished && performance.now() < deadline) Atomics.wait(syncWait, 0, 0, pollMs);
+			if (confirmed()) return;
+			// Bun's ChildProcess shim does not establish the libuv handle
+			// lifetime used by the synchronous verification path. Leave the
+			// native helper running so it can still report asynchronously.
+			if (process.versions.bun && !finished) throw new Error("Windows relay job drain is awaiting native exit status.");
+			if (!finished && helperPid !== undefined) waitForNativeExit(helperPid);
 			requireDrain();
 		},
 		confirmed,
+		writerExitCode(helperCode) {
+			return receipt?.helperCode === helperCode ? receipt.writerCode : null;
+		},
 	};
 }

@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { getPiInvocation } from "../../mpep/relay-mode/rpc-client.ts";
+import { getPiInvocation, setRelayPiEntryForTest } from "../../mpep/relay-mode/rpc-client.ts";
+import { isCurrentBranchUnsafeLegacy, readSessionLeaf } from "../../mpep/relay-mode/foreground-session-state.ts";
+import { saveRelayPreferences } from "../../mpep/relay-mode/preferences.ts";
+import { ReloadWatch } from "../../mpep/relay-mode/reload-watch.ts";
+import type { RelayUnreadEvent } from "../../mpep/relay-mode/unread-events.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { AgentSession, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -48,6 +52,17 @@ test("a missing launcher script resolves the installed Pi CLI directly, not a sh
 	} finally { process.argv = argv; }
 });
 
+test("legacy session-state retry distinguishes an unknown branch from a safe sibling", () => {
+	const record = { enabled: true, unsafeLegacyLeaf: true, failedEntryIds: ["failed-entry"] };
+	const ctx = (manager: object) => ({ sessionManager: manager }) as unknown as ExtensionContext;
+	assert.equal(readSessionLeaf(ctx({ getLeafId() { throw new Error("stale context"); } })), undefined);
+	assert.equal(readSessionLeaf(ctx({ getLeafId: () => null })), null);
+	assert.equal(readSessionLeaf(ctx({ getLeafId: () => "" })), undefined);
+	assert.equal(isCurrentBranchUnsafeLegacy(undefined, record, ctx({ getLeafId: () => "sibling" })), true);
+	assert.equal(isCurrentBranchUnsafeLegacy(undefined, record, ctx({ getBranch: () => [{ id: "failed-entry" }] })), true);
+	assert.equal(isCurrentBranchUnsafeLegacy(undefined, record, ctx({ getBranch: () => [{ id: "sibling" }] })), false);
+});
+
 test("RPC subprocesses: release/wake, isolated reload ownership, degraded start and cold reopen", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "relay-session-test-"));
 	const previousDir = process.env.PI_CODING_AGENT_DIR;
@@ -55,14 +70,16 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 	const previousRole = process.env.MPEP_RELAY_WORKER;
 	delete process.env.MPEP_RELAY_WORKER;
 	process.env.PI_CODING_AGENT_DIR = dir;
-	process.argv = [process.execPath, fileURLToPath(new URL("./fixtures/rpc-worker.mjs", import.meta.url))];
+	const entry = fileURLToPath(new URL("./fixtures/rpc-worker.mjs", import.meta.url));
+	const restorePiEntry = setRelayPiEntryForTest(entry);
+	process.argv = [process.execPath, entry]; // Also exercise the predecessor's argv-based launcher.
 	const keepAlive = setInterval(() => {}, 1000); // Idle RPC pipes are deliberately unreferenced.
 	let shutdown: (() => Promise<void>) | undefined;
+	const { getSharedLifecycle, releaseForeground } = await import("../../mpep/relay-mode/foreground-lifecycle.ts");
 	try {
 		const { default: install } = await import("../../mpep/relay-mode/index.ts");
 		const { RelayWorkerManager } = await import("../../mpep/relay-mode/worker/index.ts");
 		const { FleetSession } = await import("../../mpep/relay-mode/fleet-session.ts");
-		const { getSharedLifecycle } = await import("../../mpep/relay-mode/foreground-lifecycle.ts");
 		const { writePluginStates } = await import("../../mpep/manager/preferences.ts");
 		const notices: string[] = [];
 		const deliveries: { triggerTurn: boolean }[] = [];
@@ -80,24 +97,33 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 			mode?: "print" | "tui"; independent?: boolean; deferStart?: boolean;
 			expectInactive?: boolean; expectStartupFailure?: boolean; expectWarning?: RegExp;
 			failPreBind?: boolean; install?: typeof install; promptSession?: { isIdle: boolean };
+			customOverlay?: boolean; readModel?: () => ExtensionContext["model"];
 		} = {}) => {
 			const warnings: string[] = [];
 			const events = new Map<string, (event: object, ctx: ExtensionContext) => Promise<void>>();
 			const tools = new Map<string, { execute: (...args: unknown[]) => Promise<{ content: { text: string }[]; details: Record<string, unknown> }> }>();
 			let active: string[] = [];
 			let failPreBind = false;
-			let panel: { handleInput(data: string): void } | undefined;
-			let shortcut: ((ctx: ExtensionContext) => void) | undefined;
+			let toolBlocked = excludeTool;
+			let panel: { handleInput(data: string): void; render(width: number): string[] } | undefined;
+			let shortcut: ((ctx: ExtensionContext) => void | Promise<void>) | undefined;
+			let inputHostReads = 0;
+			const hostTui = {
+				get mode() { inputHostReads++; return "normal"; },
+				terminal: { rows: 30 }, requestRender() {},
+				showOverlay(component: typeof panel) { panel = component; return { hide() {} }; },
+			};
+			const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
 			const sessionManager = options.independent ? newManager(ephemeral) : managers[Number(ephemeral)];
 			const api = {
 				on: (name: string, listener: (event: object, ctx: ExtensionContext) => Promise<void>) => events.set(name, listener),
-				registerShortcut: (_key: string, { handler }: { handler: (ctx: ExtensionContext) => void }) => { shortcut = handler; },
+				registerShortcut: (_key: string, { handler }: { handler: NonNullable<typeof shortcut> }) => { shortcut = handler; },
 				registerTool: (tool: { name: string; execute: (...args: unknown[]) => Promise<never> }) => tools.set(tool.name, tool),
 				getActiveTools: () => {
 					if (failPreBind) { failPreBind = false; throw new Error("test pre-bind failure"); }
 					return active;
 				},
-				setActiveTools: (names: string[]) => { active = names.filter(name => !excludeTool || name !== "relay_control"); },
+				setActiveTools: (names: string[]) => { active = names.filter(name => !toolBlocked || name !== "relay_control"); },
 				sendMessage: (message: { content: string }, options: { triggerTurn: boolean }) => {
 					notices.push(message.content);
 					deliveries.push(options);
@@ -107,14 +133,17 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 			const ctx = {
 				hasUI: options.mode !== "print", mode: options.mode ?? "tui", cwd: dir,
 				isIdle: () => options.promptSession?.isIdle ?? true,
+				get model() { return options.readModel?.(); },
 				ui: {
-					notify: (message: string) => warnings.push(message), theme: {},
+					notify: (message: string) => warnings.push(message), theme,
 					setWidget: (name: string, factory?: (tui: unknown) => void) => {
-						if (name === "mpep-relay-mode-tui-probe") factory?.({
-							terminal: { rows: 30 }, requestRender() {},
-							showOverlay(component: typeof panel) { panel = component; return { hide() {} }; },
-						});
+						if (!options.customOverlay && name === "mpep-relay-mode-tui-probe") factory?.(hostTui);
 					},
+					custom: (factory: (tui: unknown, theme: unknown, keys: unknown, done: () => void) => NonNullable<typeof panel>) =>
+						new Promise<void>(resolve => {
+							assert.ok(options.customOverlay);
+							panel = factory(hostTui, theme, { matches: () => false, getKeys: () => [] }, resolve);
+						}),
 				},
 				sessionManager,
 			} as unknown as ExtensionContext;
@@ -132,10 +161,22 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 			};
 			if (!options.independent) shutdown = () => close("quit");
 			if (!options.deferStart) await start();
-			const enableFromPanel = () => {
-				shortcut!(ctx);
+			const pressShortcut = (onShortcutModelRead = () => {}) => {
+				const snapshot = Object.create(ctx, {
+					model: { get() { onShortcutModelRead(); return undefined; } },
+				}) as ExtensionContext;
+				return Promise.resolve(shortcut!(snapshot));
+			};
+			const usePanel = (input?: string) => {
 				assert.ok(panel);
-				panel.handleInput("\r");
+				const before = inputHostReads;
+				panel.render(68);
+				assert.ok(inputHostReads > before, "the panel sees the actual overlay's input host");
+				if (input) panel.handleInput(input);
+			};
+			const enableFromPanel = () => {
+				void pressShortcut();
+				usePanel("\r");
 			};
 			const call = (name: string, params: object) => tools.get(name)!.execute("test-call", params, undefined, undefined, ctx);
 			const manage = (action: string, workerId?: string) => call("relay_worker", { action, ...(workerId ? { workerId } : {}) });
@@ -147,27 +188,63 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 				assert.ok(session && pid, text);
 				return { session, pid };
 			};
-			return { call, manage, summary, close, identity, start, emit, enableFromPanel };
+			const unread = async (workerId: string) => (await call("relay_status", { workerId, view: "unread" })).details.events as RelayUnreadEvent[];
+			return {
+				call, manage, summary, close, identity, start, emit, enableFromPanel, unread, pressShortcut, usePanel,
+				activeTools: () => active,
+				setToolBlocked: (blocked: boolean) => { toolBlocked = blocked; },
+			};
 		};
 
-		let host = await open("startup", false, false, { install: await loadPredecessor() });
-		assert.equal((await host.manage("list")).details.aliveCount, 1);
-		const oldIdentity = await host.identity("w1");
-		const predecessor = getSharedLifecycle().fleet!;
-		const originalWorker = predecessor.roster.getWorker("w1");
-		assert.equal(typeof predecessor.restore, "undefined");
-		assert.equal(typeof predecessor.roster.restoreDegraded, "undefined");
-		assert.equal(typeof originalWorker.rebindRuntime, "undefined");
-		await host.close("reload");
-		host = await open("reload");
-		assert.equal(getSharedLifecycle().fleet, predecessor);
-		assert.equal(predecessor.roster.getWorker("w1"), originalWorker);
-		assert.deepEqual(await host.identity("w1"), oldIdentity, "5477dec reload must not restart the live worker");
-		await host.call("relay_send", { workerId: "w1", message: "baseline-hot-notice" });
-		for (let n = 0; n < 50 && !notices.some(notice => notice.includes("baseline-hot-notice")); n++) await delay(30);
-		assert.equal(notices.filter(notice => notice.includes("baseline-hot-notice")).length, 1);
-		await host.close("quit");
-		host = await open("startup");
+		const legacyInstall = await loadPredecessor();
+		for (const handoff of ["live", "parked"]) {
+			let legacyHost = await open("startup", true, false, { install: legacyInstall });
+			assert.equal((await legacyHost.manage("list")).details.aliveCount, 1);
+			assert.equal((await legacyHost.manage("create")).details.workerId, "w2");
+			const oldIdentity = await legacyHost.identity("w1");
+			const predecessor = getSharedLifecycle().fleet!;
+			const originalWorker = predecessor.roster.getWorker("w1");
+			assert.equal(typeof predecessor.restore, "undefined");
+			assert.equal(typeof predecessor.roster.restoreDegraded, "undefined");
+			assert.equal(typeof originalWorker.rebindRuntime, "undefined");
+			await legacyHost.close("reload");
+			const buffered = {
+				w1: `[Relay w2] ${handoff}-buffered-from-w1\nsecond line`,
+				w2: `${handoff}-buffered-from-w2`,
+			};
+			// Deliver through both old wakeup callbacks while detached, without
+			// relying on the timing of the subprocess stdout and shutdown hooks.
+			for (const [id, message] of Object.entries(buffered)) {
+				Reflect.get(predecessor.roster.getWorker(id), "hooks").onWakeup(message);
+			}
+			if (handoff === "parked") {
+				legacyHost = await open("reload", true, true, { install: legacyInstall });
+				const parked = getSharedLifecycle().lateReload;
+				assert.ok(parked && !getSharedLifecycle().fleet);
+				assert.deepEqual(parked.notices, Object.entries(buffered).map(([id, message]) => `[Relay ${id}] ${message}`));
+				await legacyHost.close("reload");
+			}
+			let current = await open("reload", true);
+			if (handoff === "live") {
+				assert.equal(getSharedLifecycle().fleet, predecessor);
+				assert.equal(predecessor.roster.getWorker("w1"), originalWorker);
+				assert.deepEqual(await current.identity("w1"), oldIdentity, "5477dec reload must not restart the live worker");
+			} else {
+				assert.equal((await current.identity("w1")).session, oldIdentity.session);
+			}
+			const unread = async (id: string) => (await current.unread(id)).filter(event => event.message.includes(`${handoff}-buffered`));
+			const [w1, w2] = await Promise.all([unread("w1"), unread("w2")]);
+			assert.deepEqual(w1.map(({ workerId, message }) => [workerId, message]), [["w1", buffered.w1]]);
+			assert.deepEqual(w2.map(({ workerId, message }) => [workerId, message]), [["w2", buffered.w2]]);
+			await current.close("reload");
+			current = await open("reload", true);
+			for (let n = 0; n < 50 && !notices.some(notice => notice.includes(buffered.w2)); n++) await delay(30);
+			for (const message of Object.values(buffered)) assert.equal(notices.filter(notice => notice.includes(message)).length, 1);
+			assert.deepEqual(await unread("w1"), w1, "modern replay must not import the buffer again");
+			assert.deepEqual(await unread("w2"), w2);
+			await current.close("quit");
+		}
+		let host = await open("startup");
 		const first = await host.identity("w1");
 		const independent = { mode: "print", independent: true, expectInactive: true } as const;
 		await (await open("startup", false, false, independent)).close("quit");
@@ -176,9 +253,11 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 		assert.equal((await host.manage("create")).details.workerId, "w2");
 		const second = await host.identity("w2");
 		assert.notEqual(first.pid, second.pid);
-		await Promise.all(["w1", "w2"].map(workerId => host.call("relay_send", { workerId, message: `report-${workerId}` })));
-		for (let n = 0; n < 100 && !["w1", "w2"].every(id => notices.some(notice => notice.includes(`[Relay ${id}]`))); n++) await delay(30);
-		for (const id of ["w1", "w2"]) assert.ok(notices.some(notice => notice.includes(`[Relay ${id}]`) && notice.includes(`report-${id}`)), notices.join("\n"));
+		const reports = ["w1", "w2"];
+		const receivedReport = (id: string) => notices.some(notice => notice.includes(`[Relay ${id}]`) && notice.includes(`report-${id}`));
+		await Promise.all(reports.map(workerId => host.call("relay_send", { workerId, message: `report-${workerId}` })));
+		for (let n = 0; n < 100 && !reports.every(receivedReport); n++) await delay(30);
+		assert.ok(reports.every(receivedReport), notices.join("\n"));
 		await host.manage("release", "w1");
 		await assert.rejects(() => host.call("relay_send", { workerId: "w1", message: "must not run" }), /wake/i);
 
@@ -208,6 +287,8 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 		assert.ok(notices.some(notice => notice.includes("[Relay w2]") && notice.includes("during-reload")));
 		assert.match(await host.summary("w1"), /released/i);
 		assert.deepEqual(await host.identity("w2"), second, "hot reload retained the original live process");
+		const hotEvents = (await host.unread("w2")).filter(event => event.message.includes("during-reload"));
+		assert.equal(hotEvents.length, 1, "a hot replay must not record another event");
 		await host.manage("wake", "w1");
 		const resumed = await host.identity("w1");
 		assert.equal(resumed.session, first.session);
@@ -219,7 +300,12 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 		host = await open("startup");
 		assert.equal((await host.manage("list")).details.aliveCount, 1);
 		assert.match(await host.summary("w2"), /released/i);
+		assert.deepEqual((await host.unread("w2")).filter(event => event.message.includes("during-reload")), hotEvents);
+		const noticesBeforeConsume = notices.length;
+		await host.call("relay_status", { workerId: "w2", view: "unread", consumeIds: [hotEvents[0].id] });
+		assert.ok(!(await host.unread("w2")).some(event => event.id === hotEvents[0].id));
 		assert.equal((await host.manage("create")).details.workerId, "w3");
+		assert.deepEqual(notices.slice(noticesBeforeConsume), [], "neither reading nor consuming unread events re-delivers them");
 		await host.close("quit");
 
 		// The live prompt wrapper must survive the reload and ignore unrelated agent events.
@@ -274,7 +360,7 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 
 			await host.close("reload");
 			host = await open("reload", true, false, {
-				deferStart: true, expectInactive: true, expectWarning: /still stopping/,
+				deferStart: true, expectInactive: true, expectWarning: /still stopping; use Alt\+R/,
 			});
 			const deadline = new AbortController();
 			try {
@@ -342,13 +428,28 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 			return startReady.call(this);
 		});
 		try {
-			host = await open("startup", false, false, { expectInactive: true });
-			host.enableFromPanel();
+			let liveModelId = "session-start-model";
+			const sampledModels: string[] = [];
+			host = await open("startup", false, false, {
+				expectInactive: true,
+				readModel: () => {
+					sampledModels.push(liveModelId);
+					return { provider: "test", id: liveModelId } as ExtensionContext["model"];
+				},
+			});
+			let shortcutModelReads = 0;
+			await host.pressShortcut(() => { shortcutModelReads++; });
+			liveModelId = "model-at-confirmation";
+			host.usePanel("\r");
 			await handshakeEntered;
+			assert.equal(shortcutModelReads, 0, "activation samples the live runner, not the shortcut snapshot");
+			assert.ok(sampledModels.length);
+			assert.deepEqual(new Set(sampledModels), new Set(["model-at-confirmation"]));
 			await host.close("reload");
 			assert.equal(persisted.at(-1)?.data.enabled, false);
 			const claimed = await open("reload", false, false, { deferStart: true });
 			const starting = claimed.start();
+			await claimed.emit("session_tree"); // Pi can remove the relay tool loadout before restore settles.
 			releaseHandshake();
 			await starting;
 			host = claimed;
@@ -374,14 +475,96 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 		} finally { fail.mock.restore(); }
 		await host.call("relay_control", { workerId: "w1", action: "restart" });
 		assert.equal((await host.manage("list")).details.aliveCount, 1, "degraded activation leaves recovery tools usable");
+		await host.close("quit");
+
+		// Default-on in-flight activation has no explicit state to fall back to.
+		// The retired runner must not append false; the new runner must recheck
+		// the allowlist after the handshake before committing true.
+		persisted.length = 0;
+		saveRelayPreferences({ defaultEnabled: true });
+		let entered!: () => void;
+		let resume!: () => void;
+		const enteredRestore = new Promise<void>(resolve => { entered = resolve; });
+		const resumeRestore = new Promise<void>(resolve => { resume = resolve; });
+		const restore = t.mock.method(RelayWorkerManager.prototype, "startReady", async function (this: InstanceType<typeof RelayWorkerManager>) {
+			entered();
+			await resumeRestore;
+			return startReady.call(this);
+		});
+		try {
+			const departing = await open("startup", false, false, { deferStart: true });
+			const starting = departing.emit("session_start", { reason: "startup" });
+			await enteredRestore;
+			await departing.close("reload");
+			host = await open("reload", false, false, {
+				deferStart: true, expectInactive: true, expectWarning: /Required relay tools are excluded.*relay_control/i,
+			});
+			const rechecking = host.start();
+			host.setToolBlocked(true);
+			await host.emit("session_tree");
+			resume();
+			await Promise.all([starting, rechecking]);
+			assert.deepEqual(persisted, [], "neither a stale auto-start nor a newly blocked binding persists a state");
+			const parked = getSharedLifecycle().lateReload;
+			assert.ok(parked);
+			await parked.stopped;
+			host.setToolBlocked(false);
+			host.enableFromPanel();
+			for (let attempt = 0; attempt < 60 && !persisted.length; attempt++) await delay(50);
+			assert.deepEqual(persisted, [stateEntry(true)], "only the successful explicit retry commits");
+		} finally {
+			resume();
+			restore.mock.restore();
+			saveRelayPreferences({ defaultEnabled: false });
+		}
+		await host.close("quit");
+
+		// A competing TUI that missed session_start can use Alt+R after the
+		// abandoned watch expires; the timer does not auto-start that TUI.
+		persisted.push(stateEntry(false));
+		host = await open("startup", false, false, { expectInactive: true });
+		await host.close("reload");
+		const abandoned = getSharedLifecycle().owner!;
+		abandoned.reloadWatch!.finish();
+		let now = 0;
+		abandoned.reloadWatch = new ReloadWatch(() => releaseForeground(abandoned), 60_000, 60_000, () => now);
+		const deferred = await open("startup", false, false, { independent: true, expectInactive: true });
+		try {
+			assert.equal(getSharedLifecycle().owner, abandoned);
+			now = 120_000;
+			abandoned.reloadWatch.expireIfDue();
+			assert.equal(getSharedLifecycle().owner, undefined);
+			await deferred.pressShortcut();
+			assert.ok(getSharedLifecycle().owner?.runtime);
+			assert.deepEqual(deferred.activeTools(), ["relay_worker", "relay_send", "relay_status", "relay_control", "relay_approval"]);
+			deferred.usePanel();
+		} finally { await deferred.close("quit"); }
+
+		// Force the handle-owned custom overlay branch without invoking a CLI.
+		const modernDist = join(dir, "modern-host", "dist");
+		mkdirSync(join(modernDist, "core"), { recursive: true });
+		writeFileSync(join(modernDist, "core", "agent-session-runtime.js"), "// settleCredentialWrites\n");
+		const modernLauncher = join(modernDist, "cli.js");
+		writeFileSync(modernLauncher, "throw new Error('must not launch this feature probe');\n");
+		const restoreFixtureEntry = setRelayPiEntryForTest(modernLauncher);
+		try {
+			host = await open("startup", false, false, { expectInactive: true, customOverlay: true });
+			const opening = host.pressShortcut();
+			host.usePanel("\x03");
+			await opening;
+		} finally { restoreFixtureEntry(); }
 	} finally {
-		try { await shutdown?.(); } finally {
+		try {
+			await shutdown?.();
+			await Promise.all(getSharedLifecycle().retiringFleets.values());
+		} finally {
 			clearInterval(keepAlive);
+			restorePiEntry();
 			process.argv = previousArgv;
 			if (previousRole !== undefined) process.env.MPEP_RELAY_WORKER = previousRole;
 			if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = previousDir;
-			rmSync(dir, { recursive: true, force: true });
+			rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 		}
 	}
 });

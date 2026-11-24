@@ -18,7 +18,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 	const request = JSON.parse(line);
 	const state = { sessionId: id, sessionFile, isStreaming: false, isCompacting: false, pendingMessageCount: 0,
 		model: { provider: "test", id: `pid-${process.pid}` } };
-	const releaseCommand = "mpep-relay-release-idle";
+	const releaseCommand = "mpep-relay-release-idle-v2";
 	if (request.type === "prompt" && request.message.startsWith(`/${releaseCommand} `)) {
 		const { nonce } = JSON.parse(Buffer.from(request.message.split(" ")[1], "base64url").toString());
 		send({ type: "response", id: request.id, command: request.type, success: true, data: { disposition: "handled" } });

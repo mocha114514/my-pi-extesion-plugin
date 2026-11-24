@@ -1,6 +1,6 @@
 /**
- * Pi runtime capability detection, catalog model resolution, and CLI flag
- * inheritance for spawning the symbiotic relay worker process.
+ * Pi runtime capability detection and CLI flag inheritance for spawning the
+ * symbiotic relay worker process.
  */
 
 import { VERSION as HOST_PI_VERSION } from "@earendil-works/pi-coding-agent";
@@ -10,13 +10,9 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isPluginEnabled } from "../../manager/preferences.ts";
 import { getPiInvocation } from "../rpc-client.ts";
-import { resolveLaunchSettings } from "./launch-settings.ts";
+import type { LaunchModelTarget } from "./launch-settings.ts";
 export { splitThinkingSuffix } from "./launch-settings.ts";
-import {
-	isSamePath,
-	normalizeWindowsShellPath,
-	type ModelDescriptor,
-} from "./types.ts";
+import { isSamePath, normalizeWindowsShellPath } from "./types.ts";
 
 export interface PiRuntimeCapabilities {
 	hasSettleCredentialWrites: boolean;
@@ -149,15 +145,10 @@ function resolveCliExtensionSource(
 export function buildInheritedCliArgs(
 	launchCwd: string,
 	projectTrusted: boolean | undefined,
-	configModel: string | undefined,
-	inheritProvider: string | undefined,
-	inheritModelId: string | undefined,
-	availableModels: readonly ModelDescriptor[],
-	verifiedApiKeyProvider?: string,
+	modelTarget: LaunchModelTarget | undefined,
 ): {
 	args: string[];
 	trailingFlags: string[];
-	modelPinnedByArgs: boolean;
 	apiKeyCandidate?: { provider: string; apiKey: string };
 } {
 	const argv = process.argv.slice(2);
@@ -266,11 +257,11 @@ export function buildInheritedCliArgs(
 			const value = argv[++i];
 			if (value) args.push("--prompt-template", resolveCliExtensionSource(value, launchCwd));
 		} else if (arg === "--api-key") {
-			// Pi parses ONLY `--api-key <value>` (never `--api-key=value`) as its built-in
-			// credential; `--api-key=...` belongs to extension-registered flags below.
-			if (i + 1 < argv.length) {
-				apiKey = argv[++i];
-			}
+			// Only Pi's built-in two-argument form can be verified as a runtime key.
+			if (i + 1 < argv.length) apiKey = argv[++i];
+		} else if (arg.startsWith("--api-key=")) {
+			// Do not let credential-looking values bypass verification as extension flags.
+			continue;
 		} else if (arg === "--provider" && i + 1 < argv.length) {
 			const value = argv[++i];
 			if (value) cliProvider = value;
@@ -348,23 +339,20 @@ export function buildInheritedCliArgs(
 		args.push("-e", rmEntry);
 	}
 
-	// A structured slot target is already resolved. Never split its ID or try
-	// another provider when its credential is absent or rejected.
-	const { provider, modelId } = resolveLaunchSettings({ model: configModel }, {
-		provider: inheritProvider,
-		modelId: inheritModelId,
-	}, availableModels);
-	const modelPinnedByArgs = Boolean(provider && modelId);
 	let apiKeyCandidate: { provider: string; apiKey: string } | undefined;
-	if (provider && modelId) {
-		// Both supported Pi resolvers accept the qualified argument together
-		// with --provider, including IDs that themselves start with a provider prefix.
+	if (modelTarget?.kind === "structured") {
+		const { provider, modelId } = modelTarget;
+		// Both Pi resolvers accept a qualified ID with --provider, including
+		// IDs that themselves begin with that provider's prefix.
 		args.push("--provider", provider, "--model", `${provider}/${modelId}`);
 		if (apiKey && (!cliProvider || cliProvider.toLowerCase() === provider.toLowerCase())) {
 			apiKeyCandidate = { provider, apiKey };
-			if (verifiedApiKeyProvider === provider) args.push("--api-key", apiKey);
 		}
+	} else if (modelTarget) {
+		// Pi resolves the original reference against the child's catalog and auth.
+		// No foreground-derived provider constraint or inline key is safe here.
+		args.push("--model", modelTarget.model);
 	}
 
-	return { args, trailingFlags, modelPinnedByArgs, apiKeyCandidate };
+	return { args, trailingFlags, apiKeyCandidate };
 }

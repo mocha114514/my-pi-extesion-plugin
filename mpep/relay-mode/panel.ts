@@ -22,6 +22,7 @@ import {
 	wrapTextWithAnsi,
 	type Component,
 	type KeyId,
+	type TUI,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
@@ -29,19 +30,18 @@ import { getLocale, t } from "../shared/i18n/index.ts";
 import { formatRelayRosterRow } from "./roster-format.ts";
 import type { RelayRosterRow } from "./roster-types.ts";
 
-export type PanelKey =
-	| "tui.select.up"
-	| "tui.select.down"
-	| "tui.select.pageUp"
-	| "tui.select.pageDown"
-	| "tui.select.confirm"
-	| "tui.select.cancel";
+// This order governs both dispatch and which action gets to advertise a key.
+const PANEL_ACTIONS = ["cancel", "up", "down", "confirm", "pageUp", "pageDown"] as const;
+type PanelAction = (typeof PANEL_ACTIONS)[number];
+export type PanelKey = `tui.select.${PanelAction}`;
 
 export interface RelayModePanelOptions {
 	theme: Pick<Theme, "fg" | "bold">;
 	rows(): number;
 	matches?(data: string, action: PanelKey): boolean;
 	getKeys?(action: PanelKey): readonly KeyId[];
+	/** Read the current renderer state, including after a terminal-mode change. */
+	getInputHost?(): Pick<TUI, "mode" | "onDebug">;
 	getSessionEnabled(): boolean;
 	getDefaultEnabled(): boolean;
 	isBusy(): boolean;
@@ -60,10 +60,30 @@ const DEFAULT_KEYS = {
 	"tui.select.confirm": Key.enter,
 	"tui.select.cancel": Key.escape,
 } satisfies Record<PanelKey, KeyId>;
-const SHORT_KEYS: Record<string, string> = { up: "↑", down: "↓", pageUp: "PgUp", pageDown: "PgDn", escape: "Esc" };
+const CLOSE_KEYS = [Key.alt("r"), Key.ctrl("c")] as const;
+const MODIFIERS = ["ctrl", "shift", "alt", "super"] as const;
+const SHORT_KEYS: Record<string, string> = { up: "↑", down: "↓", pageup: "PgUp", pagedown: "PgDn", escape: "Esc" };
 
-function displayKey(key: KeyId): string {
-	return key.split("+").map((part) => SHORT_KEYS[part] ?? part.charAt(0).toUpperCase() + part.slice(1)).join("+");
+function panelKeyIdentity(key: KeyId): { id: string; label: string } | undefined {
+	// Pi's matchesKey ignores case and modifier order, but a literal plus is
+	// also a valid base key. Consume modifier prefixes, not every plus sign.
+	let base = key.toLowerCase();
+	const modifiers = new Set<(typeof MODIFIERS)[number]>();
+	for (;;) {
+		const modifier = MODIFIERS.find(part => base.startsWith(`${part}+`));
+		if (!modifier) break;
+		if (modifiers.has(modifier)) return undefined;
+		modifiers.add(modifier);
+		base = base.slice(modifier.length + 1);
+	}
+	if (!base || (base.includes("+") && base !== "+")) return undefined;
+	if (base === "return") base = "enter";
+	if (base === "esc") base = "escape";
+	const parts = [...MODIFIERS.filter(modifier => modifiers.has(modifier)), base];
+	return {
+		id: parts.join("+"),
+		label: parts.map(part => SHORT_KEYS[part] ?? part.charAt(0).toUpperCase() + part.slice(1)).join("+"),
+	};
 }
 
 export class RelayModePanel implements Component {
@@ -102,23 +122,30 @@ export class RelayModePanel implements Component {
 		// Dispatch configured host keybindings and dedicated close shortcuts
 		// BEFORE optional literal aliases (`j`, `k`, `q`) so remapping e.g.
 		// Up->`j` / Down->`k` or Cancel works as configured.
-		if (
-			matches("tui.select.cancel") ||
-			matchesKey(data, Key.ctrl("c")) ||
-			matchesKey(data, Key.alt("r"))
-		) {
-			this.close();
-		} else if (matches("tui.select.up")) {
-			this.selectedIndex = (this.selectedIndex + OPTION_COUNT - 1) % OPTION_COUNT;
-		} else if (matches("tui.select.down")) {
-			this.selectedIndex = (this.selectedIndex + 1) % OPTION_COUNT;
-		} else if (matches("tui.select.confirm")) {
-			this.activate();
-		} else if (matches("tui.select.pageUp")) {
-			this.scrollRoster(-this.rosterPage);
-		} else if (matches("tui.select.pageDown")) {
-			this.scrollRoster(this.rosterPage);
-		} else if (matchesKey(data, Key.space) || data === "\n") {
+		const action = CLOSE_KEYS.some(key => matchesKey(data, key))
+			? "cancel"
+			: PANEL_ACTIONS.find(key => matches(`tui.select.${key}`));
+		switch (action) {
+			case "cancel":
+				this.close();
+				return;
+			case "up":
+				this.selectedIndex = (this.selectedIndex + OPTION_COUNT - 1) % OPTION_COUNT;
+				return;
+			case "down":
+				this.selectedIndex = (this.selectedIndex + 1) % OPTION_COUNT;
+				return;
+			case "confirm":
+				this.activate();
+				return;
+			case "pageUp":
+				this.scrollRoster(-this.rosterPage);
+				return;
+			case "pageDown":
+				this.scrollRoster(this.rosterPage);
+				return;
+		}
+		if (matchesKey(data, Key.space) || data === "\n") {
 			this.activate();
 		} else if (matchesKey(data, Key.home)) {
 			this.selectedIndex = 0;
@@ -399,8 +426,11 @@ export class RelayModePanel implements Component {
 			const zh = getLocale() === "zh-CN";
 			const select = [keys.up, keys.down].filter(Boolean).join("/");
 			const confirm = [zh ? "单击" : "Click", keys.confirm].filter(Boolean).join("/");
-			const close = keys.cancel || displayKey(Key.alt("r"));
-			const hints = [select && `${select} ${zh ? "选择" : "select"}`, `${confirm} ${zh ? "确认" : "activate"}`, `${close} ${zh ? "关闭" : "close"}`];
+			const hints = [
+				select && `${select} ${zh ? "选择" : "select"}`,
+				`${confirm} ${zh ? "确认" : "activate"}`,
+				keys.cancel && `${keys.cancel} ${zh ? "关闭" : "close"}`,
+			];
 			lines.push(frame(theme.fg("dim", hints.filter(Boolean).join(" · "))));
 		}
 
@@ -446,7 +476,7 @@ export class RelayModePanel implements Component {
 		return [theme.fg("accent", visibleWidth(heading) <= width ? heading : compact), ...visible];
 	}
 
-	private keyLabels() {
+	private keyLabels(): Record<PanelAction, string> {
 		const configured = (action: PanelKey): readonly KeyId[] => {
 			try {
 				return this.options.getKeys?.(action) ?? getKeybindings().getKeys(action);
@@ -454,21 +484,30 @@ export class RelayModePanel implements Component {
 				return [DEFAULT_KEYS[action]];
 			}
 		};
-		// Use the same precedence as handleInput. A shortcut claimed by a
-		// higher-priority action must not be advertised for two actions.
-		const claimed = new Set<KeyId>([Key.ctrl("c"), Key.alt("r")]);
-		const label = (action: PanelKey) => configured(action).filter((key) => {
-			if (claimed.has(key)) return false;
-			claimed.add(key);
-			return true;
-		}).map(displayKey).join("/");
-		const cancel = label("tui.select.cancel");
-		const up = label("tui.select.up");
-		const down = label("tui.select.down");
-		const confirm = label("tui.select.confirm");
-		const pageUp = label("tui.select.pageUp");
-		const pageDown = label("tui.select.pageDown");
-		return { cancel, up, down, confirm, pageUp, pageDown };
+		const host = this.options.getInputHost?.();
+		const hostKeys: KeyId[] = [];
+		if (host?.mode === "fullscreen") {
+			// Fullscreen checks search before deferring viewport input to a focused
+			// overlay. Search navigation and transcript paging are not global here.
+			hostKeys.push(...getKeybindings().getKeys("tui.altScreen.search"));
+		}
+		if (host?.onDebug) hostKeys.push(Key.ctrlShift("d"));
+		const blocked = new Set(hostKeys.map(panelKeyIdentity).filter(key => key !== undefined).map(key => key.id));
+		const fallbackClose = CLOSE_KEYS.map(panelKeyIdentity).filter(key => key !== undefined);
+		const claimed = new Set([...blocked, ...fallbackClose.map(key => key.id)]);
+		const labels: Record<PanelAction, string> = { cancel: "", up: "", down: "", confirm: "", pageUp: "", pageDown: "" };
+		for (const action of PANEL_ACTIONS) {
+			const visible: string[] = [];
+			for (const key of configured(`tui.select.${action}`)) {
+				const effective = panelKeyIdentity(key);
+				if (!effective || claimed.has(effective.id)) continue;
+				claimed.add(effective.id);
+				visible.push(effective.label);
+			}
+			labels[action] = visible.join("/");
+		}
+		labels.cancel ||= fallbackClose.find(key => !blocked.has(key.id))?.label ?? "";
+		return labels;
 	}
 
 	private scrollRoster(delta: number): boolean {

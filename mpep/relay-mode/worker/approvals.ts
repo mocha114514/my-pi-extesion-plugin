@@ -16,10 +16,8 @@ import type { RpcUIResponder } from "../rpc-client.ts";
 import type { PendingApprovalEntry, PendingWorkerApproval } from "./types.ts";
 
 interface ApprovalEntry extends PendingApprovalEntry {
-	submitting?: true;
-	/** A timed-out write is neither a retryable question nor proof that the worker resumed. */
-	awaitingTerminalEvidence?: true;
-	uncertainDelivery?: WorkerApprovalDelivery;
+	/** Once set, the request still gates new work but is no longer decidable. */
+	inFlight?: WorkerApprovalDelivery;
 }
 
 export type SubmittedWorkerApproval = PendingWorkerApproval & {
@@ -30,7 +28,7 @@ export interface WorkerApprovalDelivery {
 	requestId: string;
 	decision: DeleteApprovalDecision["decision"];
 	attemptedAt: number;
-	delivery: "submission_unknown" | "submitted_not_acknowledged";
+	delivery: "submitting" | "submission_unknown" | "submitted_not_acknowledged";
 	awaitingWorker?: true;
 }
 
@@ -58,15 +56,15 @@ export class WorkerApprovalBroker {
 	}
 
 	list(): PendingWorkerApproval[] {
-		return [...this.pending.values()].filter(entry => !entry.awaitingTerminalEvidence).map(entry => entry.data);
+		return [...this.pending.values()].filter(entry => !entry.inFlight).map(entry => entry.data);
 	}
 
-	/** All submissions are non-retryable. A still-fenced write is also visible
-	 * even if it fell outside the recent history while other approvals completed. */
+	/** Writes are non-retryable as soon as they start. Keep fenced writes
+	 * queryable even if their entry falls outside the recent delivery history. */
 	listDeliveries(): WorkerApprovalDelivery[] {
 		const visible = new Map(this.deliveries.map(entry => [entry.requestId, { ...entry }]));
 		for (const entry of this.pending.values()) {
-			if (entry.uncertainDelivery) visible.set(entry.data.requestId, { ...entry.uncertainDelivery, awaitingWorker: true });
+			if (entry.inFlight) visible.set(entry.data.requestId, { ...entry.inFlight, awaitingWorker: true });
 		}
 		return [...visible.values()];
 	}
@@ -128,10 +126,10 @@ export class WorkerApprovalBroker {
 		if (!entry || !isWorkerAlive) {
 			throw new Error(`Unknown or expired approval request: ${requestId}`);
 		}
-		if (entry.awaitingTerminalEvidence) throw new Error(`Submission of approval request ${requestId} is unconfirmed; do not resend it.`);
-		if (entry.submitting) throw new Error(`A decision for approval request ${requestId} is already being submitted.`);
-		entry.submitting = true;
+		if (entry.inFlight?.delivery === "submission_unknown") throw new Error(`Submission of approval request ${requestId} is unconfirmed; do not resend it.`);
+		if (entry.inFlight) throw new Error(`A decision for approval request ${requestId} is already being submitted.`);
 		const attempt = { requestId, decision, attemptedAt: Date.now() };
+		entry.inFlight = { ...attempt, delivery: "submitting" };
 		try {
 			let written: boolean;
 			try {
@@ -140,8 +138,7 @@ export class WorkerApprovalBroker {
 				const evidence = { ...attempt, delivery: "submission_unknown" as const };
 				this.recordDelivery(evidence);
 				if (this.pending.get(requestId) === entry) {
-					entry.awaitingTerminalEvidence = true;
-					entry.uncertainDelivery = evidence;
+					entry.inFlight = evidence;
 					this.pendingRevision++;
 				}
 				throw new Error(`Submission of approval request ${requestId} is unconfirmed; do not resend it. Inspect the worker.`, { cause: error });
@@ -154,7 +151,7 @@ export class WorkerApprovalBroker {
 		} finally {
 			// An uncertain write keeps the mutation gate closed until the matching
 			// tool ends, Pi cancels the prompt, or the client is retired.
-			if (!entry.awaitingTerminalEvidence) this.remove(requestId);
+			if (entry.inFlight?.delivery !== "submission_unknown") this.remove(requestId);
 		}
 	}
 
@@ -166,7 +163,7 @@ export class WorkerApprovalBroker {
 				continue;
 			}
 			this.remove(id);
-			if (!entry.submitting) void entry.respond({ cancelled: true }).catch(() => undefined);
+			if (!entry.inFlight) void entry.respond({ cancelled: true }).catch(() => undefined);
 			removedAny = true;
 		}
 		return removedAny;

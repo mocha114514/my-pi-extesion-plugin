@@ -3,7 +3,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { DELETE_GUARD_CHILD_ENV } from "../../shared/delete-approval.ts";
 import type { RelayConfig } from "../config.ts";
 import { buildInheritedCliArgs, detectPiRuntimeCapabilities } from "./cli.ts";
-import { resolveLaunchSettings, type LaunchDefaults } from "./launch-settings.ts";
+import { selectWorkerLaunchSettings, type LaunchDefaults } from "./launch-settings.ts";
 import { RELAY_TRUSTED_CWD_ENV, RELAY_WORKER_ENV, type ModelDescriptor, type WorkerMeta } from "./types.ts";
 
 interface WorkerLaunchInput {
@@ -26,18 +26,10 @@ interface WorkerLaunchInput {
 export async function planWorkerLaunch(input: WorkerLaunchInput) {
 	// Never forward foreground project trust unless the worker session's actual cwd matches `input.cwd`.
 	const effectiveProjectTrusted = input.sessionMatchesCwd ? input.projectTrusted : false;
-	const { model, provider, modelId, thinking } = resolveLaunchSettings(input.config, input.meta.launchDefaults ?? input.creationDefaults, input.availableModels);
-	// Derive all three CLI values from the same slot, never from a later foreground model.
-	const configModel = provider && modelId ? undefined : model;
-
-	const inherited = buildInheritedCliArgs(
-		input.launchCwd,
-		effectiveProjectTrusted,
-		configModel,
-		provider,
-		modelId,
-		input.availableModels,
+	const { target, thinking, thinkingArg } = selectWorkerLaunchSettings(
+		input.config, input.meta.launchDefaults ?? input.creationDefaults, input.availableModels,
 	);
+	const inherited = buildInheritedCliArgs(input.launchCwd, effectiveProjectTrusted, target);
 	if (inherited.apiKeyCandidate && input.verifyApiKeyForProvider) {
 		const candidate = inherited.apiKeyCandidate;
 		const ok = await input.verifyApiKeyForProvider(candidate.provider, candidate.apiKey).catch(() => false);
@@ -56,8 +48,7 @@ export async function planWorkerLaunch(input: WorkerLaunchInput) {
 	];
 
 	input.checkCurrent();
-	if (model && !inherited.modelPinnedByArgs) args.push("--model", model);
-	if (thinking) args.push("--thinking", thinking);
+	if (thinkingArg) args.push("--thinking", thinkingArg);
 	if (inherited.trailingFlags.length > 0) args.push(...inherited.trailingFlags);
 
 	const caps = detectPiRuntimeCapabilities();
@@ -75,5 +66,5 @@ export async function planWorkerLaunch(input: WorkerLaunchInput) {
 			: {}),
 		...(!caps.hasSettleCredentialWrites ? { PI_OFFLINE: "1" } : {}),
 	};
-	return { args, env, model, thinking };
+	return { args, env, model: target?.model, thinking };
 }

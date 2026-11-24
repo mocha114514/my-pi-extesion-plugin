@@ -30,6 +30,80 @@ test("prompt gate tracks the owning session through asynchronous failure and res
 	assert.equal(Object.getOwnPropertyDescriptor(session, "prompt")?.writable, false);
 });
 
+test("prompt options retain their prototype and non-enumerable and inherited getters", async () => {
+	const manager = {};
+	const reads: string[] = [];
+	class Options {
+		#source = "inherited";
+		get source() { reads.push("inherited"); return this.#source; }
+		preflightResult(ok: boolean) { reads.push(`callback from ${this.#source}: ${ok}`); }
+	}
+	const options = new Options();
+	Object.defineProperties(options, {
+		streamingBehavior: { get() { reads.push("own"); return "followUp"; } },
+		preflightResult: { value: options.preflightResult },
+	});
+	Object.freeze(options);
+	const original = async (_text: string, observed: Options & {
+		streamingBehavior: string; preflightResult(ok: boolean): void;
+	}) => {
+		assert.equal(Object.getPrototypeOf(observed), Options.prototype);
+		assert.equal(Object.getOwnPropertyDescriptor(observed, "streamingBehavior")?.enumerable, false);
+		assert.equal(observed.source, "inherited");
+		assert.equal(observed.streamingBehavior, "followUp");
+		observed.preflightResult(true);
+	};
+	const session = Object.create(AgentSession.prototype, {
+		sessionManager: { value: manager }, prompt: { value: original, configurable: true },
+	});
+	const ctx = { sessionManager: manager, isIdle: () => session.isIdle } as ExtensionContext;
+	const detach = observeLegacyPrompt(ctx, () => reads.push("enter"), () => reads.push("leave"));
+	assert.ok(detach);
+	try { await session.prompt("sample", options); }
+	finally { detach(); }
+	assert.deepEqual(reads, ["enter", "inherited", "own", "leave", "callback from inherited: true"]);
+});
+
+test("observer failures cannot interrupt the prompt or mask its rejection", async () => {
+	const manager = {};
+	const original = async () => { throw new Error("host rejected prompt"); };
+	const session = Object.create(AgentSession.prototype, {
+		sessionManager: { value: manager },
+		prompt: { value: original, configurable: true },
+	});
+	const ctx = { sessionManager: manager, isIdle: () => session.isIdle } as ExtensionContext;
+	const detach = observeLegacyPrompt(ctx,
+		() => { throw new Error("observer enter failed"); },
+		() => { throw new Error("observer leave failed"); },
+	);
+	assert.ok(detach);
+	try { await assert.rejects(session.prompt("sample"), /host rejected prompt/); }
+	finally { detach(); }
+	assert.equal(session.prompt, original);
+});
+
+test("a reload observes a replacement prompt instead of subscribing to the detached wrapper", async () => {
+	const manager = {};
+	const session = Object.create(AgentSession.prototype, {
+		sessionManager: { value: manager },
+		prompt: { value: async () => {}, configurable: true },
+	});
+	const ctx = { sessionManager: manager, isIdle: () => session.isIdle } as ExtensionContext;
+	const unpin = observeLegacyPrompt(ctx, () => {}, () => {})?.(true);
+	assert.ok(unpin);
+	const replacement = async () => {};
+	session.prompt = replacement;
+	const events: string[] = [];
+	const detach = observeLegacyPrompt(ctx, () => events.push("enter"), () => events.push("leave"));
+	assert.ok(detach);
+	try {
+		unpin();
+		await session.prompt("sample");
+		assert.deepEqual(events, ["enter", "leave"]);
+	} finally { detach(); unpin(); }
+	assert.equal(session.prompt, replacement);
+});
+
 test("reload keeps a single gate across overlapping prompt preflights without holding an admitted run", async () => {
 	const manager = {};
 	const settling = new Map<string, (success: boolean) => void>();

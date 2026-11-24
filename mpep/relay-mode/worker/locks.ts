@@ -8,12 +8,32 @@ import {
 	LOCK_FILE,
 	type OwnerLock,
 } from "./types.ts";
+import { fsyncDirectoryBestEffort } from "../storage-fs.ts";
 import { liveLockPid, lockProcessFields, validLockPid, type LockRecord } from "./lock-process.ts";
 
 export { RelayLifecycleLock } from "./lease-lifecycle.ts";
 
 const DURABLE_LEGACY_FENCE = "relay-writers-v1";
 type LegacyOwnerLock = Partial<LockRecord> & { relayFence?: string };
+
+// Compatibility peers use files; a symlink, directory, or malformed record
+// is never evidence that we may reclaim or release the named lock.
+function readLockFile(file: string): string {
+	if (!fs.lstatSync(file).isFile()) throw new Error(`Not a relay compatibility lock file: ${file}`);
+	return fs.readFileSync(file, "utf8");
+}
+
+function parseLock(raw: string): LegacyOwnerLock {
+	const record = JSON.parse(raw) as LegacyOwnerLock;
+	if (!record || typeof record !== "object" || Array.isArray(record) ||
+		(record.pid !== undefined && record.pid !== -1 && !validLockPid(record.pid)) ||
+		(record.foregroundPid !== undefined && !validLockPid(record.foregroundPid)) ||
+		(record.workerPid !== undefined && !validLockPid(record.workerPid)) ||
+		(record.pid === undefined && (record.relayFence !== DURABLE_LEGACY_FENCE || !validLockPid(record.foregroundPid)))) {
+		throw new Error("Unverified relay compatibility lock.");
+	}
+	return record;
+}
 
 export class WorkerDirectoryLock {
 	readonly ownerId = randomUUID();
@@ -70,6 +90,7 @@ export class WorkerDirectoryLock {
 			try {
 				fs.writeFileSync(tmp, payload, { flag: "wx", flush: true });
 				fs.renameSync(tmp, target);
+				if (!fsyncDirectoryBestEffort(path.dirname(target))) return false;
 			} catch {
 				return false;
 			} finally {
@@ -118,7 +139,7 @@ export class WorkerDirectoryLock {
 
 	private releaseOwnedFile(targetPath: string): boolean {
 		try {
-			const parsed = JSON.parse(fs.readFileSync(targetPath, "utf-8")) as Partial<OwnerLock> | null;
+			const parsed = parseLock(readLockFile(targetPath));
 			if (typeof parsed?.ownerId !== "string" || !parsed.ownerId) return !this.ownedFiles.has(targetPath);
 			if (parsed.ownerId === this.ownerId) fs.unlinkSync(targetPath);
 		} catch (error) {
@@ -143,13 +164,13 @@ export class WorkerDirectoryLock {
 			if (status === "error") return false;
 
 			try {
-				const stat = fs.statSync(markerPath);
+				const stat = fs.lstatSync(markerPath);
 				if (stat.isDirectory()) {
 					// Revision 0bd7085 holds `owner.lock.reclaim` via mkdirSync; never delete it.
 					this.sleepSync(25);
 					continue;
 				}
-				const raw = fs.readFileSync(markerPath, "utf-8");
+				const raw = readLockFile(markerPath);
 				if (!raw.trim()) {
 					// Empty file may be a live legacy writer mid-write; wait and never delete unverified.
 					this.sleepSync(25);
@@ -157,7 +178,7 @@ export class WorkerDirectoryLock {
 				}
 				let holder: Partial<OwnerLock>;
 				try {
-					holder = JSON.parse(raw) as Partial<OwnerLock>;
+					holder = parseLock(raw);
 				} catch {
 					this.sleepSync(25);
 					continue;
@@ -174,7 +195,7 @@ export class WorkerDirectoryLock {
 				const guardPath = `${markerPath}.gc.${holderTag}`;
 				if (this.acquireMarkerExclusive(guardPath, payload, depth + 1)) {
 					try {
-						if (fs.readFileSync(markerPath, "utf-8") === raw) {
+						if (readLockFile(markerPath) === raw) {
 							fs.unlinkSync(markerPath);
 						}
 					} catch {
@@ -195,9 +216,9 @@ export class WorkerDirectoryLock {
 
 	private readDeadLegacyOwnerId(legacyLockPath = this.legacyLockPath): string | undefined {
 		try {
-			const raw = fs.readFileSync(legacyLockPath, "utf-8");
+			const raw = readLockFile(legacyLockPath);
 			if (!raw.trim()) return undefined;
-			const parsed = JSON.parse(raw) as LegacyOwnerLock;
+			const parsed = parseLock(raw);
 			if (liveLockPid(parsed) !== undefined || !this.canReclaimEntry(parsed)) return undefined;
 			return typeof parsed.ownerId === "string" && parsed.ownerId.trim() ? parsed.ownerId : undefined;
 		} catch {
@@ -223,14 +244,15 @@ export class WorkerDirectoryLock {
 			if (status === "error") return { ok: false };
 
 			let existingOwnerId: string | undefined;
+			let existingRaw: string;
 			let deadTag: string | undefined;
 			try {
-				const raw = fs.readFileSync(legacyLockPath, "utf-8");
+				const raw = existingRaw = readLockFile(legacyLockPath);
 				if (!raw.trim()) {
 					this.sleepSync(40);
 					continue;
 				}
-				const existing = JSON.parse(raw) as LegacyOwnerLock;
+				const existing = parseLock(raw);
 				if (existing.ownerId === this.ownerId) return { ok: true };
 				const livePid = liveLockPid(existing);
 				if (livePid !== undefined) return { ok: false, holderPid: livePid };
@@ -253,7 +275,9 @@ export class WorkerDirectoryLock {
 				continue;
 			}
 			try {
-				const recheck = JSON.parse(fs.readFileSync(legacyLockPath, "utf-8")) as LegacyOwnerLock;
+				const currentRaw = readLockFile(legacyLockPath);
+				if (currentRaw !== existingRaw) continue;
+				const recheck = parseLock(currentRaw);
 				const livePid = liveLockPid(recheck);
 				if (livePid !== undefined) return { ok: false, holderPid: livePid };
 				if (!this.canReclaimEntry(recheck)) return { ok: false };
@@ -277,8 +301,8 @@ export class WorkerDirectoryLock {
 	 */
 	verifyCurrentOwnership(): { ok: true } | { ok: false; holderPid?: number } {
 		try {
-			const mainLock = JSON.parse(fs.readFileSync(this.lockPath, "utf-8")) as LegacyOwnerLock;
-			const legacyLock = JSON.parse(fs.readFileSync(this.legacyLockPath, "utf-8")) as LegacyOwnerLock;
+			const mainLock = parseLock(readLockFile(this.lockPath));
+			const legacyLock = parseLock(readLockFile(this.legacyLockPath));
 			if (mainLock.ownerId === this.ownerId && legacyLock.ownerId === this.ownerId) {
 				return { ok: true };
 			}
@@ -346,7 +370,7 @@ export class WorkerDirectoryLock {
 
 			let existingRaw: string;
 			try {
-				existingRaw = fs.readFileSync(lockPath, "utf-8");
+				existingRaw = readLockFile(lockPath);
 			} catch {
 				this.sleepSync(15);
 				continue;
@@ -360,7 +384,7 @@ export class WorkerDirectoryLock {
 					this.sleepSync(40);
 					continue;
 				}
-				const existing = JSON.parse(existingRaw) as LegacyOwnerLock;
+				const existing = parseLock(existingRaw);
 				if (existing.ownerId === this.ownerId) {
 					const retryAllowed = new Set<string>();
 					if (typeof existing.migratedFromOwnerId === "string" && existing.migratedFromOwnerId.trim()) {
@@ -403,8 +427,9 @@ export class WorkerDirectoryLock {
 				let recheckOwnerId: string | undefined;
 				let recheckMigrated: string | undefined;
 				try {
-					const recheckRaw = fs.readFileSync(lockPath, "utf-8");
-					const recheck = JSON.parse(recheckRaw) as LegacyOwnerLock;
+					const recheckRaw = readLockFile(lockPath);
+					if (recheckRaw !== existingRaw) continue;
+					const recheck = parseLock(recheckRaw);
 					recheckOwnerId = typeof recheck.ownerId === "string" ? recheck.ownerId : undefined;
 					recheckMigrated = typeof recheck.migratedFromOwnerId === "string" ? recheck.migratedFromOwnerId : undefined;
 					const livePid = liveLockPid(recheck);
@@ -437,7 +462,7 @@ export class WorkerDirectoryLock {
 				if (this.linkPrepopulatedFile(lockPath, takeoverPayload) !== "ok") {
 					continue;
 				}
-				const verified = JSON.parse(fs.readFileSync(lockPath, "utf-8")) as Partial<OwnerLock>;
+				const verified = parseLock(readLockFile(lockPath));
 				if (verified.ownerId !== this.ownerId) {
 					return { ok: false };
 				}
@@ -484,7 +509,7 @@ export class WorkerDirectoryLock {
 			let fd: number | undefined;
 			const tmp = `${target}.${process.pid}.${this.ownerId}.upd.tmp`;
 			try {
-				const existing = JSON.parse(fs.readFileSync(target, "utf-8")) as Partial<OwnerLock>;
+				const existing = parseLock(readLockFile(target));
 				if (existing.ownerId !== this.ownerId) {
 					allOk = false;
 					continue;
@@ -515,7 +540,7 @@ export class WorkerDirectoryLock {
 	private rollbackProvisionalLockPreservingProvenance(): boolean {
 		const tmp = `${this.lockPath}.${randomUUID()}.rollback.tmp`;
 		try {
-			const existing = JSON.parse(fs.readFileSync(this.lockPath, "utf-8")) as Partial<OwnerLock>;
+			const existing = parseLock(readLockFile(this.lockPath));
 			if (existing.ownerId !== this.ownerId || !existing.migratedFromOwnerId?.trim()) {
 				return this.releaseOwnedFile(this.lockPath);
 			}

@@ -6,6 +6,9 @@ import {
 	sanitizeControlText, truncateLine, type RelayWorkerHooks, type WorkerActivityItem, type WorkerMeta, type WorkerStatus,
 } from "./types.ts";
 
+const MAX_STATS_HYDRATION_RETRIES = 6;
+const HEARTBEAT_FAILURE = "Worker stopped responding to RPC health probes.";
+
 function formatToolCallSummary(toolName: string, args: Record<string, unknown>): string {
 	const pathArg = typeof args.path === "string" ? args.path : "";
 	switch (toolName) {
@@ -58,6 +61,24 @@ function terminalStopError(messages: unknown): string | undefined {
 	return undefined;
 }
 
+function isStateBusy(state: Record<string, unknown>): boolean {
+	return Boolean(state.isStreaming) || Boolean(state.isCompacting) || state.isRetrying === true ||
+		Number(state.pendingMessageCount ?? 0) > 0;
+}
+
+interface ActivitySample {
+	sequence: number;
+	generation: number;
+	branch: number;
+	run: number;
+	compaction: number;
+	approval: number;
+}
+
+interface SettlementSample extends ActivitySample {
+	client: RelayRpcClient;
+}
+
 export interface WorkerActivityPort {
 	currentClient(): RelayRpcClient | undefined;
 	generation(): number;
@@ -88,6 +109,8 @@ export class WorkerActivity {
 	lastActivityAt: number = Date.now();
 	private lastProbeAt = 0;
 	private probeFailStreak = 0;
+	private pulseRevision = 0;
+	private heartbeatProbe?: object;
 	private silenceWarnedForRun = false;
 	private currentTextItem = "";
 	recentItems: WorkerActivityItem[] = [];
@@ -103,12 +126,16 @@ export class WorkerActivity {
 	private settledAborted: boolean | undefined;
 	runGeneration = 0;
 	pendingStatsHydration = false;
-	private statsHydrationBackoffMs = 250;
+	private statsHydrationRetries = 0;
 	branchGeneration = 0;
 	private stateSample = 0;
+	private compactionRevision = 0;
+	private compactionSample = 0;
 	private heartbeatTimer: ReturnType<typeof setInterval> | undefined;
 	settleTimer: ReturnType<typeof setTimeout> | undefined;
 	private settleGeneration = 0;
+	private pendingSettlement?: SettlementSample;
+	private compactionTimer: ReturnType<typeof setTimeout> | undefined;
 	private statsHydrationTimer: ReturnType<typeof setTimeout> | undefined;
 	private readonly notifiedExtensionErrors = new Set<string>();
 
@@ -129,119 +156,129 @@ export class WorkerActivity {
 		this.notifiedExtensionErrors.clear();
 		this.retryAttempt = undefined;
 		this.retryReason = undefined;
-		this.probeFailStreak = 0;
-		this.silenceWarnedForRun = false;
-		this.lastActivityAt = Date.now();
+		this.lastProbeAt = 0;
+		this.heartbeatProbe = undefined;
+		this.invalidateSettlement();
+		this.clearCompactionTimer();
+		this.touchHeartbeat();
+		this.stateSample++;
+		this.compactionSample++;
+		this.statsHydrationRetries = 0;
 	}
 
-	async refreshStateFromRpc(
+	refreshStateFromRpc(
 		client: RelayRpcClient,
-		options?: { includeStats?: boolean; requireIdle?: boolean; retryBudget?: number },
+		options?: { includeStats?: boolean; requireIdle?: boolean },
 	): Promise<void> {
-		if (!this.port.backgroundAllowed(client)) return;
 		const includeStats = options?.includeStats !== false;
-		const requireIdle = options?.requireIdle === true;
-		const retryBudget = options?.retryBudget ?? 1;
-		const genBefore = this.runGeneration;
-		const branchBefore = this.branchGeneration;
-		const sample = ++this.stateSample;
+		if (includeStats && this.port.backgroundAllowed(client)) this.requestStatsHydration();
+		return this.sampleStateFromRpc(client, includeStats, options?.requireIdle === true);
+	}
+
+	private async sampleStateFromRpc(client: RelayRpcClient, includeStats: boolean, requireIdle: boolean): Promise<void> {
+		if (!this.port.backgroundAllowed(client)) return;
+		const sample = this.beginStateSample();
 		try {
 			const state = await client.getState();
-			if (!this.port.backgroundAllowed(client) || branchBefore !== this.branchGeneration || sample !== this.stateSample) return;
-			const switchedSession = this.port.refreshIdentity(state);
-			const modelObj = state.model as { provider?: unknown; id?: unknown; contextWindow?: unknown } | undefined;
-			if (modelObj && typeof modelObj.provider === "string" && typeof modelObj.id === "string") {
-				this.port.meta().model = `${modelObj.provider}/${modelObj.id}`;
-			}
-			if (typeof modelObj?.contextWindow === "number") {
-				this.contextWindow = modelObj.contextWindow;
-			}
-			if (typeof state.thinkingLevel === "string") {
-				this.port.meta().thinking = state.thinkingLevel;
-			}
-			const workerStreaming = Boolean(state.isStreaming);
-			const quiescent = this.status === "idle" || this.status === "error";
-			// Deferred idle-only retries must never sample stats while a run is
-			// actively streaming (an assistant `message_end` may already be on disk
-			// before `turn_end` increments `this.turns`).
-			if (requireIdle && workerStreaming) {
-				this.pendingStatsHydration = true;
-				// If the manager itself is currently quiescent (e.g. Pi 1.5.2 is
-				// preparing a run that may fail before emitting `agent_start`),
-				// schedule a coalesced recheck so the flag is never stranded.
-				if (quiescent) {
-					this.schedulePendingStatsHydration(client);
-				}
-				return;
-			}
-			// Hydrate session stats when requested OR when an idle worker just
-			// switched to a new session (e.g. via an extension slash command calling
-			// `ctx.newSession()`), while still skipping stats during streaming turns
-			// so an in-flight turn is never double-counted on `turn_end`.
-			const idleAfterSessionSwitch = switchedSession && state.isStreaming === false;
-			if ((!includeStats && !idleAfterSessionSwitch) || !this.port.backgroundAllowed(client)) return;
-			const statsSessionId = this.port.meta().sessionId;
-			const stats = await client.getSessionStats();
-			if (!this.port.backgroundAllowed(client) || branchBefore !== this.branchGeneration) return;
-			if (this.port.meta().sessionId !== statsSessionId) return;
-			// Always reject stats whenever real run activity (`runGeneration`)
-			// crossed `get_state` / `get_session_stats` (even on ordinary startup or
-			// post-compaction refreshes) so an assistant message persisted at
-			// `message_end` is never double-counted on `turn_end`.
-			const strictIdleStats = requireIdle || !includeStats;
-			const nowQuiescent = this.status === "idle" || this.status === "error";
-			const generationChanged = this.runGeneration !== genBefore;
-			if (generationChanged || (strictIdleStats && !nowQuiescent)) {
-				if (nowQuiescent && retryBudget > 0) {
-					void this.refreshStateFromRpc(client, {
-						includeStats: true,
-						requireIdle: true,
-						retryBudget: retryBudget - 1,
-					});
-				} else {
-					this.pendingStatsHydration = true;
-					// When already quiescent (no future transition into idle/error is
-					// guaranteed), schedule a coalesced delayed recheck so deferred
-					// stats hydration can never stall indefinitely.
-					if (nowQuiescent) {
-						this.schedulePendingStatsHydration(client);
-					}
-				}
-				return;
-			}
-			this.pendingStatsHydration = false;
-			this.statsHydrationBackoffMs = 250;
-			if (this.statsHydrationTimer) {
-				clearTimeout(this.statsHydrationTimer);
-				this.statsHydrationTimer = undefined;
-			}
-			const contextUsage = stats.contextUsage as { tokens?: unknown; contextWindow?: unknown } | undefined;
-			if (typeof contextUsage?.tokens === "number") {
-				this.contextTokens = contextUsage.tokens;
-			} else if (contextUsage?.tokens === null) {
-				this.contextTokens = null;
-			}
-			if (typeof contextUsage?.contextWindow === "number") {
-				this.contextWindow = contextUsage.contextWindow;
-			}
-			if (typeof stats.assistantMessages === "number") {
-				this.turns = stats.assistantMessages;
-			}
+			if (!this.isLatestState(client, sample)) return;
+			await this.applyStateSample(client, state, sample, includeStats, requireIdle);
 		} catch {
-			// Preserve `pendingStatsHydration` across transient RPC timeouts/errors
-			// and re-arm a coalesced backoff retry while the same client stays quiescent.
-			// Advance backoff ONLY when this call actually arms a new timer so
-			// overlapping failures do not skip intermediate retry intervals.
-			if (this.pendingStatsHydration && this.port.backgroundAllowed(client)) {
-				const quiescent = this.status === "idle" || this.status === "error";
-				if (quiescent) {
-					const delay = this.statsHydrationBackoffMs;
-					if (this.schedulePendingStatsHydration(client, delay)) {
-						this.statsHydrationBackoffMs = Math.min(this.statsHydrationBackoffMs * 2, 5_000);
-					}
-				}
-			}
+			// An observational RPC can fail; the pending hydration can retry.
+		} finally {
+			// An identity-only refresh can supersede a stats read. Do not lose
+			// the pending hydration merely because the newer read needed no stats.
+			if (this.isLatestState(client, sample)) this.retryStatsHydration(client);
 		}
+	}
+
+	private beginStateSample(): ActivitySample {
+		// A newer in-flight read owns the retry; do not let a timer supersede it.
+		if (this.statsHydrationTimer) {
+			clearTimeout(this.statsHydrationTimer);
+			this.statsHydrationTimer = undefined;
+		}
+		return this.captureActivity(++this.stateSample);
+	}
+
+	private captureActivity(sequence: number): ActivitySample {
+		return {
+			sequence,
+			generation: this.port.generation(),
+			branch: this.branchGeneration,
+			run: this.runGeneration,
+			compaction: this.compactionRevision,
+			approval: this.port.approvalRevision(),
+		};
+	}
+
+	private isCurrentBranch(client: RelayRpcClient, sample: ActivitySample): boolean {
+		return this.port.backgroundAllowed(client) && sample.generation === this.port.generation() &&
+			sample.branch === this.branchGeneration;
+	}
+
+	private isLatestState(client: RelayRpcClient, sample: ActivitySample): boolean {
+		return this.isCurrentBranch(client, sample) && sample.sequence === this.stateSample;
+	}
+
+	private isCurrentActivity(client: RelayRpcClient, sample: ActivitySample): boolean {
+		return this.isCurrentBranch(client, sample) && sample.run === this.runGeneration &&
+			sample.compaction === this.compactionRevision && sample.approval === this.port.approvalRevision();
+	}
+
+	private async applyStateSample(
+		client: RelayRpcClient,
+		state: Record<string, unknown>,
+		sample: ActivitySample,
+		includeStats: boolean,
+		requireIdle: boolean,
+	): Promise<void> {
+		if (!this.isLatestState(client, sample) || !this.isCurrentActivity(client, sample)) return;
+		const switchedSession = this.port.refreshIdentity(state);
+		const model = state.model as { provider?: unknown; id?: unknown; contextWindow?: unknown } | undefined;
+		if (typeof model?.provider === "string" && typeof model.id === "string") {
+			this.port.meta().model = `${model.provider}/${model.id}`;
+		}
+		if (typeof model?.contextWindow === "number") this.contextWindow = model.contextWindow;
+		if (typeof state.thinkingLevel === "string") this.port.meta().thinking = state.thinkingLevel;
+
+		// A slash command may switch sessions without starting a turn. Even on
+		// identity-only refreshes, eventually hydrate that session's own stats.
+		if (!includeStats && !switchedSession) return;
+		if (switchedSession) this.requestStatsHydration();
+		const canHydrate = () => this.isLatestState(client, sample) && this.isCurrentActivity(client, sample) &&
+			this.port.approvalSize() === 0 && !this.sawAgentEnd && !client.hasUnconfirmedPrompt() &&
+			(this.isQuiescent() || (!requireIdle && this.status === "starting"));
+		if (!canHydrate() || isStateBusy(state)) return;
+		const sessionId = this.port.meta().sessionId;
+		const stats = await client.getSessionStats();
+		// Never let an older read replace the output from a newer state sample,
+		// a new session/branch, or a turn whose `turn_end` owns the increment.
+		if (!canHydrate() || this.port.meta().sessionId !== sessionId) return;
+		this.pendingStatsHydration = false;
+		this.statsHydrationRetries = 0;
+		if (this.statsHydrationTimer) {
+			clearTimeout(this.statsHydrationTimer);
+			this.statsHydrationTimer = undefined;
+		}
+		const contextUsage = stats.contextUsage as { tokens?: unknown; contextWindow?: unknown } | undefined;
+		if (typeof contextUsage?.tokens === "number" || contextUsage?.tokens === null) {
+			this.contextTokens = contextUsage.tokens;
+		}
+		if (typeof contextUsage?.contextWindow === "number") this.contextWindow = contextUsage.contextWindow;
+		if (typeof stats.assistantMessages === "number") this.turns = stats.assistantMessages;
+	}
+
+	private isQuiescent(): boolean {
+		return this.status === "idle" || this.status === "error";
+	}
+
+	private requestStatsHydration(): void {
+		this.pendingStatsHydration = true;
+		this.statsHydrationRetries = 0;
+	}
+
+	private retryStatsHydration(client: RelayRpcClient): void {
+		if (this.pendingStatsHydration && this.isQuiescent()) this.schedulePendingStatsHydration(client);
 	}
 
 	pushActivity(item: WorkerActivityItem): void {
@@ -252,38 +289,36 @@ export class WorkerActivity {
 	}
 
 	touchHeartbeat(): void {
+		this.pulseRevision++;
 		this.lastActivityAt = Date.now();
 		this.silenceWarnedForRun = false;
 		this.probeFailStreak = 0;
 	}
 
-	schedulePendingStatsHydration(client: RelayRpcClient, delayMs = 250): boolean {
-		if (!this.port.backgroundAllowed(client) || this.statsHydrationTimer) return false;
+	schedulePendingStatsHydration(client: RelayRpcClient): void {
+		if (!this.port.backgroundAllowed(client) || this.statsHydrationTimer ||
+			this.statsHydrationRetries >= MAX_STATS_HYDRATION_RETRIES) return;
+		const delay = Math.min(250 * 2 ** this.statsHydrationRetries, 5_000);
 		this.statsHydrationTimer = setTimeout(() => {
 			this.statsHydrationTimer = undefined;
-			if (!this.port.backgroundAllowed(client) || !this.pendingStatsHydration) return;
-			if (this.status !== "idle" && this.status !== "error") return;
-			// Keep `pendingStatsHydration` set until `refreshStateFromRpc` actually
-			// applies a valid snapshot so transient RPC failures remain recoverable.
-			void this.refreshStateFromRpc(client, { includeStats: true, requireIdle: true });
-		}, delayMs);
+			if (!this.port.backgroundAllowed(client) || !this.pendingStatsHydration || !this.isQuiescent()) return;
+			// Keep the need for hydration after the retry burst, but don't keep
+			// sending reads to a worker that cannot supply a usable snapshot.
+			this.statsHydrationRetries++;
+			void this.sampleStateFromRpc(client, true, true);
+		}, delay);
 		this.statsHydrationTimer.unref?.();
-		return true;
 	}
 
-	setStatus(next: WorkerStatus): void {
+	setStatus(next: WorkerStatus, scheduleHydration = true): void {
 		if (next !== "crashed" && this.port.approvalSize() > 0) next = "waiting_approval";
 		if (this.status === next) return;
 		this.status = next;
 		this.port.hooks.onStateChange();
 		const client = this.port.currentClient();
-		if ((next === "idle" || next === "error") && this.pendingStatsHydration && client && this.port.backgroundAllowed(client)) {
-			if (this.statsHydrationTimer) {
-				clearTimeout(this.statsHydrationTimer);
-				this.statsHydrationTimer = undefined;
-			}
-			this.statsHydrationBackoffMs = 250;
-			void this.refreshStateFromRpc(client, { includeStats: true, requireIdle: true });
+		if (scheduleHydration && this.isQuiescent() && this.pendingStatsHydration && client) {
+			this.statsHydrationRetries = 0;
+			this.retryStatsHydration(client);
 		}
 	}
 
@@ -298,7 +333,7 @@ export class WorkerActivity {
 		switch (event.type) {
 			case "agent_start": {
 				this.runGeneration += 1;
-				this.settleGeneration += 1;
+				this.invalidateSettlement();
 				this.notifiedExtensionErrors.clear();
 				this.touchHeartbeat();
 				this.runStartedAt = Date.now();
@@ -424,6 +459,8 @@ export class WorkerActivity {
 			}
 			case "compaction_start":
 			case "auto_compaction_start": {
+				this.clearCompactionTimer();
+				this.compactionRevision++;
 				this.touchHeartbeat();
 				this.pushActivity({ type: "event", text: "compacting worker context" });
 				this.setStatus("compacting");
@@ -431,6 +468,7 @@ export class WorkerActivity {
 			}
 			case "compaction_end":
 			case "auto_compaction_end": {
+				this.compactionRevision++;
 				this.touchHeartbeat();
 				this.pushActivity({
 					type: "event",
@@ -484,33 +522,53 @@ export class WorkerActivity {
 		}
 	}
 
-	async reconcileAfterCompaction(client: RelayRpcClient): Promise<void> {
+	async reconcileAfterCompaction(client: RelayRpcClient, retry = 0): Promise<void> {
+		this.clearCompactionTimer();
 		if (!this.port.backgroundAllowed(client)) return this.port.deferCompaction();
+		const sample = this.beginStateSample();
+		const reconciliation = ++this.compactionSample;
+		const previousStatus = this.status;
+		if (retry === 0) this.requestStatsHydration();
+		const isCurrent = () => reconciliation === this.compactionSample && this.isCurrentActivity(client, sample) &&
+			this.status === previousStatus;
+		const recheck = () => {
+			if (this.status !== "compacting" || retry >= MAX_SETTLE_RETRIES) return;
+			this.compactionTimer = setTimeout(() => {
+				this.compactionTimer = undefined;
+				if (!this.port.backgroundAllowed(client)) return this.port.deferCompaction();
+				if (isCurrent()) void this.reconcileAfterCompaction(client, retry + 1);
+			}, 500);
+			this.compactionTimer.unref?.();
+		};
 		try {
 			const state = await client.getState();
 			if (!this.port.backgroundAllowed(client)) return this.port.deferCompaction();
-			await this.refreshStateFromRpc(client);
-			if (!this.port.backgroundAllowed(client)) return this.port.deferCompaction();
-			const busy = Boolean(state.isStreaming) || Boolean(state.isCompacting) || Number(state.pendingMessageCount ?? 0) > 0;
-			if (this.port.approvalSize() > 0) {
-				this.setStatus("waiting_approval");
-			} else if (busy) {
-				this.setStatus("running");
-			} else if (this.sawAgentEnd) {
-				// A run finished before/during compaction and its settle confirmation
-				// waited out retries; re-arm settle confirmation instead of dropping
-				// the completion wakeup.
-				this.scheduleSettleConfirm(client, 0);
-			} else if (this.status === "compacting") {
-				this.setStatus("idle");
+			if (!isCurrent()) return;
+			if (!this.isLatestState(client, sample)) return recheck();
+			if (state.isCompacting) {
+				// Pi can emit compaction_end before it clears isCompacting, e.g.
+				// while delivering extension failure hooks. Check again instead of
+				// inventing a running turn or leaving the status stuck immediately.
+				recheck();
+			} else {
+				if (this.status === "compacting") {
+					if (isStateBusy(state)) this.setStatus("running");
+					else if (!this.sawAgentEnd) this.setStatus("idle", false);
+				}
+				// Compaction invalidates the pre-compaction settle sample. Re-arm even
+				// if another queue item is pending; the new probe must prove quiescence.
+				if (this.sawAgentEnd) this.scheduleSettleConfirm(client);
 			}
+			// The same observation drives status and stats eligibility. No second
+			// get_state can race the first and change the meaning of the result.
+			await this.applyStateSample(client, state, sample, true, true);
 		} catch {
 			if (!this.port.backgroundAllowed(client)) return this.port.deferCompaction();
-			if (this.sawAgentEnd) {
-				this.scheduleSettleConfirm(client, 0);
-			} else if (this.status === "compacting") {
-				this.setStatus(this.port.approvalSize() > 0 ? "waiting_approval" : "running");
-			}
+			if (!isCurrent()) return;
+			if (this.sawAgentEnd) this.scheduleSettleConfirm(client, 0);
+			else recheck();
+		} finally {
+			if (this.isLatestState(client, sample)) this.retryStatsHydration(client);
 		}
 	}
 
@@ -540,36 +598,58 @@ export class WorkerActivity {
 			this.port.deferSettlement();
 			return;
 		}
-		const confirmation = ++this.settleGeneration;
+		this.invalidateSettlement();
+		this.queueSettleConfirm({ client, ...this.captureActivity(this.settleGeneration) }, attempt);
+	}
+
+	private invalidateSettlement(): void {
+		this.settleGeneration++;
+		this.pendingSettlement = undefined;
+		if (this.settleTimer) clearTimeout(this.settleTimer);
+		this.settleTimer = undefined;
+	}
+
+	private isCurrentSettlement(sample: SettlementSample): boolean {
+		return sample.sequence === this.settleGeneration && this.port.approvalSize() === 0 &&
+			this.isCurrentActivity(sample.client, sample);
+	}
+
+	private queueSettleConfirm(sample: SettlementSample, attempt: number): void {
 		if (this.settleTimer) clearTimeout(this.settleTimer);
 		this.settleTimer = setTimeout(() => {
 			this.settleTimer = undefined;
-			void this.confirmSettled(client, attempt, confirmation);
+			void this.confirmSettled(sample.client, attempt, sample);
 		}, attempt === 0 ? SETTLE_CONFIRM_MS : 500);
 		this.settleTimer.unref?.();
 	}
 
-	async confirmSettled(client: RelayRpcClient, attempt: number, confirmation = this.settleGeneration): Promise<void> {
-		const generation = this.port.generation();
-		const run = this.runGeneration;
-		const approvalRevision = this.port.approvalRevision();
-		const isCurrent = () => this.port.backgroundAllowed(client) &&
-			this.port.generation() === generation && this.runGeneration === run && this.settleGeneration === confirmation &&
-			this.port.approvalSize() === 0 && this.port.approvalRevision() === approvalRevision;
+	private retrySettlement(sample: SettlementSample, attempt: number): void {
+		if (!this.isCurrentSettlement(sample)) return;
+		if (attempt < MAX_SETTLE_RETRIES) {
+			this.queueSettleConfirm(sample, attempt + 1);
+		} else {
+			// Stop the rapid retry burst, but retain the event's run/approval
+			// identity. A later successful heartbeat can re-arm this settlement.
+			this.pendingSettlement = sample;
+		}
+	}
+
+	async confirmSettled(
+		client: RelayRpcClient,
+		attempt: number,
+		sample: SettlementSample = { client, ...this.captureActivity(this.settleGeneration) },
+	): Promise<void> {
+		const isCurrent = () => this.isCurrentSettlement(sample);
 		if (!isCurrent()) return;
 		try {
 			const state = await client.getState();
 			// The reply describes an earlier observation, not a newer run or approval pause.
 			if (!isCurrent()) return;
+			if (this.settlementBusy(state)) return this.retrySettlement(sample, attempt);
 			const pendingCount = Number(state.pendingMessageCount ?? 0);
 			const wasAborted = this.abortRequested || this.settledAborted === true;
-			const activeStream = Boolean(state.isStreaming) || Boolean(state.isCompacting);
-			const busy = activeStream || (!wasAborted && pendingCount > 0);
-			if (busy) {
-				if (attempt < MAX_SETTLE_RETRIES) this.scheduleSettleConfirm(client, attempt + 1);
-				return;
-			}
 
+			this.pendingSettlement = undefined;
 			this.activeTools.clear();
 			this.retryAttempt = undefined;
 			this.retryReason = undefined;
@@ -594,6 +674,10 @@ export class WorkerActivity {
 				return;
 			}
 
+			if (this.port.meta().lastError === HEARTBEAT_FAILURE) {
+				this.port.meta().lastError = undefined;
+				this.port.persistMeta();
+			}
 			this.abortRequested = false;
 			this.settledAborted = undefined;
 			if (wasAborted) {
@@ -621,14 +705,13 @@ export class WorkerActivity {
 				);
 			}
 		} catch {
-			if (isCurrent() && attempt < MAX_SETTLE_RETRIES) {
-				this.scheduleSettleConfirm(client, attempt + 1);
-			}
+			this.retrySettlement(sample, attempt);
 		}
 	}
 
 	invalidateBranch(clearOutput: boolean): void {
 		this.branchGeneration++;
+		this.invalidateSettlement();
 		if (clearOutput) {
 			// Leave real activity intact if a session_tree handler already started a new turn.
 			if (this.status === "error" && this.port.meta().lastError === terminalStopError(this.lastMessages)) {
@@ -641,17 +724,27 @@ export class WorkerActivity {
 			this.recentItems = [];
 		}
 		this.contextTokens = null;
-		this.pendingStatsHydration = true;
+		this.requestStatsHydration();
+	}
+
+	private settlementBusy(state: Record<string, unknown>): boolean {
+		const wasAborted = this.abortRequested || this.settledAborted === true;
+		return Boolean(state.isStreaming) || Boolean(state.isCompacting) || state.isRetrying === true ||
+			(!wasAborted && Number(state.pendingMessageCount ?? 0) > 0);
+	}
+
+	private clearCompactionTimer(): void {
+		if (!this.compactionTimer) return;
+		clearTimeout(this.compactionTimer);
+		this.compactionTimer = undefined;
 	}
 
 	clearTimers(): void {
+		this.invalidateSettlement();
+		this.clearCompactionTimer();
 		if (this.heartbeatTimer) {
 			clearInterval(this.heartbeatTimer);
 			this.heartbeatTimer = undefined;
-		}
-		if (this.settleTimer) {
-			clearTimeout(this.settleTimer);
-			this.settleTimer = undefined;
 		}
 		if (this.statsHydrationTimer) {
 			clearTimeout(this.statsHydrationTimer);
@@ -670,30 +763,37 @@ export class WorkerActivity {
 	private async checkHeartbeat(): Promise<void> {
 		const client = this.port.currentClient();
 		if (!client || !this.port.backgroundAllowed(client)) return;
-		const dispatchingPrompt = this.port.promptDispatch() !== undefined;
-		if (
-			!dispatchingPrompt &&
-			this.status !== "running" &&
-			this.status !== "retrying" &&
-			this.status !== "compacting"
-		) {
-			return;
-		}
+		const pending = this.pendingSettlement;
+		const canRecoverSettlement = () => pending !== undefined && pending.client === client &&
+			this.pendingSettlement === pending && this.isCurrentSettlement(pending);
+		if (pending && !canRecoverSettlement()) this.pendingSettlement = undefined;
+		const shouldMonitor = () => this.port.backgroundAllowed(client) &&
+			(canRecoverSettlement() || (this.status !== "stalled" &&
+				(this.port.promptDispatch() !== undefined || client.hasUnconfirmedPrompt() ||
+					this.status === "running" || this.status === "retrying" || this.status === "compacting")));
+		if (!shouldMonitor()) return;
 		this.port.hooks.onStateChange();
-		if (this.port.approvalSize() > 0 || !this.port.backgroundAllowed(client)) return;
+		if (this.port.approvalSize() > 0 || !shouldMonitor()) return;
 
 		const now = Date.now();
-		if (now - this.lastProbeAt >= RPC_PROBE_INTERVAL_MS) {
+		if (!this.heartbeatProbe && now - this.lastProbeAt >= RPC_PROBE_INTERVAL_MS) {
+			const probe = this.heartbeatProbe = {};
+			const pulse = this.pulseRevision;
+			const generation = this.port.generation();
+			const approval = this.port.approvalRevision();
+			const isCurrent = () => this.heartbeatProbe === probe && this.pulseRevision === pulse &&
+				this.port.generation() === generation && this.port.approvalRevision() === approval && shouldMonitor();
 			this.lastProbeAt = now;
 			try {
-				await client.getState();
-				if (!this.port.backgroundAllowed(client)) return;
+				const state = await client.getState();
+				if (!isCurrent()) return;
 				this.probeFailStreak = 0;
+				if (canRecoverSettlement() && !this.settlementBusy(state)) this.scheduleSettleConfirm(client);
 			} catch {
-				if (!this.port.backgroundAllowed(client)) return;
+				if (!isCurrent()) return;
 				this.probeFailStreak += 1;
-				if (this.probeFailStreak >= 3) {
-					this.port.meta().lastError = "Worker stopped responding to RPC health probes.";
+				if (this.probeFailStreak >= 3 && this.status !== "stalled") {
+					this.port.meta().lastError = HEARTBEAT_FAILURE;
 					this.port.persistMeta();
 					this.setStatus("stalled");
 					this.port.promptDispatch()?.abort(
@@ -707,9 +807,12 @@ export class WorkerActivity {
 					);
 					return;
 				}
+			} finally {
+				if (this.heartbeatProbe === probe) this.heartbeatProbe = undefined;
 			}
 		}
 
+		if (this.status === "stalled") return;
 		const timeoutMs = this.port.stallTimeoutSeconds() * 1000;
 		const silenceStart = this.lastActivityAt;
 		if (timeoutMs > 0 && !this.silenceWarnedForRun && now - silenceStart >= timeoutMs) {
@@ -718,8 +821,8 @@ export class WorkerActivity {
 			const activeTool = this.getActiveToolSummary();
 			const activityDesc = activeTool
 				? ` currently on "${activeTool}"`
-				: this.port.promptDispatch()
-					? " awaiting initial prompt acknowledgement"
+				: client.hasUnconfirmedPrompt() || this.port.promptDispatch()
+					? " awaiting prompt acknowledgement"
 					: "";
 			this.port.hooks.onWakeup(
 				`[Worker heartbeat silence notice] No new output or tool progress has been received from the worker for ${silenceSec}s` +

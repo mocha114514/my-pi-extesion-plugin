@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
@@ -140,7 +141,17 @@ public static class MpepRelayJob {
                         throw new InvalidOperationException("Incomplete relay Job member list");
                     var pids = new string[listed];
                     for (int i = 0; i < listed; i++) {
-                        pids[i] = Marshal.ReadIntPtr(buffer, 8 + i * IntPtr.Size).ToInt64().ToString(CultureInfo.InvariantCulture);
+                        int pid = checked((int)Marshal.ReadIntPtr(buffer, 8 + i * IntPtr.Size).ToInt64());
+                        var process = OpenProcess(0x101000, false, pid); // SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+                        Check(process != IntPtr.Zero);
+                        try {
+                            bool member;
+                            Check(IsProcessInJob(process, job, out member));
+                            if (!member || Exited(process)) throw new InvalidOperationException("Relay Job membership changed during sampling");
+                            long started, ended, kernel, user;
+                            Check(GetProcessTimes(process, out started, out ended, out kernel, out user));
+                            pids[i] = pid.ToString(CultureInfo.InvariantCulture) + "@" + started.ToString(CultureInfo.InvariantCulture);
+                        } finally { CloseHandle(process); }
                     }
                     return String.Join(",", pids);
                 }
@@ -177,20 +188,32 @@ public static class MpepRelayJob {
         catch (InvalidOperationException) { /* An incomplete list is not a release proof. */ }
     }
 
-    static void Drain(IntPtr job) {
-        if (Active(job) == 0) return;
-        Check(TerminateJobObject(job, 1));
+    static void Drain(IntPtr job, IntPtr writer) {
+        const int timeout = 3000;
         var elapsed = Stopwatch.StartNew();
-        while (Active(job) != 0) {
-            if (elapsed.ElapsedMilliseconds >= 3000) throw new TimeoutException("Relay job still has active processes");
-            Thread.Sleep(20);
+        if (Active(job) != 0) {
+            Check(TerminateJobObject(job, 1));
+            while (Active(job) != 0) {
+                if (elapsed.ElapsedMilliseconds >= timeout) throw new TimeoutException("Relay Job still has active processes");
+                Thread.Sleep(20);
+            }
+        }
+        // Job accounting covers the managed scope. Also wait on the exact
+        // writer handle, including cancellation before it was ever resumed.
+        uint remaining = (uint)Math.Max(0, timeout - elapsed.ElapsedMilliseconds);
+        if (writer != IntPtr.Zero) {
+            uint result = WaitForSingleObject(writer, remaining);
+            if (result == Timeout) throw new TimeoutException("Relay writer did not finish exiting");
+            Check(result == Signaled);
         }
     }
 
-    static int Supervise(IntPtr job, IntPtr owner, string dir, string app, string line) {
+    static uint? Supervise(IntPtr job, IntPtr owner, string dir, string app, string line) {
         string stop = Path.Combine(dir, "stop"), go = Path.Combine(dir, "go");
-        if (Exited(owner) || File.Exists(stop)) return 1;
-        File.WriteAllBytes(Path.Combine(dir, "creating"), new byte[0]);
+        if (Exited(owner) || File.Exists(stop)) {
+            Drain(job, IntPtr.Zero);
+            return null;
+        }
         var writer = Launch(job, app, line);
         try {
             bool member;
@@ -210,11 +233,13 @@ public static class MpepRelayJob {
             for (;;) {
                 uint result = WaitForMultipleObjects(2, handles, false, 25);
                 if (result == Signaled) {
+                    if (!authorized) return null;
                     uint exitCode;
                     Check(GetExitCodeProcess(writer.Process, out exitCode));
-                    return unchecked((int)exitCode);
+                    return exitCode;
                 }
-                if (result == 1 || File.Exists(stop)) return 1;
+                // A cancellation or forced Job termination isn't a natural writer exit.
+                if (result == 1 || File.Exists(stop)) return null;
                 Check(result == Timeout);
                 if (!authorized && File.Exists(go)) {
                     Check(ResumeThread(writer.Thread) == 1);
@@ -223,12 +248,50 @@ public static class MpepRelayJob {
                 if (authorized) ReplyMembers(job, writer.Pid, dir);
             }
         } finally {
-            CloseHandle(writer.Thread);
-            CloseHandle(writer.Process);
+            try { Drain(job, writer.Process); }
+            finally {
+                CloseHandle(writer.Thread);
+                CloseHandle(writer.Process);
+            }
         }
     }
 
-    public static int Run(int ownerPid, long ownerStart, string dir, string app, string line) {
+    public static void PrintExitCode(int pid, uint timeout) {
+        // The caller still owns libuv's retained handle to this process.
+        // OpenProcess therefore cannot resolve a recycled process ID.
+        var process = OpenProcess(0x101000, false, pid); // SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+        Check(process != IntPtr.Zero);
+        try {
+            uint result = WaitForSingleObject(process, timeout);
+            if (result == Timeout) return;
+            Check(result == Signaled);
+            uint code;
+            Check(GetExitCodeProcess(process, out code));
+            Console.WriteLine(code.ToString(CultureInfo.InvariantCulture));
+        } finally { CloseHandle(process); }
+    }
+
+    static void RecordWriterExit(string dir, uint code, string exitKey) {
+        var text = code.ToString(CultureInfo.InvariantCulture);
+        // The worker knows this path, but not the key. Even a forged file
+        // cannot change the native drain class or the reported writer code.
+        try {
+            using (var mac = new HMACSHA256(Convert.FromBase64String(exitKey))) {
+                var hash = mac.ComputeHash(Encoding.ASCII.GetBytes(text));
+                var proof = BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
+                using (var output = new FileStream(Path.Combine(dir, "writer-exit"), FileMode.CreateNew, FileAccess.Write)) {
+                    var bytes = Encoding.ASCII.GetBytes(text + ":" + proof);
+                    output.Write(bytes, 0, bytes.Length);
+                }
+            }
+        } catch (IOException) { /* Diagnostics must not suppress native drain. */ }
+        catch (UnauthorizedAccessException) { /* Diagnostics must not suppress native drain. */ }
+        try { Console.Error.WriteLine("Windows relay writer exited with code {0}.", text); }
+        catch (IOException) { /* The owner may have closed stderr. */ }
+    }
+
+    public static int Run(int ownerPid, long ownerStart, string dir, string app, string line,
+        int drainCode, int cleanDrainCode, string exitKey) {
         var owner = OpenProcess(0x101000, false, ownerPid); // SYNCHRONIZE | QUERY_LIMITED_INFORMATION
         Check(owner != IntPtr.Zero);
         bool sameOwner = false;
@@ -244,17 +307,17 @@ public static class MpepRelayJob {
                 // also kills descendants if this supervisor is terminated.
                 var limits = new ExtendedLimit { Basic = new BasicLimit { Flags = 0x2000 } };
                 Check(SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf(typeof(ExtendedLimit))));
-                try {
-                    return Supervise(job, owner, dir, app, line);
-                } finally {
-                    Drain(job);
-                    File.WriteAllBytes(Path.Combine(dir, "drained"), new byte[0]);
-                }
+                uint? writerExit = Supervise(job, owner, dir, app, line);
+                // Both native receipts require completed Job accounting. Only
+                // a zero from the retained, authorized writer handle is clean.
+                if (writerExit == 0) return cleanDrainCode;
+                if (writerExit.HasValue) RecordWriterExit(dir, writerExit.Value, exitKey);
+                return drainCode;
             } finally { CloseHandle(job); }
         } finally {
             try {
                 if (sameOwner && Exited(owner)) {
-                    foreach (var name in new[] { "creating", "pid.tmp", "pid", "go", "stop", "drained",
+                    foreach (var name in new[] { "pid.tmp", "pid", "go", "stop", "writer-exit",
                         "members-request", "members-response.tmp", "members-response" })
                         File.Delete(Path.Combine(dir, name));
                     Directory.Delete(dir);

@@ -29,6 +29,13 @@ export class WorkerPrompt {
 		const commandMatch = trimmed.match(/^\/([^\s]+)/);
 		const commandName = commandMatch?.[1];
 		let result: { disposition?: unknown } | undefined;
+		const mayHaveSwitchedSession = (disposition: unknown) =>
+			disposition === "handled" || (typeof disposition !== "string" && commandName !== undefined);
+		const refreshSession = async () => {
+			if (!input.isCurrent() || !client.alive) return;
+			try { await input.refreshSession(); }
+			catch { /* An observational refresh cannot undo a prompt acknowledgement. */ }
+		};
 		let capturedExtError: string | undefined;
 		const capturedNotices: Array<{ level: string; message: string }> = [];
 		const waiter = (event: RpcEvent, errMsg: string): boolean => {
@@ -59,19 +66,28 @@ export class WorkerPrompt {
 		this.onError = waiter;
 		this.onNotify = notifyWaiter;
 		try {
-			result = await client.prompt(trimmed, streamingBehavior, dispatchController.signal, PROMPT_ACK_TIMEOUT_MS, error => {
-				if (input.isCurrent()) input.lateRejection(error);
-			}) as { disposition?: unknown } | undefined;
-			const disposition = typeof result?.disposition === "string" ? result.disposition : undefined;
-			if ((disposition === "handled" || (disposition === undefined && commandName !== undefined)) && !capturedExtError) {
+			result = await client.prompt(
+				trimmed, streamingBehavior, dispatchController.signal, PROMPT_ACK_TIMEOUT_MS,
+				error => { if (input.isCurrent()) input.lateRejection(error); },
+				data => {
+					// A detached slash command can still change the active session. Reconcile
+					// the observed identity, never resend the prompt or start another turn.
+					if (mayHaveSwitchedSession((data as { disposition?: unknown } | undefined)?.disposition)) {
+						void refreshSession();
+					}
+				},
+			) as { disposition?: unknown } | undefined;
+			if (mayHaveSwitchedSession(result?.disposition) && !capturedExtError) {
 				// Give stdout event delivery a brief tick to surface any `extension_error`
 				// or `notify` emitted alongside an immediately handled extension slash command
 				// (including Pi 0.85.1 where `disposition` is omitted).
 				await new Promise((resolve) => setTimeout(resolve, 25));
 			}
 		} catch (error) {
-			const unknown = dispatchError ?? (error instanceof RpcDeliveryUnknownError ? error : undefined);
-			if (unknown) {
+			if (error instanceof RpcDeliveryUnknownError) {
+				// A concurrent heartbeat stall cannot turn a correlated rejection or
+				// a local pre-write failure into an unknown delivery.
+				const unknown = dispatchError ?? error;
 				throw new Error(
 					`${unknown.message} Prompt delivery is unknown. Do not resend it; inspect ${input.statusCall()} or explicitly restart the worker.`,
 					{ cause: unknown },
@@ -98,17 +114,20 @@ export class WorkerPrompt {
 			? `\n${capturedNotices.map((n) => `[${n.level}] ${sanitizeControlText(n.message, 500)}`).join("\n")}`
 			: "";
 
-		if (disposition === "handled" || (disposition === undefined && commandName !== undefined)) {
+		if (mayHaveSwitchedSession(disposition)) {
 			// Extension slash commands (e.g. ctx.newSession()) can switch the worker's
 			// active session without starting an agent turn on both Pi 1.5.2 (`handled`)
 			// and Pi 0.85.1 (omitted disposition); refresh only session state (skipping
 			// turn stats so an in-flight streaming turn is not double-counted when
 			// `turn_end` later fires).
-			if (input.isCurrent() && client.alive) {
+			let timeout: ReturnType<typeof setTimeout> | undefined;
+			try {
 				await Promise.race([
-					input.refreshSession(),
-					new Promise<void>((resolve) => setTimeout(resolve, 1_500)),
+					refreshSession(),
+					new Promise<void>(resolve => { timeout = setTimeout(resolve, 1_500); }),
 				]);
+			} finally {
+				if (timeout) clearTimeout(timeout);
 			}
 		}
 		if (disposition === "handled") {
@@ -120,10 +139,10 @@ export class WorkerPrompt {
 				: "Worker is busy, so the message was queued as a follow-up.";
 		}
 		if (disposition === "started") {
-			return "Message dispatched to the worker. You will be notified automatically upon completion, error, approval request, or silence threshold.";
+			return "Message dispatched to the worker. Check this worker's unread events with relay_status; a notification does not guarantee a new turn.";
 		}
 		return (mode === "steer"
 			? `Steering delivery accepted by the worker (check ${input.statusCall()} if no background run started).`
-			: `Prompt accepted by the worker (you will be notified when a run finishes; check ${input.statusCall()} if it was handled immediately as a slash command).`) + noticesSuffix;
+			: `Prompt accepted by the worker. Check ${input.statusCall()} for its current state; run completion is recorded in unread events.`) + noticesSuffix;
 	}
 }

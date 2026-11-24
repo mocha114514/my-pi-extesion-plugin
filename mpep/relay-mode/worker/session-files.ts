@@ -1,11 +1,12 @@
 /** Worker transcript identity, completeness checks, and exclusive-owner recovery. */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { CURRENT_SESSION_VERSION } from "@earendil-works/pi-coding-agent";
-import { copyBytes, fsyncDirectoryBestEffort } from "../storage-fs.ts";
-import { linkedPrefixSource, recoverPrefix } from "./prefix-recovery.ts";
+import { copyBytes, fsyncDirectoryBestEffort, hashFileBytes, linkPrivateArchive } from "../storage-fs.ts";
+import { activeBranchProof, recordedBranchProof } from "./archive-active-branch.ts";
+import { linkedPrefixSource, recoverPrefix, recoverUnpublishedPrefixes } from "./prefix-recovery.ts";
 import { canonicalizeFsPath, META_FILE, type WorkerMeta } from "./types.ts";
 
 export { fsyncDirectoryBestEffort } from "../storage-fs.ts";
@@ -13,7 +14,7 @@ export { fsyncDirectoryBestEffort } from "../storage-fs.ts";
 const BACKUP_SUFFIX = /\.rebased-\d+(?:-[a-f0-9-]+)?\.bak$/;
 const MAX_HEADER_BYTES = 1024 * 1024;
 
-type SessionHeader = { id?: string; cwd?: string };
+type SessionHeader = { id?: string; cwd?: string; timestamp?: string; parentSession?: string; version?: number };
 type SessionLookup = { file?: string; pendingRecovery?: boolean; recoveryBlocked?: boolean; reason?: string; warning?: string };
 
 function errorMessage(error: unknown): string {
@@ -60,7 +61,10 @@ function readHeaderLine(filePath: string, strict = false): { text: string; bytes
 			}
 			if (!remaining || !parts.length) return undefined;
 			const line = Buffer.concat(parts);
-			return { text: line.toString("utf8").replace(/\r$/, ""), bytes: line.length + Number(newlineFound) };
+			let text: string;
+			try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(line); }
+			catch { return undefined; } // Bad bytes are not a filesystem read failure.
+			return { text: text.replace(/\r$/, ""), bytes: line.length + Number(newlineFound) };
 		} finally {
 			fs.closeSync(fd);
 		}
@@ -81,6 +85,9 @@ function parseHeader(line: string): SessionHeader | undefined {
 		return {
 			id: typeof header.id === "string" && header.id.trim() ? header.id : undefined,
 			cwd: typeof header.cwd === "string" && header.cwd ? header.cwd : undefined,
+			timestamp: typeof header.timestamp === "string" ? header.timestamp : undefined,
+			parentSession: typeof header.parentSession === "string" ? header.parentSession : undefined,
+			version: typeof header.version === "number" ? header.version : undefined,
 		};
 	} catch {
 		return undefined;
@@ -103,6 +110,9 @@ export const REBASE_COMPLETE_FILE = ".complete";
 export interface RebaseCompleteMarker {
 	target: string;
 	entries: number;
+	backup?: string;
+	sourceDigest?: string;
+	stagedDigest?: string;
 }
 
 interface Artifact {
@@ -118,17 +128,18 @@ function inspectArtifact(kind: Artifact["kind"], file: string, base: string, sta
 	return { kind, file, base, header, stat };
 }
 
-function listArtifacts(dir: string, allowMissing = true): Artifact[] {
+function listArtifacts(dir: string, allowMissing = true, exactBase?: string): Artifact[] {
 	const artifacts: Artifact[] = [];
 	for (const { name } of readEntries(dir, allowMissing)) {
 		const file = path.join(dir, name);
 		if (name.endsWith(".jsonl")) {
-			artifacts.push(inspectArtifact("live", file, name, fileInfo(file)!));
+			if (!exactBase || name === exactBase) artifacts.push(inspectArtifact("live", file, name, fileInfo(file)!));
 		} else if (name.replace(BACKUP_SUFFIX, "").endsWith(".jsonl") && BACKUP_SUFFIX.test(name)) {
-			artifacts.push(inspectArtifact("backup", file, name.replace(BACKUP_SUFFIX, ""), fileInfo(file)!));
+			const base = name.replace(BACKUP_SUFFIX, "");
+			if (!exactBase || base === exactBase) artifacts.push(inspectArtifact("backup", file, base, fileInfo(file)!));
 		} else if (name.startsWith(".rebase-") && fileInfo(file)!.isDirectory()) {
 			for (const child of readEntries(file)) {
-				if (!child.name.endsWith(".jsonl")) continue;
+				if (!child.name.endsWith(".jsonl") || (exactBase && child.name !== exactBase)) continue;
 				const staged = path.join(file, child.name);
 				artifacts.push(inspectArtifact("stage", staged, child.name, fileInfo(staged)!));
 			}
@@ -234,7 +245,7 @@ type Validation =
 	| { state: "damaged" };
 
 /** Stream the transcript; filesystem failures must never become a corruption verdict. */
-function validateJsonlFile(file: string, id: string): Validation {
+function validateJsonlFile(file: string, id: string, visit?: (entry: unknown) => void, requireCurrentVersion = false): Validation {
 	const fd = fs.openSync(file, "r");
 	try {
 		const chunk = Buffer.allocUnsafe(64 * 1024);
@@ -245,15 +256,14 @@ function validateJsonlFile(file: string, id: string): Validation {
 		let prefixBytes = 0;
 		const validateLine = (text: string) => {
 			if (lines === 0) {
-				if (parseHeader(text)?.id !== id) return false;
+				const header = parseHeader(text);
+				if (header?.id !== id || (requireCurrentVersion && header.version !== CURRENT_SESSION_VERSION)) return false;
 			} else if (!text.trim()) {
 				return true;
 			} else {
-				try {
-					if (typeof JSON.parse(text)?.type !== "string") return false;
-				} catch {
-					return false;
-				}
+				const entry = JSON.parse(text);
+				if (typeof entry?.type !== "string" || entry.type === "session") return false;
+				visit?.(entry);
 			}
 			lines++;
 			return true;
@@ -265,6 +275,7 @@ function validateJsonlFile(file: string, id: string): Validation {
 			let start = 0;
 			for (let end = data.indexOf(0x0a); end !== -1; end = data.indexOf(0x0a, start)) {
 				const segment = data.subarray(start, end);
+				if (!lines && bytesRead + end + 1 > MAX_HEADER_BYTES) return { state: "damaged" };
 				const line = parts.length ? Buffer.concat([...parts, segment]) : segment;
 				try {
 					if (!validateLine(utf8.decode(line))) return { state: "damaged" };
@@ -277,6 +288,8 @@ function validateJsonlFile(file: string, id: string): Validation {
 			}
 			if (start < n) parts.push(Buffer.from(data.subarray(start)));
 			bytesRead += n;
+			// A header must fit discovery including the newline wake may add.
+			if (!lines && bytesRead >= MAX_HEADER_BYTES) return { state: "damaged" };
 		}
 		if (parts.length) {
 			// A write may stop midway through a UTF-8 character. Streaming decode
@@ -289,7 +302,9 @@ function validateJsonlFile(file: string, id: string): Validation {
 			} catch {
 				return { state: "damaged" };
 			}
-			if (!utf8Complete || !validateLine(text)) {
+			let complete = false;
+			try { complete = utf8Complete && validateLine(text); } catch { /* Check whether EOF tore the record. */ }
+			if (!complete) {
 				// A partial non-ASCII character is legal only where a complete
 				// non-ASCII character could appear in the JSON grammar.
 				const candidate = utf8Complete ? text : `${text}\ufffd`;
@@ -305,21 +320,71 @@ function validateJsonlFile(file: string, id: string): Validation {
 	}
 }
 
-/** Read-only form of wake's integrity check; do not recover or add a newline. */
-export function verifyCompleteWorkerArchive(file: string, id: string): boolean {
-	return validateJsonlFile(file, id).state === "complete";
+function isPrivateArchive(file: string): boolean {
+	const stat = fileInfo(file, true);
+	return !!stat?.isFile() && stat.nlink === 1;
 }
 
-function completeStage(item: Artifact, entries: number): boolean {
-	const markerPath = path.join(path.dirname(item.file), REBASE_COMPLETE_FILE);
-	if (!fileInfo(markerPath, true)?.isFile()) return false;
-	const raw = fs.readFileSync(markerPath, "utf8");
+/** Read-only form of wake's file check; do not recover or add a newline. */
+export function verifyCompleteWorkerArchive(file: string, id: string): boolean {
+	return isPrivateArchive(file) && validateJsonlFile(file, id).state === "complete";
+}
+
+export function workerArchiveMatchesActiveBranch(file: string, id: string, entries: readonly unknown[], leaf: string | null): boolean {
+	const proof = activeBranchProof(entries, leaf);
+	// A legacy header may cause Pi to migrate the graph or payload on reopen.
+	return !!proof && isPrivateArchive(file) &&
+		validateJsonlFile(file, id, proof.visit, true).state === "complete" && proof.matches();
+}
+
+type RebaseReceipt = RebaseCompleteMarker & { backup: string; sourceDigest: string; stagedDigest: string };
+
+function readRebaseMarker(stageDir: string, base: string): RebaseCompleteMarker | undefined {
+	const file = path.join(stageDir, REBASE_COMPLETE_FILE);
+	if (!isPrivateArchive(file)) return undefined;
+	const raw = fs.readFileSync(file, "utf8");
 	try {
-		const marker = JSON.parse(raw) as Partial<RebaseCompleteMarker>;
-		return marker?.target === item.base && marker.entries === entries;
-	} catch {
-		return false;
-	}
+		const marker = JSON.parse(raw) as RebaseCompleteMarker;
+		if (marker?.target !== base || !Number.isSafeInteger(marker.entries) || marker.entries < 0) return undefined;
+		if (marker.backup !== undefined || marker.sourceDigest !== undefined || marker.stagedDigest !== undefined) {
+			if (typeof marker.backup !== "string" || path.basename(marker.backup) !== marker.backup ||
+				!BACKUP_SUFFIX.test(marker.backup) || marker.backup.replace(BACKUP_SUFFIX, "") !== base ||
+				typeof marker.sourceDigest !== "string" || !/^[a-f0-9]{64}$/.test(marker.sourceDigest) ||
+				typeof marker.stagedDigest !== "string" || !/^[a-f0-9]{64}$/.test(marker.stagedDigest)) return undefined;
+		}
+		return marker;
+	} catch { return undefined; }
+}
+
+function rebaseReceipt(marker: RebaseCompleteMarker | undefined): RebaseReceipt | undefined {
+	return marker?.backup ? marker as RebaseReceipt : undefined;
+}
+
+function completedStage(item: Artifact, entries: number): RebaseCompleteMarker | undefined {
+	const marker = readRebaseMarker(path.dirname(item.file), item.base);
+	if (marker?.entries !== entries) return undefined;
+	return marker.stagedDigest && hashFileBytes(item.file) !== marker.stagedDigest ? undefined : marker;
+}
+
+/** Compare unchanged JSONL body bytes; counts alone never establish a rebase generation. */
+function containsHistory(file: string, prior: string, exact = false): boolean {
+	const current = readHeaderLine(file, true);
+	const source = readHeaderLine(prior, true);
+	if (!current || !source) return false;
+	const length = fs.statSync(prior).size - source.bytes;
+	const currentLength = fs.statSync(file).size - current.bytes;
+	return (exact ? currentLength === length : currentLength >= length) &&
+		hashFileBytes(file, current.bytes, length) === hashFileBytes(prior, source.bytes, length);
+}
+
+function sameRebaseLineage(file: string, prior: string, exact = false): boolean {
+	const identity = (name: string) => {
+		const line = readHeaderLine(name, true);
+		if (!line) return undefined;
+		const { cwd: _cwd, ...header } = JSON.parse(line.text);
+		return JSON.stringify(header);
+	};
+	return identity(file) === identity(prior) && containsHistory(file, prior, exact);
 }
 
 function blocked(reason: string): SessionLookup {
@@ -345,11 +410,16 @@ export function createWorkerSessionFile(dir: string, id: string, cwd: string): s
 	}
 	const file = path.join(dir, `${id}.jsonl`);
 	const header = { type: "session", version: CURRENT_SESSION_VERSION, id, timestamp: new Date().toISOString(), cwd: path.resolve(cwd) };
-	fs.writeFileSync(file, `${JSON.stringify(header)}\n`, { flag: "wx", mode: 0o600, flush: true });
-	if (!fileMatchesSessionId(file, id) || !fsyncDirectoryBestEffort(dir)) {
-		throw new Error("Could not verify the new worker transcript.");
+	const discard = linkPrivateArchive(file, `${JSON.stringify(header)}\n`, ".session-header-");
+	try {
+		if (!verifyCompleteWorkerArchive(file, id) || !fsyncDirectoryBestEffort(dir)) {
+			throw new Error("Could not verify the new worker transcript.");
+		}
+		return file;
+	} catch (error) {
+		discard();
+		throw error;
 	}
-	return file;
 }
 
 function ensureFinalNewline(file: string): void {
@@ -366,9 +436,86 @@ function ensureFinalNewline(file: string): void {
 	}
 }
 
+function syncRebasePublication(dir: string, stageDir: string): void {
+	if (!fsyncDirectoryBestEffort(dir) || !fsyncDirectoryBestEffort(stageDir)) {
+		throw new Error("Could not sync the recovered rebase publication.");
+	}
+}
+
+function retireRebase(dir: string, stageDir: string, backup?: string, staged?: string): void {
+	// The durable receipt remains until the publication and removal of its own backup are synced.
+	syncRebasePublication(dir, stageDir);
+	if (backup) {
+		fs.unlinkSync(backup);
+		if (!fsyncDirectoryBestEffort(dir)) throw new Error("Could not sync the retired rebase backup.");
+	}
+	if (staged) fs.unlinkSync(staged);
+	fs.unlinkSync(path.join(stageDir, REBASE_COMPLETE_FILE));
+	if (!readEntries(stageDir).length) fs.rmdirSync(stageDir);
+}
+
+/** A live path does not outrank complete competitors merely because it parses. */
+function rebaseConflict(dir: string, file: string, id: string, check: Validation, recover: boolean): string | undefined {
+	const base = path.basename(file);
+	const artifacts = listArtifacts(dir, false, base);
+	const competing = artifacts.filter(item => item.kind !== "live" && item.header?.id === id);
+	const receipts = new Map<string, RebaseReceipt>();
+	const complete = competing.flatMap(item => {
+		const state = validateJsonlFile(item.file, id);
+		if (state.state !== "complete") return [];
+		if (item.kind === "stage") {
+			const marker = completedStage(item, state.entryCount);
+			if (!marker) return [];
+			const receipt = rebaseReceipt(marker);
+			if (receipt) receipts.set(path.dirname(item.file), receipt);
+		}
+		return [item];
+	});
+	const conflict = `Worker transcript conflicts with a complete rebase generation at ${file}; archives were left intact.`;
+	if (check.state !== "complete") return complete.length ? conflict : undefined;
+
+	// Each rebase stages one transcript. After publication its receipt can still
+	// own a same-name backup, but a receipt without either candidate cannot compete.
+	if (artifacts.some(item => item.kind === "backup")) {
+		for (const entry of readEntries(dir)) {
+			if (!entry.name.startsWith(".rebase-") || !entry.isDirectory()) continue;
+			const stageDir = path.join(dir, entry.name);
+			if (readEntries(stageDir).some(child => child.name.endsWith(".jsonl"))) continue;
+			const receipt = rebaseReceipt(readRebaseMarker(stageDir, base));
+			if (receipt) receipts.set(stageDir, receipt);
+		}
+	}
+	const retired = new Set<string>();
+	const actions: Array<() => void> = [];
+	for (const [stageDir, receipt] of receipts) {
+		const staged = path.join(stageDir, base);
+		const backup = path.join(dir, receipt.backup);
+		if (!fileInfo(staged, true) && fileInfo(backup, true) && hashFileBytes(file) === receipt.stagedDigest) {
+			if (retired.has(backup) || !complete.some(item => item.file === backup) ||
+				hashFileBytes(backup) !== receipt.sourceDigest || !sameRebaseLineage(file, backup, true)) return conflict;
+			retired.add(backup);
+			actions.push(() => retireRebase(dir, stageDir, backup));
+		} else if (!fileInfo(backup, true) && complete.some(item => item.file === staged) &&
+			hashFileBytes(file) === receipt.sourceDigest) {
+			if (!sameRebaseLineage(staged, file, true)) return conflict;
+			retired.add(staged);
+			actions.push(() => retireRebase(dir, stageDir, undefined, staged));
+		}
+	}
+	if (complete.some(item => !retired.has(item.file) && !sameRebaseLineage(file, item.file))) return conflict;
+	if (recover) for (const action of actions) action();
+	return undefined;
+}
+
 function checkLiveFile(dir: string, file: string, id: string): SessionLookup {
+	if (!isPrivateArchive(file)) return blocked(`Saved worker transcript could not be verified: ${file}.`);
 	const check = validateJsonlFile(file, id);
-	if (check.state === "truncated") return restorePrefix(dir, file, id, check.prefixBytes);
+	const conflict = rebaseConflict(dir, file, id, check, true);
+	if (conflict) return blocked(conflict);
+	if (check.state === "truncated") {
+		recoverUnpublishedPrefixes(dir, id, file);
+		return restorePrefix(dir, file, id, check.prefixBytes);
+	}
 	if (check.state === "damaged") return blocked(`Worker transcript is damaged; preserved it at ${file}.`);
 	if (check.needsNewline) ensureFinalNewline(file);
 	return { file };
@@ -380,8 +527,64 @@ function pinnedPath(dir: string, file: string): string | undefined {
 	return path.join(dir, path.basename(file));
 }
 
-/** Resolve the saved exact file first, and never choose another same-ID live file in its place. */
-export function findExistingSessionFile(dir: string, id: string, allowRecovery = false, savedFile?: string): SessionLookup {
+/** Verify the exact live path without rolling forward transactions or repairing bytes. */
+export function verifyReopenableWorkerArchive(dir: string, file: string, id: string): boolean {
+	const exact = pinnedPath(dir, file);
+	if (!exact || !isPrivateArchive(exact)) return false;
+	const check = validateJsonlFile(exact, id);
+	return check.state === "complete" && !rebaseConflict(dir, exact, id, check, false);
+}
+
+const LEGACY_FORK_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
+/** Pi forkFrom reserializes JSON; compare ordered records rather than source whitespace. */
+function legacySourceProof(item: Artifact, id: string): { cwd: string; entries: number; digest: string } | undefined {
+	const cwd = item.header?.cwd;
+	if (item.header?.id !== id || !cwd || !path.isAbsolute(cwd)) return undefined;
+	const hash = createHash("sha256");
+	const check = validateJsonlFile(item.file, id, entry => hash.update(`${JSON.stringify(entry)}\n`));
+	return check.state === "complete" ? { cwd, entries: check.entryCount, digest: hash.digest("hex") } : undefined;
+}
+
+/** Old forkFrom removed its source backup after a successful relocation. This evidence is
+ * usable only for metadata from the fork-era writer, not for unversioned exact pins. */
+function legacyRelocations(dir: string, exact: string, id: string, backups: Artifact[], savedCwd: string): string[] {
+	const sources = backups.map(item => legacySourceProof(item, id));
+	if (!path.isAbsolute(savedCwd) || sources.some(source => !source)) return [];
+	const verified = sources.filter(source => source !== undefined);
+	const suffix = `_${id}.jsonl`;
+	return readEntries(dir, true).flatMap(({ name }) => {
+		if (name === path.basename(exact) || !name.endsWith(suffix)) return [];
+		const stamp = name.slice(0, -suffix.length);
+		if (!/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/.test(stamp)) return [];
+		const file = path.join(dir, name);
+		if (!isPrivateArchive(file)) return [];
+		const header = readSessionHeader(file, true);
+		if (header?.id !== id || header.version !== CURRENT_SESSION_VERSION || !header.timestamp ||
+			!LEGACY_FORK_TIME.test(header.timestamp) || header.timestamp.replace(/[:.]/g, "-") !== stamp ||
+			!Number.isFinite(Date.parse(header.timestamp)) || new Date(header.timestamp).toISOString() !== header.timestamp ||
+			!header.cwd || !path.isAbsolute(header.cwd) || !header.parentSession ||
+			!path.isAbsolute(header.parentSession) || canonicalizeFsPath(header.parentSession) !== canonicalizeFsPath(exact)) return [];
+		const cwd = canonicalizeFsPath(header.cwd);
+		if (cwd !== canonicalizeFsPath(savedCwd) || verified.some(source => canonicalizeFsPath(source.cwd) === cwd)) return [];
+		const proof = recordedBranchProof();
+		const digests = new Map(verified.map(source => [source.entries, ""]));
+		const hash = createHash("sha256");
+		if (digests.has(0)) digests.set(0, hash.copy().digest("hex"));
+		let count = 0;
+		const check = validateJsonlFile(file, id, entry => {
+			proof.visit(entry);
+			hash.update(`${JSON.stringify(entry)}\n`);
+			if (digests.has(++count)) digests.set(count, hash.copy().digest("hex"));
+		});
+		return check.state === "complete" && proof.complete() &&
+			verified.every(source => digests.get(source.entries) === source.digest) &&
+			!rebaseConflict(dir, file, id, check, false) ? [file] : [];
+	});
+}
+
+/** Resolve the saved exact file first; only a verified legacy cwd rebase can move its pin. */
+export function findExistingSessionFile(dir: string, id: string, allowRecovery = false, savedFile?: string, legacyPinCwd?: string): SessionLookup {
 	try {
 		const exact = savedFile === undefined ? undefined : pinnedPath(dir, savedFile);
 		if (savedFile !== undefined && !exact) return blocked(`Saved worker transcript is not a top-level archive in this slot: ${savedFile}.`);
@@ -394,7 +597,7 @@ export function findExistingSessionFile(dir: string, id: string, allowRecovery =
 			}
 		}
 
-		const artifacts = listArtifacts(dir, !allowRecovery);
+		const artifacts = listArtifacts(dir, !allowRecovery, exact ? path.basename(exact) : undefined);
 		const target = (item: Artifact) => item.header?.id === id;
 		const live = exact ? [] : artifacts.filter((item) => item.kind === "live" && target(item));
 		if (live.length > 1) {
@@ -404,31 +607,57 @@ export function findExistingSessionFile(dir: string, id: string, allowRecovery =
 		}
 		if (live[0]) return allowRecovery ? checkLiveFile(dir, live[0].file, id) : { file: live[0].file };
 
-		const known = artifacts.filter((item) => item.kind !== "live" && target(item) && (!exact || path.basename(exact) === item.base));
+		const known = artifacts.filter((item) => item.kind !== "live" && target(item));
+		if (exact && legacyPinCwd && artifacts.every(item => item.kind === "backup" && /\.rebased-\d+\.bak$/.test(item.file))) {
+			// An unidentified backup of the exact path is not equivalent to no backup.
+			const relocated = legacyRelocations(dir, exact, id, artifacts, legacyPinCwd);
+			if (relocated.length > 1) return blocked(`Multiple legacy cwd relocations match the saved worker transcript at ${exact}.`);
+			if (relocated.length === 1) {
+				const file = relocated[0]!;
+				if (!allowRecovery) return { pendingRecovery: true };
+				const result = checkLiveFile(dir, file, id);
+				return result.file ? { ...result, warning: `Recovered legacy cwd relocation of ${exact} at ${file}.` } : result;
+			}
+		}
 		if (!allowRecovery) {
 			if (known.length) return { pendingRecovery: true };
 			return exact ? blocked(`Saved worker transcript is missing: ${exact}.`) : {};
 		}
-		const complete: Array<{ item: Artifact; entries: number; needsNewline: boolean }> = [];
-		for (const item of known) {
+		const complete = known.flatMap(item => {
 			const check = validateJsonlFile(item.file, id);
-			if (check.state !== "complete" || (item.kind === "stage" && !completeStage(item, check.entryCount))) continue;
-			complete.push({ item, entries: check.entryCount, needsNewline: check.needsNewline });
-		}
-		// Prefer a completed stage to its older backup when it holds at least
-		// as much history. Two equally plausible generations of the same kind
-		// are ambiguous, not an invitation to guess by mtime.
+			if (check.state !== "complete") return [];
+			const marker = item.kind === "stage" ? completedStage(item, check.entryCount) : undefined;
+			return item.kind === "stage" && !marker ? [] : [{ item, marker, needsNewline: check.needsNewline }];
+		});
 		const stages = complete.filter(({ item }) => item.kind === "stage");
 		const backups = complete.filter(({ item }) => item.kind === "backup");
-		if (stages.length > 1 || backups.length > 1) return blocked(`Multiple recovery artifacts match worker session ${id}; archives were left intact.`);
 		const stage = stages[0];
-		const backup = backups[0];
-		const choice = stage && (!backup || stage.entries >= backup.entries) ? stage : backup;
+		const receipt = rebaseReceipt(stage?.marker);
+		if (stages.length > 1 || (!receipt && backups.length > 1)) {
+			return blocked(`Multiple recovery artifacts match worker session ${id}; archives were left intact.`);
+		}
+		const linkedBackup = receipt && stage && backups.find(({ item }) =>
+			receipt.backup === path.basename(item.file) && hashFileBytes(item.file) === receipt.sourceDigest &&
+			sameRebaseLineage(stage.item.file, item.file, true))?.item.file;
+		if (receipt && !linkedBackup) {
+			return blocked(`The rebase stage has no verified source backup for worker session ${id}; archives were left intact.`);
+		}
+		if (stage && backups.some(({ item }) => item.file !== linkedBackup && !sameRebaseLineage(stage.item.file, item.file))) {
+			return blocked(`Recovery artifacts disagree about the rebase generation for worker session ${id}; archives were left intact.`);
+		}
+		const choice = stage ?? backups[0];
 		if (choice) {
 			const dest = path.join(dir, choice.item.base);
 			if (fileInfo(dest, true)) return blocked(`Recovery would overwrite an existing worker transcript at ${dest}; archives were left intact.`);
-			if (choice.needsNewline) ensureFinalNewline(choice.item.file);
+			// For a receipt-backed stage, keep its verified bytes until the swap is durable.
+			if (choice.needsNewline && !receipt) ensureFinalNewline(choice.item.file);
 			fs.renameSync(choice.item.file, dest);
+			if (stage) {
+				const stageDir = path.dirname(stage.item.file);
+				if (receipt) retireRebase(dir, stageDir, linkedBackup);
+				else syncRebasePublication(dir, stageDir);
+			} else if (!fsyncDirectoryBestEffort(dir)) throw new Error("Could not sync the restored rebase backup.");
+			if (choice.needsNewline && receipt) ensureFinalNewline(dest);
 			return { file: dest };
 		}
 		if (exact) return blocked(`Saved worker transcript is missing and no verified recovery can restore that exact path: ${exact}.`);
@@ -519,6 +748,7 @@ export function ensureSessionMatchesCwd(
 	targetCwd: string,
 	meta: WorkerMeta,
 ): { file: string; cwdMatches: boolean } {
+	if (!pinnedPath(dir, existingFile) || !isPrivateArchive(existingFile)) throw new Error("Worker transcript path changed before cwd alignment.");
 	const originalHeader = readHeaderLine(existingFile, true);
 	const header = originalHeader && parseHeader(originalHeader.text);
 	if (!originalHeader || header?.id !== meta.sessionId) throw new Error("Worker transcript identity changed before cwd alignment.");
@@ -550,24 +780,35 @@ export function ensureSessionMatchesCwd(
 			throw new Error("Staged rebased session identity or cwd did not verify.");
 		}
 		const staged = validateJsonlFile(stagedFile, meta.sessionId);
-		if (staged.state !== "complete" || staged.entryCount !== source.entryCount) {
+		if (staged.state !== "complete" || staged.entryCount !== source.entryCount || !sameRebaseLineage(stagedFile, existingFile, true)) {
 			throw new Error("Staged rebased session did not preserve the source history.");
 		}
-		fs.writeFileSync(path.join(rebaseDir, REBASE_COMPLETE_FILE),
-			JSON.stringify({ target: base, entries: staged.entryCount } satisfies RebaseCompleteMarker), { flush: true });
+		const backup = `${existingFile}.rebased-${Date.now()}-${randomUUID()}.bak`;
+		const receipt: RebaseReceipt = {
+			target: base,
+			entries: staged.entryCount,
+			backup: path.basename(backup),
+			sourceDigest: hashFileBytes(existingFile),
+			stagedDigest: hashFileBytes(stagedFile),
+		};
+		fs.writeFileSync(path.join(rebaseDir, REBASE_COMPLETE_FILE), JSON.stringify(receipt), { flag: "wx", flush: true });
 		if (!fsyncDirectoryBestEffort(rebaseDir) || !fsyncDirectoryBestEffort(dir)) {
 			throw new Error("Could not sync the staged worker transcript.");
 		}
 
-		const backup = `${existingFile}.rebased-${Date.now()}-${randomUUID()}.bak`;
 		fs.renameSync(existingFile, backup);
+		// If either publication or retirement is interrupted, preserve its receipt.
+		keepStage = true;
 		try {
 			fs.renameSync(stagedFile, existingFile);
 		} catch (error) {
-			try { fs.renameSync(backup, existingFile); } catch { keepStage = true; }
+			try {
+				fs.renameSync(backup, existingFile);
+				keepStage = !fsyncDirectoryBestEffort(dir);
+			} catch { /* Preserve the verified stage and backup for the next owner. */ }
 			throw error;
 		}
-		if (fsyncDirectoryBestEffort(dir)) fs.rmSync(backup, { force: true });
+		retireRebase(dir, rebaseDir, backup);
 		return { file: existingFile, cwdMatches: true };
 	} finally {
 		if (!keepStage) fs.rmSync(rebaseDir, { recursive: true, force: true });

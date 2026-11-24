@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { RelayRpcClient } from "../../mpep/relay-mode/rpc-client.ts";
+import { RelayRpcClient, setRelayPiEntryForTest } from "../../mpep/relay-mode/rpc-client.ts";
 
 const piRoot = process.env.MPEP_RELAY_TEST_PI_ROOT ?? fileURLToPath(new URL("../../node_modules/@earendil-works/pi-coding-agent/", import.meta.url));
 const cli = resolve(piRoot, process.env.MPEP_RELAY_TEST_PI_ENTRY ?? "dist/bundle/cli.js");
@@ -21,6 +21,7 @@ test("real Pi rebinds the read-only tree channel on switch between byte-identica
 	mkdirSync(agent);
 	const argv = process.argv;
 	process.argv = [process.execPath, cli];
+	const restoreEntry = setRelayPiEntryForTest(cli);
 	const keepAlive = setInterval(() => {}, 1_000);
 	const timestamp = "2026-01-01T00:00:00.000Z";
 	const thinking = { type: "thinking_level_change", id: "00001111", parentId: null, timestamp, thinkingLevel: "off" };
@@ -46,11 +47,16 @@ test("real Pi rebinds the read-only tree channel on switch between byte-identica
 		assert.equal(first.sessionId, files[0].id);
 		assert.equal(first.leafId, record.id);
 		assert.equal(first.tree.length, 1);
+		assert.ok(first.instanceId);
+		const bindings = new Set([first.instanceId]);
 		for (const target of [files[1], files[0]]) {
 			const switched = await client.send({ type: "switch_session", sessionPath: target.file }, 10_000);
 			assert.notEqual((switched as { cancelled?: boolean }).cancelled, true);
 			const verified = await client.getVerifiedTree();
 			assert.equal(verified.sessionId, target.id);
+			assert.ok(verified.instanceId);
+			assert.ok(!bindings.has(verified.instanceId), "returning to the same archive creates a new binding");
+			bindings.add(verified.instanceId);
 			assert.equal(verified.leafId, first.leafId);
 			assert.deepEqual(verified.tree, first.tree);
 		}
@@ -63,7 +69,8 @@ test("real Pi rebinds the read-only tree channel on switch between byte-identica
 			assert.ok(client.hasExited() && client.isProcessConfirmedDead(), "the guardian and its writer must have stopped");
 		} finally {
 			clearInterval(keepAlive);
-			process.argv = argv;
+			restoreEntry();
+		process.argv = argv;
 			rmSync(root, { recursive: true, force: true });
 		}
 	}

@@ -36,12 +36,36 @@ export interface TreeNodeLike {
 
 const DEFAULT_PREVIEW_CHARS = 90;
 
+function singleLineParts(parts: Iterable<string>, maxChars = DEFAULT_PREVIEW_CHARS): string {
+	let preview = "";
+	const whitespace = /\s+/y;
+	for (const part of parts) {
+		let separate = preview.length > 0;
+		for (let offset = 0; offset < part.length;) {
+			// Skip whitespace runs without spending the output budget on indentation.
+			whitespace.lastIndex = offset;
+			if (whitespace.test(part)) {
+				offset = whitespace.lastIndex;
+				separate = preview.length > 0;
+				continue;
+			}
+			if (separate) preview += " ";
+			const width = part.codePointAt(offset)! > 0xffff ? 2 : 1;
+			preview += part.slice(offset, offset + width);
+			offset += width;
+			if (preview.length > maxChars) {
+				const end = maxChars - 3;
+				const cutoff = preview.codePointAt(end - 1)! > 0xffff ? end - 1 : end;
+				return `${preview.slice(0, cutoff).trimEnd()}...`;
+			}
+			separate = false;
+		}
+	}
+	return preview;
+}
+
 function singleLine(text: string, maxChars = DEFAULT_PREVIEW_CHARS): string {
-	const head = text.slice(0, maxChars * 8);
-	const collapsed = head.replace(/\s+/g, " ").trim();
-	if (!collapsed) return "";
-	if (head.length === text.length && collapsed.length <= maxChars) return collapsed;
-	return `${collapsed.slice(0, maxChars - 3)}...`;
+	return singleLineParts([text], maxChars);
 }
 
 /** Extract concatenated text blocks from Pi message content (string or blocks). */
@@ -88,7 +112,7 @@ function formatMessageContent(content: unknown): string {
 /** Bound what can appear when inspecting arbitrary tool/extension JSON metadata. */
 function redactAttachmentFields(key: string, value: unknown): unknown {
 	if (typeof value === "string") {
-		if (/base64$/iu.test(key) || /^data:[^;,]{0,128};base64,/iu.test(value)) return "[Base64 data omitted]";
+		if (/base64$/iu.test(key) || /^\s*data:[^;,]{0,128};base64,/iu.test(value)) return "[Base64 data omitted]";
 		return value;
 	}
 	if (!value || typeof value !== "object" || Array.isArray(value)) return value;
@@ -99,24 +123,43 @@ function redactAttachmentFields(key: string, value: unknown): unknown {
 	return value;
 }
 
-/** Only inspect enough text for an outline, even when one record is very large. */
-function outlineContent(content: unknown): string {
-	if (typeof content === "string") return singleLine(String(redactAttachmentFields("", content)));
-	if (!Array.isArray(content)) return "";
-	let text = "";
+/** Consume text blocks lazily, preserving the preview budget across block boundaries. */
+function outlineContent(content: unknown, extra: Iterable<string> = []): string {
 	let attachment: string | undefined;
-	const budget = DEFAULT_PREVIEW_CHARS * 8;
-	for (const block of content) {
-		if (!block || typeof block !== "object") continue;
-		if (block.type === "text" && typeof block.text === "string") {
-			const safe = String(redactAttachmentFields("", block.text));
-			text += ` ${safe.slice(0, budget - text.length)}`;
-			if (text.length >= budget) break;
-		} else if (block.type !== "toolCall" && block.type !== "thinking") {
-			attachment ??= block.type === "image" ? "[Image omitted]" : "[Non-text content omitted]";
+	function* parts() {
+		if (typeof content === "string") yield String(redactAttachmentFields("", content));
+		else if (Array.isArray(content)) {
+			for (const block of content) {
+				if (!block || typeof block !== "object") continue;
+				if (block.type === "text" && typeof block.text === "string") {
+					yield String(redactAttachmentFields("", block.text));
+				} else if (block.type !== "toolCall" && block.type !== "thinking") {
+					attachment ??= block.type === "image" ? "[Image omitted]" : "[Non-text content omitted]";
+				}
+			}
+		}
+		yield* extra;
+	}
+	return singleLineParts(parts()) || attachment || "";
+}
+
+/** Pi's persisted system messages can declare sections and tools or update them later. */
+function* systemDetails(msg: Record<string, unknown>): Generator<string> {
+	if (msg.sections && typeof msg.sections === "object" && !Array.isArray(msg.sections)) {
+		for (const [name, text] of Object.entries(msg.sections)) {
+			if (text === null) yield `Removed system prompt section ${JSON.stringify(name)}.`;
+			else if (typeof text === "string") {
+				yield `System prompt section ${JSON.stringify(name)}:`;
+				yield String(redactAttachmentFields("", text));
+			}
 		}
 	}
-	return singleLine(text) || attachment || "";
+	for (const [field, heading] of [["toolsAdded", "Tools added"], ["toolsRemoved", "Tools removed"]] as const) {
+		const tools = msg[field];
+		if (!Array.isArray(tools)) continue;
+		const names = tools.flatMap((tool) => tool && typeof tool.name === "string" ? [tool.name] : []);
+		if (names.length > 0) yield `${heading}: ${names.join(", ")}`;
+	}
 }
 
 /** Extract thinking blocks from an assistant message's content array. */
@@ -199,7 +242,7 @@ function isIncludedInOutline(node: TreeNodeLike, leafId: string | null, includeT
 	const msg = entry.message as Record<string, unknown> | undefined;
 	const role = typeof msg?.role === "string" ? msg.role : "";
 	if (role === "toolResult") return includeTools;
-	return role === "user" || role === "assistant" || role === "custom" || role === "bashExecution";
+	return role === "user" || role === "assistant" || role === "system" || role === "custom" || role === "bashExecution";
 }
 
 interface CollapsedNode {
@@ -273,6 +316,10 @@ function summarizeEntryLine(node: TreeNodeLike, leafId: string | null): string {
 	const msg = (entry.message ?? {}) as Record<string, unknown>;
 	const role = typeof msg.role === "string" ? msg.role : "message";
 
+	if (role === "system") {
+		const preview = outlineContent(msg.content, systemDetails(msg));
+		return `[${id}] system${label}: ${preview || "(empty)"}${leafMark}`;
+	}
 	if (role === "user") {
 		const preview = outlineContent(msg.content);
 		return `[${id}] user${label}: ${preview || "(empty)"}${leafMark}`;
@@ -496,6 +543,10 @@ function readBashField(msg: Record<string, unknown>, field: "command" | "output"
 }
 
 function formatMessageBody(msg: Record<string, unknown>): string {
+	if (msg.role === "system") {
+		const content = formatMessageContent(msg.content);
+		return [content, ...systemDetails(msg)].filter(Boolean).join("\n\n") || "(empty)";
+	}
 	if (msg.role === "bashExecution") {
 		const command = readBashField(msg, "command");
 		const output = readBashField(msg, "output");
@@ -570,6 +621,7 @@ function formatMessageForLatest(msg: Record<string, unknown>): string {
 
 function isVisibleInLatest(msg: Record<string, unknown>): boolean {
 	const role = typeof msg.role === "string" ? msg.role : "";
+	// Instruction changes are available by node; latest is a conversation view.
 	if (role === "system") return false;
 	if (role === "custom" && msg.display === false) return false;
 	return true;

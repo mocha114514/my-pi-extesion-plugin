@@ -12,9 +12,9 @@ export interface IdleReleaseAttempt {
 	refuse?: (refusal: ReleaseRefusal) => void;
 }
 
-/** A quit receipt plus RPC closure alone does not prove the writer tree drained. */
-export function drainedReleaseExit(client: RelayRpcClient, code: number | null, attempt: IdleReleaseAttempt): boolean {
-	return code === 0 && client.hasExited() && client.isProcessConfirmedDead() && attempt.shutdownConfirmed;
+/** Require the writer's clean exit and separate drain evidence for the managed Job/process group. */
+export function drainedReleaseExit(client: RelayRpcClient, writerExitCode: number | null, attempt: IdleReleaseAttempt): boolean {
+	return writerExitCode === 0 && client.hasExited() && client.isProcessConfirmedDead() && attempt.shutdownConfirmed;
 }
 
 export function requestGuardedRelease(client: RelayRpcClient, attempt: IdleReleaseAttempt, message: string): Promise<ReleaseOutcome> {
@@ -22,7 +22,9 @@ export function requestGuardedRelease(client: RelayRpcClient, attempt: IdleRelea
 	return new Promise(resolve => {
 		let acknowledged = false;
 		let refusal: ReleaseRefusal | undefined;
-		const detach = client.onExit(code => finish(drainedReleaseExit(client, code, attempt) && !refusal ? "closed" : "unknown"));
+		const detach = client.onExit(writerExitCode => {
+			finish(drainedReleaseExit(client, writerExitCode, attempt) && !refusal ? "closed" : "unknown");
+		});
 		const timer = setTimeout(() => finish("unknown"), timeout);
 		const finish = (outcome: ReleaseOutcome) => {
 			if (!attempt.refuse) return;

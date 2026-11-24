@@ -29,6 +29,8 @@ export interface WorkerMeta {
 	launchDefaults?: import("./launch-settings.ts").LaunchDefaults;
 	/** Exact archive path verified before the most recent idle release. */
 	sessionFile?: string;
+	/** New exact pins are explicit; older exact pins may have launchDefaults without pinFormat. */
+	pinFormat?: "exact-v1";
 	cwd: string;
 	mainSessionFile?: string;
 	model?: string;
@@ -66,6 +68,10 @@ export interface WorkerSnapshot {
 	physicalAlive?: boolean;
 	/** An idle release may have started, but the worker did not confirm clean shutdown. */
 	shutdownUncertain?: true;
+	/** Restart cannot safely select a transcript while archive identity is fenced. */
+	archiveRecoveryBlocked?: boolean;
+	/** A waiter timing out does not imply that the remote mutation failed. */
+	compaction?: { pending: boolean; lastOutcome?: string };
 	sessionId: string;
 	cwd: string;
 	model?: string;

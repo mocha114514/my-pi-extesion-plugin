@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { buildWorkerSessionKey, legacyWorkerDir, mainSessionDir, rosterLockDir, workerDir } from "../../mpep/relay-mode/paths.ts";
+import { buildLegacyWindowsWorkerSessionKey, buildWorkerSessionKey, legacyWorkerSessionKeys, legacyWorkerDir, mainSessionDir, rosterLockDir, workerDir } from "../../mpep/relay-mode/paths.ts";
 import { RelayRosterStore } from "../../mpep/relay-mode/roster-store.ts";
 import { RelayLifecycleLock, WorkerDirectoryLock } from "../../mpep/relay-mode/worker/locks.ts";
 import { isPidAlive, LEGACY_LOCK_FILE, LOCK_FILE, META_FILE, WORKER_LEASE_DIR } from "../../mpep/relay-mode/worker/types.ts";
@@ -113,7 +113,183 @@ test("empty and unrelated Windows aliases do not reserve either lock namespace",
 	const independent = f.open(aliasKey, { mainSessionFile: foreignMain });
 	assert.deepEqual(independent.ids(), ["w1"]);
 	assert.deepEqual(f.open("second-case-preserving-key", { legacyWindowsKey: aliasKey }).ids(), []);
+	assert.deepEqual(independent.ids(), ["w1"]);
+	assert.ok(independent.close());
+	const aliasLease = rosterLockDir(aliasKey, f.root);
+	const epochs = fs.readdirSync(aliasLease);
+	assert.deepEqual(f.open("third-case-preserving-key", { legacyWindowsKey: aliasKey }).ids(), []);
+	assert.deepEqual(fs.readdirSync(aliasLease), epochs);
+	assert.equal(fs.existsSync(path.join(mainSessionDir(aliasKey, f.root), LOCK_FILE)), false);
+	assert.equal(fs.existsSync(path.join(legacy, LEGACY_LOCK_FILE)), false);
 	assert.equal(fs.existsSync(transcript), true);
+});
+
+test("an empty alias with a closed slot lease needs no fences, but an active writer blocks adoption", (t) => {
+	const f = fixture(t);
+	const alias = "reserved-alias";
+	const key = "exact-reserved-alias";
+	const slot = workerDir(alias, "w1", f.root);
+	const writer = new RelayLifecycleLock(path.join(slot, WORKER_LEASE_DIR));
+	assert.ok(writer.acquireOwnership().ok);
+	try {
+		assert.throws(() => f.open(key, { legacyWindowsKey: alias }), /active writer/);
+		assert.equal(fs.existsSync(rosterLockDir(alias, f.root)), false);
+		assert.equal(fs.existsSync(path.join(mainSessionDir(alias, f.root), LOCK_FILE)), false);
+	} finally {
+		assert.ok(writer.releaseOwnership());
+	}
+	assert.deepEqual(f.open(key, { legacyWindowsKey: alias }).ids(), []);
+	assert.equal(fs.existsSync(rosterLockDir(alias, f.root)), false);
+	assert.equal(fs.existsSync(legacyWorkerDir(alias, f.root)), false);
+});
+
+test("old-key candidates preserve whitespace in the current key and reproduce historical spellings", (t) => {
+	const f = fixture(t);
+	const file = `${path.join(f.root, "MixedCase.jsonl")} `;
+	const sessionId = "foreground.with.dot";
+	const current = buildWorkerSessionKey(sessionId, file);
+	const trimmed = buildWorkerSessionKey(sessionId, file.trim());
+	const candidates = legacyWorkerSessionKeys(current, file);
+	assert.notEqual(current, trimmed);
+	assert.ok(candidates.includes(trimmed));
+	assert.equal(candidates.includes(current), false);
+	const earlierWindows = buildLegacyWindowsWorkerSessionKey(sessionId, file.trim());
+	if (earlierWindows) assert.ok(candidates.includes(earlierWindows));
+	assert.deepEqual(legacyWorkerSessionKeys("not-a-derived-key", file), []);
+});
+
+test("old-key adoption waits for both roster and compatibility writers and leaves the source intact", (t) => {
+	const f = fixture(t);
+	const alias = "old-with-contents";
+	const current = "exact-with-legacy";
+	const old = f.open(alias);
+	const slot = workerDir(alias, old.allocate(), f.root);
+	const slotTranscript = writeLegacy(slot, f.root, f.mainSessionFile);
+	const legacy = legacyWorkerDir(alias, f.root);
+	const oldTranscript = writeLegacy(legacy, f.root, f.mainSessionFile);
+	assert.throws(() => f.open(current, { legacyWindowsKey: alias }), /legacy Windows relay worker roster/);
+	assert.ok(old.close());
+
+	const legacyLock = new WorkerDirectoryLock(mainSessionDir(alias, f.root), legacy);
+	assert.ok(legacyLock.acquireOwnership().ok);
+	try {
+		assert.throws(() => f.open(current, { legacyWindowsKey: alias }), /legacy Windows relay worker/);
+		assert.equal(fs.existsSync(workerDir(current, "w1", f.root)), false);
+	} finally {
+		assert.ok(legacyLock.releaseOwnership());
+	}
+
+	const migrated = f.open(current, { legacyWindowsKey: alias });
+	assert.deepEqual(migrated.ids(), ["w1", "w2"]);
+	assert.ok(fs.existsSync(slotTranscript) && fs.existsSync(oldTranscript));
+	assert.ok(migrated.close());
+	assert.deepEqual(f.open(current, { legacyWindowsKey: alias }).ids(), ["w1", "w2"]);
+});
+
+test("Windows imports multiple histories from the trimmed, lowercased key with a unique active pin", { skip: process.platform !== "win32" }, (t) => {
+	const f = fixture(t);
+	const trimmed = path.join(f.root, "MixedCase.jsonl");
+	// Unlike a trailing ASCII space, NBSP is part of a real Win32 filename.
+	const foreground = `${trimmed}\u00a0`;
+	fs.writeFileSync(trimmed, "");
+	fs.writeFileSync(foreground, "");
+	const key = buildWorkerSessionKey("foreground", foreground);
+	const alias = buildLegacyWindowsWorkerSessionKey("foreground", trimmed);
+	assert.ok(alias && legacyWorkerSessionKeys(key, foreground).includes(alias));
+	const slot = workerDir(alias, "w1", f.root);
+	const active = writeLegacy(slot, f.root, foreground);
+	const earlier = path.join(slot, "recently-touched.jsonl");
+	const earlierBytes = `${JSON.stringify({ type: "session", id: "other", cwd: f.root })}\n`;
+	fs.writeFileSync(earlier, earlierBytes);
+	const ambiguous = workerDir(alias, "w2", f.root);
+	const ambiguousActive = writeLegacy(ambiguous, f.root, foreground);
+	fs.copyFileSync(ambiguousActive, path.join(ambiguous, "duplicate.jsonl"));
+
+	const migrated = f.open(key, { mainSessionFile: foreground });
+	assert.deepEqual(migrated.ids(), ["w1"]);
+	const destination = workerDir(key, "w1", f.root);
+	const pin = JSON.parse(fs.readFileSync(path.join(destination, META_FILE), "utf8")).sessionFile;
+	assert.equal(pin, path.join(destination, path.basename(active)));
+	assert.equal(fs.readFileSync(pin, "utf8"), fs.readFileSync(active, "utf8"));
+	assert.equal(fs.readFileSync(path.join(destination, path.basename(earlier)), "utf8"), earlierBytes);
+	assert.ok(fs.existsSync(ambiguousActive) && fs.existsSync(earlier));
+	assert.ok(migrated.close());
+	assert.deepEqual(f.open(key, { mainSessionFile: foreground }).ids(), ["w1"]);
+});
+
+test("failed optional imports leave the exact-key slot usable and fenced", (t) => {
+	const f = fixture(t);
+	const key = "usable-primary";
+	const alias = "busy-predecessor";
+	const initial = f.open(key);
+	const primary = writeLegacy(workerDir(key, initial.allocate(), f.root), f.root, f.mainSessionFile);
+	const original = fs.readFileSync(primary, "utf8");
+	assert.ok(initial.close());
+
+	// A damaged receipt must not suppress a healthy exact-key slot. The busy
+	// predecessor is also optional, but must never be copied without its lease.
+	const payload = path.join(path.dirname(path.dirname(primary)), ".legacy-imports", "a".repeat(64), "payload");
+	fs.mkdirSync(path.dirname(payload), { recursive: true });
+	fs.writeFileSync(payload, "invalid receipt");
+	const old = f.open(alias);
+	const source = writeLegacy(workerDir(alias, old.allocate(), f.root), f.root, f.mainSessionFile);
+	const current = f.open(key, { legacyWindowsKey: alias });
+	assert.deepEqual(current.ids(), ["w1"]);
+	assert.equal(fs.readFileSync(primary, "utf8"), original);
+	assert.equal(fs.readFileSync(payload, "utf8"), "invalid receipt");
+	assert.ok(fs.existsSync(source));
+	assert.throws(() => f.open(key), /Cannot claim relay roster/);
+	const compatibilityContender = new WorkerDirectoryLock(mainSessionDir(key, f.root), legacyWorkerDir(key, f.root));
+	assert.equal(compatibilityContender.acquireOwnership().ok, false);
+	assert.ok(compatibilityContender.releaseOwnership());
+	assert.ok(current.close());
+	assert.ok(old.close());
+	assert.deepEqual(f.open(key, { legacyWindowsKey: alias }).ids(), ["w1", "w2"]);
+});
+
+test("close confirms release of a deferred old-key maintenance lease", (t) => {
+	const f = fixture(t);
+	const alias = "old-maintenance-lease";
+	const current = "exact-maintenance-lease";
+	writeLegacy(workerDir(alias, "w1", f.root), f.root, f.mainSessionFile);
+	const oldLease = rosterLockDir(alias, f.root);
+	const rename = fs.renameSync;
+	const deny = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+		if (path.dirname(path.dirname(String(to))) === oldLease && path.basename(String(to)) === "owner.json") {
+			throw Object.assign(new Error("old-key lease still busy"), { code: "EACCES" });
+		}
+		return rename(from, to);
+	});
+	syncBuiltinESMExports();
+	let store: RelayRosterStore;
+	try {
+		store = f.open(current, { legacyWindowsKey: alias });
+		assert.deepEqual(store.ids(), ["w1"]);
+		assert.equal(store.close(), false);
+		assert.equal(new RelayLifecycleLock(oldLease).activePid(), process.pid);
+	} finally {
+		deny.mock.restore();
+		syncBuiltinESMExports();
+	}
+	assert.ok(store.close());
+	assert.equal(new RelayLifecycleLock(oldLease).activePid(), undefined);
+});
+
+test("close cannot confirm a store with a published worker writer", (t) => {
+	const f = fixture(t);
+	const key = "writer-draining";
+	const store = f.open(key);
+	const writer = new RelayLifecycleLock(path.join(workerDir(key, store.allocate(), f.root), WORKER_LEASE_DIR));
+	assert.ok(writer.acquireOwnership().ok);
+	try {
+		assert.equal(store.close(), false);
+		assert.equal(new RelayLifecycleLock(rosterLockDir(key, f.root)).activePid(), process.pid);
+		assert.throws(() => store.allocate(), /closed/);
+	} finally {
+		assert.ok(writer.releaseOwnership());
+	}
+	assert.equal(store.close(), true);
+	assert.equal(new RelayLifecycleLock(rosterLockDir(key, f.root)).activePid(), undefined);
 });
 
 test("interrupted publication leaves the singleton intact and resumes without re-importing it", (t) => {

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHmac } from "node:crypto";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,8 +10,10 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { launchRelayProcess } from "../../mpep/relay-mode/process-containment.ts";
 import { readPosixProcessTable } from "../../mpep/relay-mode/process-posix-table.mjs";
-import type { RelayRpcClient } from "../../mpep/relay-mode/rpc-client.ts";
+import { decodeWindowsWriterExitReceipt } from "../../mpep/relay-mode/process-windows-exit.ts";
+import { setRelayPiEntryForTest, type RelayRpcClient } from "../../mpep/relay-mode/rpc-client.ts";
 import { RelayLifecycleLock } from "../../mpep/relay-mode/worker/locks.ts";
+import { requestGuardedRelease } from "../../mpep/relay-mode/worker/manager-release.ts";
 
 const windows = process.platform === "win32";
 const options = { timeout: 25_000 };
@@ -31,7 +34,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { probeReleaseProcesses, childStatus } from ${JSON.stringify(release)};
+import { childStatus, classifyReleaseProcesses, probeReleaseProcesses } from ${JSON.stringify(release)};
 const childCode = ${JSON.stringify(childCode)};
 writeFileSync('started', String(process.pid));
 const input = createInterface({ input: process.stdin });
@@ -57,12 +60,17 @@ input.on('line', async line => {
 		child.unref();
 	} else if (req.type === 'probe_processes') {
 		const usesMcp = pid => req.mcpPids?.includes(pid) === true;
-		data = { processes: probeReleaseProcesses(), status: childStatus(usesMcp) };
+		const processes = probeReleaseProcesses();
+		data = { processes, status: classifyReleaseProcesses(processes, usesMcp) };
 	} else if (req.type === 'probe_missing_scope') {
 		const scope = process.env.MPEP_RELAY_PROCESS_SCOPE;
 		delete process.env.MPEP_RELAY_PROCESS_SCOPE;
 		data = childStatus(() => false);
 		process.env.MPEP_RELAY_PROCESS_SCOPE = scope;
+	} else if (req.type === 'exit_with_code') {
+		process.exit(req.code);
+	} else if (req.type === 'prompt' && req.message === 'fixture-nonzero-quit') {
+		process.exit(37);
 	} else if (req.type === 'crash') {
 		process.kill(process.pid, 'SIGKILL');
 	}
@@ -80,14 +88,23 @@ function fixture(t: TestContext) {
 	const dir = fs.mkdtempSync(join(tmpdir(), "mpep-relay-containment-test-"));
 	const entry = join(dir, "writer.mjs");
 	fs.writeFileSync(entry, relayFixture);
-	const argv = process.argv;
-	process.argv = [process.execPath, entry];
+	const agent = join(dir, "pi");
+	fs.mkdirSync(agent);
+	// The launcher and its fixture children must keep all Job/guardian state here.
+	const env = { TEMP: dir, TMP: dir, TMPDIR: dir, PI_CODING_AGENT_DIR: agent };
+	const previousEnv = Object.keys(env).map(key => [key, process.env[key]] as const);
+	Object.assign(process.env, env);
+	const restoreEntry = setRelayPiEntryForTest(entry);
 	const cleanups: (() => void)[] = [];
 	t.after(() => {
 		try {
 			for (const cleanup of cleanups) cleanup();
 		} finally {
-			process.argv = argv;
+			restoreEntry();
+			for (const [key, value] of previousEnv) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
 			fs.rmSync(dir, { force: true, recursive: true, maxRetries: 5 });
 		}
 	});
@@ -166,6 +183,18 @@ async function makeChild(client: Pick<RelayRpcClient, "send">, f: ReturnType<typ
 	return descendant;
 }
 
+test("Windows writer exit diagnostics authenticate the full nonzero DWORD", () => {
+	const key = Buffer.alloc(32, 42);
+	const signed = (code: string, signingKey = key) => `${code}:${createHmac("sha256", signingKey).update(code).digest("hex")}`;
+	const exception = "3221225477"; // STATUS_ACCESS_VIOLATION
+	assert.equal(decodeWindowsWriterExitReceipt(signed(exception), key), 0xc0000005);
+	assert.equal(decodeWindowsWriterExitReceipt(signed("4294967295"), key), 0xffffffff);
+	for (const invalid of [signed("0"), signed("4294967296"), signed("037"), signed("37") + "\n",
+		signed("37", Buffer.alloc(32)), signed("37").replace(/^37:/, "38:"), ""]) {
+		assert.equal(decodeWindowsWriterExitReceipt(invalid, key), null, invalid);
+	}
+});
+
 test("cancelling native startup closes the gate without running the registered writer", options, async t => {
 	const f = fixture(t);
 	const control = launchRelayProcess({ command: process.execPath, args: [f.entry], cwd: f.dir, env: process.env });
@@ -174,6 +203,7 @@ test("cancelling native startup closes the gate without running the registered w
 	assert.ok(alive(pid));
 	await control.stop();
 	assert.ok(control.confirmed());
+	if (windows) assert.equal(control.writerExitCode!(control.proc.exitCode), null, "cancelling the gate is not a clean writer exit");
 	assert.equal(alive(pid), false);
 	assert.throws(() => control.authorizeWriter(), /authorization/);
 	assert.equal(fs.existsSync(join(f.dir, "started")), false);
@@ -271,8 +301,6 @@ test("abrupt foreground death with a live guardian stops managed members even if
 	`;
 	const owner = spawn(process.execPath, ["--input-type=module", "-e", source, "--", f.entry], {
 		cwd: f.dir,
-		// Keep any leftover private control files inside this fixture.
-		env: { ...process.env, TEMP: f.dir, TMP: f.dir, TMPDIR: f.dir },
 		stdio: ["ignore", "ignore", "inherit"],
 		windowsHide: true,
 	});
@@ -287,7 +315,39 @@ test("abrupt foreground death with a live guardian stops managed members even if
 	await eventually(() => !alive(writer) && !alive(descendant));
 });
 
-test("Windows last Job handle close kills the writer but does not fabricate a drain receipt", {
+test("Windows native Job drain reports the authorized writer's own exit status", { ...options, skip: !windows }, async t => {
+	const f = fixture(t);
+	for (const writerCode of [0, 37]) {
+		const client = await rawWriter(f);
+		const descendant = await makeChild(client, f, `descendant-${writerCode}`);
+		const exited = once(client.control.proc, "exit");
+		client.control.proc.stdin!.end(JSON.stringify({ type: "exit_with_code", code: writerCode }) + "\n");
+		const [helperCode, signal] = await exited;
+		assert.equal(signal, null);
+		assert.notEqual(helperCode, writerCode, "the helper status is a native receipt, not the writer code");
+		assert.equal(client.control.confirmed(), true);
+		assert.equal(client.control.writerExitCode!(helperCode), writerCode);
+		assert.equal(client.control.writerExitCode!(0), null, "a raw helper zero is not a receipt");
+		assert.equal(alive(descendant), false);
+		fs.unlinkSync(join(f.dir, "started"));
+	}
+});
+
+test("Windows RPC exposes the writer exit status and refuses a release after nonzero exit", {
+	...options, skip: !windows,
+}, async t => {
+	const f = fixture(t);
+	const client = await f.client();
+	await client.start();
+	const exited = new Promise<number | null>(resolve => client.onExit(resolve));
+	const shutdown = { nonce: "fixture", disturbed: false, shutdownConfirmed: true };
+	const outcome = requestGuardedRelease(client, shutdown, "fixture-nonzero-quit");
+	assert.equal(await exited, 37);
+	assert.ok(client.isProcessConfirmedDead(), client.stderrText());
+	assert.equal(await outcome, "unknown", "even a quit receipt and native drain cannot make a nonzero exit clean");
+});
+
+test("Windows last Job handle close kills the writer without authenticating a forged drain marker", {
 	...options, skip: !windows,
 }, async t => {
 	const f = fixture(t);
@@ -299,14 +359,23 @@ test("Windows last Job handle close kills the writer but does not fabricate a dr
 	control.proc.stdin!.write('{"type":"make_child","id":"child"}\n');
 	const descendant = await f.readyPid("descendant");
 	assert.ok(alive(writer) && alive(descendant));
+	const jobDirs = fs.readdirSync(f.dir).filter(name => name.startsWith("mpep-relay-job-"));
+	assert.equal(jobDirs.length, 1);
+	// A same-user writer can create the old marker. It proves nothing while
+	// the Job is live or when the helper is killed without a native receipt.
+	fs.writeFileSync(join(f.dir, jobDirs[0], "drained"), "", { flag: "wx" });
+	assert.equal(control.confirmed(), false);
 	const exited = once(control.proc, "exit");
 	assert.ok(control.proc.kill("SIGKILL"));
-	await exited;
+	const [helperCode] = await exited;
 	await eventually(() => !alive(writer) && !alive(descendant));
 	assert.equal(control.confirmed(), false);
+	assert.equal(control.writerExitCode!(helperCode), null);
 });
 
-test("release checks managed members and ordinary direct children, exempting only owned MCP transports", options, async t => {
+test("release checks managed members and ordinary direct children, exempting only owned MCP transports", {
+	...options, skip: !windows && process.platform !== "linux",
+}, async t => {
 	const f = fixture(t);
 	const client = await rawWriter(f);
 	assert.equal(await client.send({ type: "probe_missing_scope" }), "unverified");
@@ -330,11 +399,15 @@ test("release checks managed members and ordinary direct children, exempting onl
 test("POSIX stop sends TERM to the group and escalates a stubborn managed member", { ...options, skip: windows }, async t => {
 	const f = fixture(t);
 	const client = await rawWriter(f);
-	const pid = await makeChild(client, f, "stubborn");
+	const stubborn = await makeChild(client, f, "stubborn");
+	const cooperative = await makeChild(client, f, "cooperative");
 	await client.control.stop();
-	assert.ok(fs.existsSync(join(f.dir, "stubborn-term")));
+	assert.ok(fs.existsSync(join(f.dir, "stubborn-term")), "stubborn member received TERM before escalation");
+	assert.ok(fs.existsSync(join(f.dir, "cooperative-term")), "TERM reached the rest of the group");
 	assert.ok(client.control.confirmed());
-	assert.equal(alive(pid), false);
+	assert.equal(alive(stubborn), false);
+	assert.equal(alive(cooperative), false);
+	assert.equal(alive(f.pid("started")), false);
 });
 
 test("POSIX group drain does not claim an escaped session stopped", { ...options, skip: windows }, async t => {
@@ -343,8 +416,12 @@ test("POSIX group drain does not claim an escaped session stopped", { ...options
 	await client.send({ type: "make_direct" }, 4_000);
 	const escaped = await f.readyPid("direct");
 	try {
+		const managed = await makeChild(client, f);
 		client.control.force();
 		assert.ok(client.control.confirmed());
+		assert.equal(alive(f.pid("started")), false);
+		assert.equal(alive(managed), false);
+		assert.equal(fs.existsSync(join(f.dir, "descendant-term")), false, "synchronous force bypasses TERM grace");
 		assert.ok(alive(escaped));
 	} finally {
 		await f.letExit("direct");

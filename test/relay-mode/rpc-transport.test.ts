@@ -1,16 +1,25 @@
 import assert from "node:assert/strict";
+import { ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { getPackageDir } from "@earendil-works/pi-coding-agent";
 import {
+	getPiInvocation,
 	RelayRpcClient,
 	RpcDeliveryUnknownError,
+	setRelayPiEntryForTest,
 	type RpcEvent,
 	type RpcUIResponder,
 } from "../../mpep/relay-mode/rpc-client.ts";
+import type { RelayProcessContainment } from "../../mpep/relay-mode/process-containment.ts";
 import { WorkerApprovalBroker } from "../../mpep/relay-mode/worker/approvals.ts";
+import { requestGuardedRelease } from "../../mpep/relay-mode/worker/manager-release.ts";
+import { WorkerPrompt } from "../../mpep/relay-mode/worker/manager-prompt.ts";
 import { NAVIGATION_COMMAND, NAVIGATION_PREFIX, type NavigationResult } from "../../mpep/relay-mode/worker/navigation.ts";
 import type { WorkerStatus } from "../../mpep/relay-mode/worker/types.ts";
 import { DELETE_CANCEL_PREFIX, encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
@@ -95,6 +104,63 @@ async function managed(t: TestContext) {
 	return { ...wire, worker, state, wakeups, approval };
 }
 
+test("the writer uses the loaded Pi, not an embedded host script or asset override", () => {
+	const entry = fileURLToPath(import.meta.url);
+	const argv = process.argv;
+	const assets = process.env.PI_PACKAGE_DIR;
+	const args = ["--mode", "rpc"];
+	process.argv = [process.execPath, entry];
+	process.env.PI_PACKAGE_DIR = dirname(entry);
+	try {
+		const installed = getPiInvocation(args);
+		assert.equal(installed.command, process.execPath);
+		assert.match(installed.args[0]!, /[\\/]cli\.js$/);
+		assert.deepEqual(installed.args.slice(1), args);
+		assert.equal(process.env.PI_PACKAGE_DIR, dirname(entry));
+
+		const restore = setRelayPiEntryForTest(entry);
+		try { assert.deepEqual(getPiInvocation(args).args, [entry, ...args]); }
+		finally { restore(); }
+		assert.deepEqual(getPiInvocation(args), installed);
+	} finally {
+		process.argv = argv;
+		if (assets === undefined) delete process.env.PI_PACKAGE_DIR;
+		else process.env.PI_PACKAGE_DIR = assets;
+	}
+});
+
+test("a compiled Bun host cannot relaunch itself unless it is the standalone Pi CLI", () => {
+	const argv = process.argv;
+	const execPath = process.execPath;
+	const assets = process.env.PI_PACKAGE_DIR;
+	const bun = Object.getOwnPropertyDescriptor(process.versions, "bun");
+	const bunGlobal = Object.getOwnPropertyDescriptor(globalThis, "Bun");
+	const args = ["--mode", "rpc"];
+	try {
+		delete process.env.PI_PACKAGE_DIR;
+		Object.defineProperty(process.versions, "bun", { value: "fixture", configurable: true });
+		process.argv = [execPath, "/$bunfs/root/host.js"];
+		assert.throws(() => getPiInvocation(args), /unverified Bun standalone host/);
+
+		process.execPath = join(getPackageDir(), process.platform === "win32" ? "pi.exe" : "pi");
+		assert.throws(() => getPiInvocation(args), /unverified Bun standalone host/);
+		process.argv = [process.execPath, "/$bunfs/root/dist/bun/cli.js"];
+		const runtime = { main: join(dirname(execPath), "host.js"), isStandaloneExecutable: true };
+		Object.defineProperty(globalThis, "Bun", { value: runtime, configurable: true });
+		assert.throws(() => getPiInvocation(args), /unverified Bun standalone host/, "the runtime entry overrides argv");
+		runtime.main = "B:\\~BUN\\root\\dist\\bun\\cli.js";
+		assert.deepEqual(getPiInvocation(args), { command: process.execPath, args });
+	} finally {
+		process.argv = argv;
+		process.execPath = execPath;
+		if (assets !== undefined) process.env.PI_PACKAGE_DIR = assets;
+		if (bun) Object.defineProperty(process.versions, "bun", bun);
+		else Reflect.deleteProperty(process.versions, "bun");
+		if (bunGlobal) Object.defineProperty(globalThis, "Bun", bunGlobal);
+		else Reflect.deleteProperty(globalThis, "Bun");
+	}
+});
+
 test("local cancellation releases the RPC waiter, not the remote mutation fence", async () => {
 	const { client, inject, writes, refCalls } = transport();
 	await assert.rejects(client.prompt("not written", undefined, AbortSignal.abort()), /aborted/i);
@@ -109,6 +175,7 @@ test("local cancellation releases the RPC waiter, not the remote mutation fence"
 	});
 	const { id } = writes[0]!.message;
 	assert.equal(client.hasOutstandingRemoteCommands(), true);
+	assert.equal(client.hasUnconfirmedPrompt(), true);
 	controller.abort();
 	await assert.rejects(pending, RpcDeliveryUnknownError);
 	assert.equal(refCalls(), 0);
@@ -118,6 +185,7 @@ test("local cancellation releases the RPC waiter, not the remote mutation fence"
 	const late = { type: "response", id, command: "prompt", success: false, error: "rejected late" };
 	inject(late, late);
 	assert.equal(client.hasOutstandingRemoteCommands(), false);
+	assert.equal(client.hasUnconfirmedPrompt(), false);
 	assert.deepEqual(rejections, ["rejected late"]);
 });
 
@@ -135,6 +203,163 @@ test("the late rejection callback is not called for timely errors or late succes
 	reply(writes[1]!, { disposition: "started" });
 	assert.equal(client.hasOutstandingRemoteCommands(), false);
 	assert.deepEqual(unexpected, []);
+});
+
+test("late handled slash prompts refresh only the current worker and never replay", async () => {
+	const { client, inject, writes } = transport();
+	const prompt = new WorkerPrompt();
+	let refreshes = 0;
+	const rejectLate = () => assert.fail("a successful prompt is not a late rejection");
+	for (const [index, current, data] of [
+		[0, true, { disposition: "handled" }],
+		[1, true, undefined], // Legacy Pi omits a disposition for extension commands.
+		[2, false, { disposition: "handled" }],
+	] as const) {
+		const stop = new AbortController();
+		const waiting = assert.rejects(prompt.dispatch({
+			client, trimmed: "/switch", mode: "prompt", signal: stop.signal,
+			isCurrent: () => current, statusCall: () => "status", lateRejection: rejectLate,
+			refreshSession: async () => { refreshes++; },
+		}), /delivery is unknown.*do not resend/i);
+		stop.abort();
+		await waiting;
+		const ack = { type: "response", id: writes[index]!.message.id, command: "prompt", success: true, data };
+		inject({ ...ack, command: "abort" }, ack, ack);
+		assert.equal(client.hasUnconfirmedPrompt(), false);
+		assert.equal(writes.length, index + 1);
+	}
+	assert.equal(refreshes, 2);
+});
+
+test("an ordinary JSONL response over 64 MiB is delivered intact", async () => {
+	const { client, rpc, writes } = transport();
+	const events: string[] = [];
+	client.onEvent(event => events.push(event.type));
+	const read = client.getState();
+	const id = JSON.stringify(writes[0]!.message.id);
+	rpc.handleData(`{"type":"response","id":${id},"command":"get_state","success":true,"data":{"payload":"`);
+	const chunk = "x".repeat(1024 * 1024);
+	for (let i = 0; i < 65; i++) rpc.handleData(chunk);
+	rpc.handleData('路"}}\r\n{"type":"next-event"}\n');
+	const data = await read as { payload: string };
+	assert.equal(data.payload.length, 65 * chunk.length + 1);
+	assert.equal(data.payload.at(-1), "路");
+	assert.deepEqual(events, ["next-event"]);
+	assert.equal(client.alive, true);
+});
+
+test("a guardian stop timeout leaves an unref'ed drain recheck until proof or unsubscribe", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { client, child, rpc } = transport();
+	const watcher = rpc as typeof rpc & {
+		containment: RelayProcessContainment;
+		beginProcessDrain(containment: RelayProcessContainment): void;
+	};
+	let confirmed = false;
+	let checks = 0;
+	let stops = 0;
+	const stopError = "fixture containment stop timed out";
+	const containment: RelayProcessContainment = {
+		proc: child as unknown as RelayProcessContainment["proc"],
+		waitForWriter: async () => 1,
+		authorizeWriter() {},
+		force() { assert.fail("proof rechecks must not force-stop anything"); },
+		confirmed() { checks++; return confirmed; },
+		async stop() {
+			stops++;
+			await new Promise<void>(resolve => { setTimeout(resolve, 250); });
+			throw new Error(stopError);
+		},
+	};
+	watcher.containment = containment;
+	let notices = 0;
+	const unsubscribe = client.onProcessExit(() => { notices++; });
+	const outstanding = assert.rejects(client.prompt("may have been delivered"), RpcDeliveryUnknownError);
+	child.exitCode = 0;
+	watcher.beginProcessDrain(containment);
+	watcher.beginProcessDrain(containment); // Both guardian exit and pipe close can enter the drain path.
+	rpc.handleClose(0);
+	await outstanding;
+	t.mock.timers.tick(250);
+	await tick();
+	assert.match(client.stderrText(), new RegExp(stopError));
+	assert.equal(stops, 1);
+	assert.equal(notices, 0);
+	assert.equal(client.hasUnconfirmedPrompt(), true);
+
+	let before = checks;
+	t.mock.timers.tick(1_000);
+	assert.equal(checks, before + 1, "one passive proof check per interval");
+	unsubscribe();
+	before = checks;
+	t.mock.timers.tick(5_000);
+	assert.equal(checks, before, "removing the last observer cancels the scheduled check");
+
+	client.onProcessExit(() => { notices++; });
+	confirmed = true;
+	t.mock.timers.tick(1_000);
+	assert.equal(notices, 1);
+	assert.equal(client.hasUnconfirmedPrompt(), false);
+	before = checks;
+	t.mock.timers.tick(5_000);
+	assert.equal(checks, before);
+	assert.equal(notices, 1);
+	assert.equal(stops, 1);
+});
+
+test("guarded release uses the writer's decoded exit code, including explicit null", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	for (const { helperCode, writerCode, outcome, linger } of [
+		{ helperCode: 0x1337, writerCode: 0, outcome: "closed", linger: false },
+		{ helperCode: 0, writerCode: null, outcome: "unknown", linger: true },
+	] as const) {
+		const client = new RelayRpcClient(process.cwd(), []);
+		// Model the native helper's authenticated result without spawning a process.
+		const proc = new ChildProcess();
+		proc.stdin = new PassThrough();
+		proc.stdout = new PassThrough();
+		proc.stderr = new PassThrough();
+		let drained = false;
+		const containment: RelayProcessContainment = {
+			proc, waitForWriter: async () => 1, authorizeWriter() {},
+			stop: async () => assert.fail("a confirmed drain does not need to stop again"),
+			force: () => assert.fail("guarded release must not force-stop"),
+			confirmed: () => drained,
+			writerExitCode: code => {
+				assert.equal(code, helperCode);
+				return writerCode;
+			},
+		};
+		const wire = client as unknown as {
+			proc: ChildProcess;
+			containment: RelayProcessContainment;
+			watchProcess(containment: RelayProcessContainment): void;
+			handleData(text: string): void;
+		};
+		wire.proc = proc;
+		wire.containment = containment;
+		wire.watchProcess(containment);
+		client.alive = true;
+		proc.stdout.on("data", (chunk: Buffer) => wire.handleData(chunk.toString()));
+
+		const notices: (number | null)[] = [];
+		const attempt = { nonce: "fixture", disturbed: false, shutdownConfirmed: false };
+		client.onExit(code => notices.push(code));
+		client.onUIRequest(message => {
+			attempt.shutdownConfirmed = message.message === "shutdown receipt";
+			return true;
+		});
+		const release = requestGuardedRelease(client, attempt, "/fixture-release");
+		drained = true;
+		proc.emit("exit", helperCode);
+		// A final receipt can still be buffered when the guardian exits.
+		proc.stdout.write('{"type":"extension_ui_request","id":"receipt","method":"notify","message":"shutdown receipt"}\n');
+		if (linger) t.mock.timers.tick(250);
+		proc.emit("close", helperCode);
+		assert.equal(await release, outcome);
+		assert.deepEqual(notices, [writerCode]);
+		proc.stdin.destroy();
+	}
 });
 
 test("JSON primitives and arrays cannot break the line reader; timed-out reads do not fence", async (t) => {
@@ -158,8 +383,12 @@ test("JSON primitives and arrays cannot break the line reader; timed-out reads d
 	assert.equal(client.hasOutstandingRemoteCommands(), true);
 	rpc.handleClose(null);
 	assert.equal(client.hasOutstandingRemoteCommands(), true, "pipe loss is not process death");
+	let drained = false;
+	client.isProcessConfirmedDead = () => drained;
 	child.exitCode = 0;
 	rpc.handleClose(0);
+	assert.equal(client.hasOutstandingRemoteCommands(), true, "guardian exit does not prove containment drain");
+	drained = true;
 	assert.equal(client.hasOutstandingRemoteCommands(), false);
 });
 
@@ -277,7 +506,9 @@ test("a correlated late navigation receipt retains the actual draft and wakes th
 	assert.equal(worker.getSnapshot().physicalAlive, true);
 	const controller = new AbortController();
 	const sessionId = worker.getSnapshot().sessionId;
-	const waiting = worker.navigate({ targetId: "target", expectedSessionId: sessionId }, controller.signal);
+	const waiting = worker.navigate({
+		targetId: "target", expectedSessionId: sessionId, expectedInstanceId: "fixture-writer",
+	}, controller.signal);
 	await tick();
 	reply(writes.find(({ message }) => message.type === "get_commands")!, {
 		commands: [{ name: NAVIGATION_COMMAND, source: "extension" }],

@@ -74,6 +74,15 @@ export function recordUnsafeLegacyLeafId(sessionId: string | undefined, leafId: 
 	set.add(leafId);
 }
 
+/** `null` is an observed empty branch; `undefined` means the host could not
+ * establish which leaf was current. Only the former is safe to compare. */
+export function readSessionLeaf(ctx: ExtensionContext | undefined): string | null | undefined {
+	try {
+		const leaf = ctx?.sessionManager.getLeafId?.();
+		return leaf === null || (typeof leaf === "string" && leaf.length > 0) ? leaf : undefined;
+	} catch { return undefined; }
+}
+
 /**
  * Determine whether appending to the current branch on Pi 0.85.1 would attach
  * a child to an unsaved in-memory entry created by an earlier failed append.
@@ -104,7 +113,8 @@ export function isCurrentBranchUnsafeLegacy(
 	}
 	if (!ctx) return true;
 	try {
-		const branch = ctx.sessionManager.getBranch?.() ?? [];
+		const branch = ctx.sessionManager.getBranch?.();
+		if (!branch) return true; // A leaf alone cannot rule out an unsafe ancestor.
 		for (const entry of branch) {
 			const id = (entry as { id?: unknown } | undefined)?.id;
 			if (typeof id === "string" && failedSet.has(id)) {

@@ -7,12 +7,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { RelayConfig } from "../../mpep/relay-mode/config.ts";
 import { RelayRosterStore } from "../../mpep/relay-mode/roster-store.ts";
+import type { WorkerActivity } from "../../mpep/relay-mode/worker/manager-activity.ts";
 import { RelayWorkerManager } from "../../mpep/relay-mode/worker/manager.ts";
-import type { RelayRpcClient } from "../../mpep/relay-mode/rpc-client.ts";
+import { setRelayPiEntryForTest, type RelayRpcClient } from "../../mpep/relay-mode/rpc-client.ts";
 
 const dependencyRoot = fileURLToPath(new URL("../../node_modules/@earendil-works/pi-coding-agent", import.meta.url));
 const agentRoot = process.env.MPEP_RELAY_TEST_PI_ROOT ?? dependencyRoot;
-const cliPath = (root: string) => path.resolve(root, process.env.MPEP_RELAY_TEST_PI_ENTRY ?? "dist/bundle/cli.js");
+const cli = path.resolve(agentRoot, process.env.MPEP_RELAY_TEST_PI_ENTRY ?? "dist/bundle/cli.js");
 const config: RelayConfig = { relayPrompt: "", remindPrompt: "", filePath: "", remindIntervalPercent: 0, stallTimeoutSeconds: 0 };
 
 async function eventually(condition: () => boolean): Promise<void> {
@@ -20,7 +21,7 @@ async function eventually(condition: () => boolean): Promise<void> {
 	assert.ok(condition());
 }
 
-function fixture(t: TestContext, extensionCode: string, piRoot: string, prepare?: (root: string, agent: string) => void) {
+function fixture(t: TestContext, extensionCode: string, prepare?: (root: string, agent: string) => void) {
 	const root = fs.mkdtempSync(path.join(tmpdir(), "mpep-release-real-pi-"));
 	const agent = path.join(root, "agent");
 	const extension = path.join(root, "release-fixture.mjs");
@@ -46,29 +47,54 @@ export default function(pi) {
 `);
 	prepare?.(root, agent);
 	const argv = process.argv;
-	const env = { ...process.env };
-	process.env.PI_CODING_AGENT_DIR = agent;
-	process.env.PI_OFFLINE = "1";
-	process.argv = [process.execPath, cliPath(piRoot), "--extension", extension];
-	const main = path.join(root, "main.jsonl");
-	const store = RelayRosterStore.open("real-release", root, { cwd: root, mainSessionFile: main });
+	const restoreEntry = setRelayPiEntryForTest(cli);
+	// Pi and MPEP must see only fixture settings. Keep the real Pi entry and
+	// built-in MCP available without inheriting discovery or host launch flags.
+	const environment = {
+		PI_CODING_AGENT_DIR: agent,
+		PI_OFFLINE: "1",
+		HOME: root,
+		USERPROFILE: root,
+		APPDATA: path.join(root, "appdata"),
+		LOCALAPPDATA: path.join(root, "local-appdata"),
+		XDG_CONFIG_HOME: path.join(root, "config"),
+		XDG_DATA_HOME: path.join(root, "data"),
+		XDG_CACHE_HOME: path.join(root, "cache"),
+		XDG_STATE_HOME: path.join(root, "state"),
+	};
+	const keys = new Set([
+		...Object.keys(environment), "NODE_OPTIONS", "NODE_PATH", "BUN_OPTIONS",
+		...Object.keys(process.env).filter(key => /^(?:PI|TAU|MPEP)_/i.test(key)),
+	]);
+	const previous = [...keys].map(key => [key, process.env[key]] as const);
 	const managers: RelayWorkerManager[] = [];
+	let store: RelayRosterStore | undefined;
 	t.after(async () => {
 		try {
 			await Promise.all(managers.map(manager => manager.disposeAsync({ preserveEphemeralDir: true })));
-			store.close();
 		} finally {
-			process.argv = argv;
-			for (const key of ["PI_CODING_AGENT_DIR", "PI_OFFLINE"]) {
-				if (env[key] === undefined) delete process.env[key];
-				else process.env[key] = env[key];
+			try { store?.close(); } finally {
+				restoreEntry();
+				process.argv = argv;
+				for (const [key, value] of previous) {
+					if (value === undefined) delete process.env[key];
+					else process.env[key] = value;
+				}
+				fs.rmSync(root, { recursive: true, force: true });
 			}
-			fs.rmSync(root, { recursive: true, force: true });
 		}
 	});
+	for (const key of keys) delete process.env[key];
+	Object.assign(process.env, environment);
+	process.argv = [
+		...argv.slice(0, 2), "--no-approve", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files",
+		"--extension", extension,
+	];
+	const main = path.join(root, "main.jsonl");
+	const openStore = store = RelayRosterStore.open("real-release", root, { cwd: root, mainSessionFile: main });
 	return {
 		at: (name: string) => path.join(root, name),
-		make(slot = store.allocate()) {
+		make(slot = openStore.allocate()) {
 			const manager = new RelayWorkerManager("main", "real-release", root, root, config, "fixture/offline", "off", false, false,
 				{ onWakeup() {}, onStateChange() {} }, undefined, undefined, [], undefined, undefined, main, slot);
 			managers.push(manager);
@@ -77,14 +103,15 @@ export default function(pi) {
 	};
 }
 
-const supportsContainment = process.platform === "win32" || process.platform === "linux" || process.platform === "darwin";
-const hasCli = supportsContainment && fs.existsSync(cliPath(agentRoot));
+// Only these backends currently supply a worker release-scope proof.
+const supportsRelease = process.platform === "win32" || process.platform === "linux";
+const hasCli = supportsRelease && fs.existsSync(cli);
 const runtimeUrl = new URL("../../mpep/relay-mode/worker/release-runtime.ts", import.meta.url).href;
 const mcpUrl = new URL("../../mpep/relay-mode/worker/release-mcp.ts", import.meta.url).href;
 
 function hasBuiltInMcp(): boolean {
 	if (fs.existsSync(path.join(agentRoot, "dist/extensions/mcp/runtime.js"))) return true;
-	const chunks = path.join(path.dirname(cliPath(agentRoot)), "chunks");
+	const chunks = path.join(path.dirname(cli), "chunks");
 	return fs.existsSync(chunks) && fs.readdirSync(chunks).some(name => {
 		if (!/^chunk-[A-Za-z0-9_-]+[.]js$/.test(name)) return false;
 		const source = fs.readFileSync(path.join(chunks, name), "utf8");
@@ -108,7 +135,7 @@ test("real Pi refuses startup nextTurn work and completes actual quit handlers o
 	pi.on("session_shutdown", async () => {
 		await delay(350);
 		fs.writeFileSync(at("completed-quit"), "");
-	});`, agentRoot);
+	});`);
 	fs.writeFileSync(f.at("queue-next"), "");
 	const queued = f.make();
 	await queued.startReady();
@@ -125,10 +152,11 @@ test("real Pi refuses startup nextTurn work and completes actual quit handlers o
 	await normal.startReady();
 	const status = normal as unknown as {
 		client: RelayRpcClient;
-		activity: { pendingStatsHydration: boolean; schedulePendingStatsHydration(client: RelayRpcClient, delayMs: number): boolean };
+		activity: Pick<WorkerActivity, "pendingStatsHydration" | "schedulePendingStatsHydration">;
 	};
 	status.activity.pendingStatsHydration = true;
-	assert.equal(status.activity.schedulePendingStatsHydration(status.client, 100), true);
+	status.activity.schedulePendingStatsHydration(status.client);
+	assert.ok(Reflect.get(status.activity, "statsHydrationTimer"), "release must start with a stats retry pending");
 	await normal.releaseIdle();
 	assert.equal(fs.existsSync(f.at("completed-quit")), true, "legacy Pi must not exit before running earlier async shutdown handlers");
 	const resumed = f.make(normal.workerId);
@@ -140,7 +168,20 @@ const mcpServer = `#!/usr/bin/env node
 const fs = require("node:fs");
 const path = require("node:path");
 const readline = require("node:readline");
-fs.writeFileSync(path.join(process.cwd(), process.env.RELEASE_MCP_FIXTURE === "managed" ? "managed.pid" : "ordinary.pid"), String(process.pid));
+const { spawn } = require("node:child_process");
+const managed = process.env.RELEASE_MCP_FIXTURE === "managed";
+const at = name => path.join(process.cwd(), name);
+fs.writeFileSync(at(managed ? "managed.pid" : "ordinary.pid"), String(process.pid));
+if (managed && fs.existsSync(at("start-group-work"))) {
+	// Stay in the transport group, with no pipe tying the group's lifetime to the transport.
+	const work = spawn(process.execPath, ["-e", [
+		'const fs = require("node:fs");',
+		'fs.writeFileSync("group-work-ready", "");',
+		'const deadline = Date.now() + 15000;',
+		'const wait = setInterval(() => { if (Date.now() > deadline || fs.existsSync("stop-group-work")) clearInterval(wait); }, 20);',
+	].join(" ")], { stdio: "ignore" });
+	work.once("exit", () => fs.writeFileSync(at("group-work-done"), ""));
+}
 const input = readline.createInterface({ input: process.stdin });
 input.on("line", line => {
 	const req = JSON.parse(line);
@@ -152,7 +193,7 @@ input.on("line", line => {
 });
 `;
 
-test("real Pi release exempts actual built-in MCP stdio but not an ordinary child with the same argv", {
+test("real Pi release recognizes built-in MCP reconnect but refuses transport group work and same-argv children", {
 	skip: !hasCli || !hasBuiltInMcp(),
 }, async t => {
 	const f = fixture(t, `
@@ -173,7 +214,7 @@ test("real Pi release exempts actual built-in MCP stdio but not an ordinary chil
 		const done = new Promise(resolve => ordinary.once("exit", resolve));
 		ordinary.stdin.end();
 		await done;
-	} });`, agentRoot, (root, agent) => {
+	} });`, (root, agent) => {
 		const server = path.join(root, "server.cjs");
 		fs.writeFileSync(server, mcpServer, { mode: 0o700 });
 		const command = process.platform === "win32" ? process.execPath : server;
@@ -188,12 +229,30 @@ test("real Pi release exempts actual built-in MCP stdio but not an ordinary chil
 	assert.doesNotThrow(() => process.kill(pid, 0));
 	await client.prompt("/probe-reloaded-mcp");
 	assert.deepEqual(JSON.parse(fs.readFileSync(f.at("mcp-after-reload"), "utf8")), [true, true]);
+	const posix = process.platform !== "win32";
+	if (posix) fs.writeFileSync(f.at("start-group-work"), "");
+	let reconnected: number;
+	try {
+		await client.prompt("/mcp reconnect fixture");
+		const readPid = () => Number(fs.readFileSync(f.at("managed.pid"), "utf8"));
+		await eventually(() => readPid() > 0 && readPid() !== pid);
+		reconnected = readPid();
+		await client.prompt("/probe-reloaded-mcp");
+		assert.deepEqual(JSON.parse(fs.readFileSync(f.at("mcp-after-reload"), "utf8")), [true, true]);
+		if (posix) {
+			await eventually(() => fs.existsSync(f.at("group-work-ready")));
+			await assert.rejects(manager.releaseIdle(), /still has live child processes/);
+		}
+	} finally {
+		if (posix) fs.writeFileSync(f.at("stop-group-work"), "");
+	}
+	if (posix) await eventually(() => fs.existsSync(f.at("group-work-done")));
 	await client.prompt("/release-fixture-start");
 	await eventually(() => fs.existsSync(f.at("ordinary.pid")));
 	await assert.rejects(manager.releaseIdle(), /still has live child processes/);
 	await client.prompt("/release-fixture-stop");
 	await manager.releaseIdle();
 	await eventually(() => {
-		try { process.kill(pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+		try { process.kill(reconnected, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
 	});
 });
