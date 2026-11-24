@@ -64,8 +64,9 @@ export function formatRelayRosterRow(row: RelayRosterRow, theme: RelayRosterThem
 	const id = sanitizeRelayText(row.workerId) || t("relay.roster.unknownWorker");
 	const parts = [`${theme.fg("text", id)} ${theme.fg("dim", "—")} ${theme.fg(color, status)}`];
 	const zh = getLocale() === "zh-CN";
-	// Keep the lifecycle/approval status visible alongside independent gates.
-	if (row.snapshot?.archiveRecoveryBlocked) {
+	// A release may temporarily fence the archive. Until the roster settles the
+	// transition, waiting is the only actionable status, not archive recovery.
+	if (row.state !== "releasing" && row.snapshot?.archiveRecoveryBlocked) {
 		parts.push(theme.fg("warning", zh ? "归档恢复受阻" : "Archive recovery blocked"));
 	}
 	if ((row.state === "live" || row.state === "crashed") && row.snapshot?.compaction?.pending) {

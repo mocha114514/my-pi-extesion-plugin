@@ -15,9 +15,10 @@ import type { RelayRpcClient } from "../../mpep/relay-mode/rpc-client.ts";
 import { registerRelayTools } from "../../mpep/relay-mode/tools.ts";
 import { RelayLifecycleLock } from "../../mpep/relay-mode/worker/locks.ts";
 import {
-	isReservedReleaseCommand, registerWorkerReleaseGuard, RELEASE_CAPABILITY, RELEASE_COMMAND,
+	finishReleaseArchive, isReservedReleaseCommand, registerWorkerReleaseGuard, releaseCommand, RELEASE_CAPABILITY, RELEASE_COMMAND,
 	RELEASE_IDENTITY_FENCE, releaseIdentityUnresolved, setReleaseIdentityUnresolved,
 } from "../../mpep/relay-mode/worker/release-guard.ts";
+import { newReleaseAuthority, RELEASE_PUBLIC_KEY_ENV } from "../../mpep/relay-mode/worker/release-authority.ts";
 import type { WorkerActivity } from "../../mpep/relay-mode/worker/manager-activity.ts";
 import { RelayWorkerManager } from "../../mpep/relay-mode/worker/manager.ts";
 import { META_FILE, WORKER_LEASE_DIR } from "../../mpep/relay-mode/worker/types.ts";
@@ -54,7 +55,7 @@ test("legacy v1 release requests are handled with a matching refusal only", asyn
 	assert.deepEqual(notices, [`mpep-relay-release:v1:${nonce}:unverified`]);
 });
 
-test("clearing the release identity fence syncs the slot, including a retry after unlink", t => {
+test("clearing the release identity fence restores the fence on sync failure, including after ENOENT", t => {
 	const dir = fs.mkdtempSync(path.join(tmpdir(), "mpep-release-fence-"));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 	setReleaseIdentityUnresolved(dir, true);
@@ -66,9 +67,10 @@ test("clearing the release identity fence syncs the slot, including a retry afte
 		syncBuiltinESMExports();
 		try {
 			assert.throws(() => setReleaseIdentityUnresolved(dir, false), /durably clear/);
-			assert.equal(releaseIdentityUnresolved(dir), false);
+			assert.equal(releaseIdentityUnresolved(dir), true, "unconfirmed removal must leave a visible fence");
+			fs.unlinkSync(path.join(dir, RELEASE_IDENTITY_FENCE));
 			assert.throws(() => setReleaseIdentityUnresolved(dir, false), /durably clear/);
-			assert.equal(sync.mock.callCount(), 2);
+			assert.equal(releaseIdentityUnresolved(dir), true, "an ENOENT retry still needs a durable directory sync");
 		} finally {
 			sync.mock.restore();
 			syncBuiltinESMExports();
@@ -76,6 +78,57 @@ test("clearing the release identity fence syncs the slot, including a retry afte
 	}
 	setReleaseIdentityUnresolved(dir, false);
 	assert.equal(releaseIdentityUnresolved(dir), false);
+});
+
+test("release admission is bound to the launching manager, exact request, and one attempt across reload", async t => {
+	const issuer = newReleaseAuthority();
+	const other = newReleaseAuthority();
+	const old = process.env[RELEASE_PUBLIC_KEY_ENV];
+	process.env[RELEASE_PUBLIC_KEY_ENV] = issuer.publicKey;
+	t.after(() => {
+		if (old === undefined) delete process.env[RELEASE_PUBLIC_KEY_ENV];
+		else process.env[RELEASE_PUBLIC_KEY_ENV] = old;
+	});
+	const dir = fs.mkdtempSync(path.join(tmpdir(), "mpep-admission-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const identity = { sessionId: "abc", sessionFile: path.join(dir, "abc.jsonl"), empty: true };
+	const nonce = randomUUID();
+	const signed = issuer.authorize(nonce, identity);
+	const notices: string[] = [];
+	const ctx = {
+		sessionManager: { getSessionDir: () => dir, getSessionId: () => "abc", getSessionFile: () => identity.sessionFile },
+		ui: { notify: (message: string) => notices.push(message) }, isIdle: () => false,
+		shutdown: () => assert.fail("no request may close this worker"),
+	} as unknown as ExtensionCommandContext;
+	function loadGuard() {
+		const commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
+		registerWorkerReleaseGuard({ on() {}, registerCommand: commands.set.bind(commands) } as unknown as ExtensionAPI,
+			{ pendingNextTurn: () => false, ownsMcpChild: () => false });
+		return commands.get(RELEASE_COMMAND)!.handler;
+	}
+	const args = (command: string) => command.slice(command.indexOf(" ") + 1);
+	const handle = loadGuard();
+	await handle(Buffer.from(JSON.stringify({ nonce, ...identity })).toString("base64url"), ctx);
+	await handle(args(releaseCommand(nonce, identity, other.authorize(nonce, identity))), ctx);
+	await handle(args(releaseCommand(nonce, { ...identity, empty: false }, signed)), ctx);
+	await handle(args(releaseCommand(nonce, identity, signed)), ctx);
+	await loadGuard()(args(releaseCommand(nonce, identity, signed)), ctx);
+	assert.deepEqual(notices.map(notice => notice.split(":").at(-1)), ["admission", "admission", "admission", "busy", "admission"]);
+});
+
+test("a final process refusal rolls back a verified lazy checkpoint before returning to Pi", t => {
+	const dir = fs.mkdtempSync(path.join(tmpdir(), "mpep-final-probe-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const file = path.join(dir, "abc.jsonl");
+	const header = { type: "session", version: 3, id: "abc", cwd: dir, timestamp: new Date().toISOString() };
+	const session = { getHeader: () => header, getSessionDir: () => dir, getEntries: () => [], getLeafId: () => null };
+	const result = finishReleaseArchive(session as Parameters<typeof finishReleaseArchive>[0],
+		{ sessionId: "abc", sessionFile: file, empty: true }, () => assert.fail("managed work must not be stopped"), () => {
+			assert.equal(fs.existsSync(file), true, "the final process check runs after archive publication");
+			return "children";
+		});
+	assert.equal(result, "children");
+	assert.equal(fs.existsSync(file), false, "Pi still owns a lazy, unpublished filename on refusal");
 });
 
 // Simulate Pi's transport and command context, but run the actual release guard

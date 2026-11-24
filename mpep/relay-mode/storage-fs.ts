@@ -58,6 +58,79 @@ export function linkPrivateArchive(file: string, content: string, prefix: string
 	}
 }
 
+export function sameFsIdentity(expected: fs.BigIntStats, current: fs.BigIntStats | undefined): boolean {
+	return !!current && expected.ino !== 0n && current.ino === expected.ino && current.dev === expected.dev &&
+		current.birthtimeNs === expected.birthtimeNs;
+}
+
+interface PublishedSessionHeader {
+	type: "session";
+	version: number;
+	id: string;
+	timestamp: string;
+	cwd: string;
+}
+
+const HEADER_STAGE = /^\.session-header-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.tmp$/;
+const HEADER_ID = /^[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?$/;
+
+function publishedHeader(bytes: Buffer, file: string, version: number): PublishedSessionHeader | undefined {
+	try {
+		const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+		const header = JSON.parse(raw) as PublishedSessionHeader;
+		if (header?.type !== "session" || header.version !== version || typeof header.id !== "string" ||
+			!HEADER_ID.test(header.id) || path.basename(file) !== `${header.id}.jsonl` ||
+			typeof header.cwd !== "string" || !path.isAbsolute(header.cwd) ||
+			typeof header.timestamp !== "string" || new Date(header.timestamp).toISOString() !== header.timestamp) return undefined;
+		// Only the exact header-only bytes written by createWorkerSessionFile
+		// qualify. This must not adopt a link to a checkpoint or to live history.
+		const { type, id, timestamp, cwd } = header;
+		return raw === `${JSON.stringify({ type, version, id, timestamp, cwd })}\n` ? header : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Inspect a stranded new-session publication; mutate only under the slot lease. */
+export function recoverLinkedSessionHeader(file: string, version: number, allowRecovery = false): PublishedSessionHeader | undefined {
+	const stat = (target: string) => fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
+	const dir = path.dirname(file);
+	if (!stat(dir)?.isDirectory()) return undefined;
+	const expected = stat(file);
+	if (!expected?.isFile() || expected.nlink !== 2n || expected.ino === 0n ||
+		expected.size <= 0n || expected.size > 1048576n) return undefined;
+	const matches = (current: fs.BigIntStats | undefined, links = 2n): boolean =>
+		!!current?.isFile() && current.nlink === links && sameFsIdentity(expected, current) &&
+		current.size === expected.size && current.mtimeNs === expected.mtimeNs;
+	const stages = fs.readdirSync(dir).filter(name => HEADER_STAGE.test(name))
+		.map(name => path.join(dir, name)).filter(stage => matches(stat(stage)));
+	if (stages.length !== 1) return undefined;
+	const [stage] = stages;
+	const fd = fs.openSync(file, "r");
+	let header: PublishedSessionHeader | undefined;
+	try {
+		if (!matches(fs.fstatSync(fd, { bigint: true }))) return undefined;
+		const bytes = Buffer.alloc(Number(expected.size));
+		if (fs.readSync(fd, bytes, 0, bytes.length, 0) === bytes.length && matches(fs.fstatSync(fd, { bigint: true }))) {
+			header = publishedHeader(bytes, file, version);
+		}
+	} finally {
+		fs.closeSync(fd);
+	}
+	if (!header || !matches(stat(file)) || !matches(stat(stage))) return undefined;
+	if (allowRecovery) {
+		// Make the final pathname durable before dropping its only publication
+		// witness. A failed sync leaves both links for the next exclusive pass.
+		if (!fsyncDirectoryBestEffort(dir)) throw new Error("Could not sync the linked worker header publication.");
+		if (!matches(stat(file)) || !matches(stat(stage))) return undefined;
+		fs.unlinkSync(stage);
+		if (!matches(stat(file), 1n) || !fsyncDirectoryBestEffort(dir)) {
+			throw new Error("Could not verify the recovered worker header publication.");
+		}
+	}
+	return header;
+}
+
 /** Hash an entire file or an exact byte range without loading the transcript. */
 export function hashFileBytes(file: string, start = 0, length = Infinity): string {
 	const hash = createHash("sha256");

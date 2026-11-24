@@ -7,6 +7,10 @@ const procMagic = 0x9fa0;
 const ps = ["/bin/ps", "/usr/bin/ps"].find(fs.existsSync);
 
 export function parseLinuxPosixStat(raw, expectedPid) {
+	return parseLinuxRow(raw, expectedPid, false);
+}
+
+function parseLinuxRow(raw, expectedPid, withStartTime) {
 	const open = raw.indexOf(" (");
 	const close = raw.lastIndexOf(") "); // comm may itself contain spaces, parentheses and newlines.
 	if (open < 1 || close <= open || raw.slice(0, open) !== String(expectedPid)) return;
@@ -17,7 +21,11 @@ export function parseLinuxPosixStat(raw, expectedPid) {
 	const [ppid, pgid, sid, threads] = counts.map(Number);
 	if (threads === 0) return;
 	// The leader may be a zombie while other threads can still execute/fork.
-	return { pid: expectedPid, ppid, pgid, sid, zombie: threads === 1 && (state === "Z" || state === "X") };
+	const row = { pid: expectedPid, ppid, pgid, sid, zombie: threads === 1 && (state === "Z" || state === "X") };
+	if (!withStartTime) return row;
+	const startTime = fields[19]; // Field 22: start time in clock ticks since boot.
+	if (!/^\d+$/.test(startTime)) return;
+	return { ...row, startTime };
 }
 
 export function posixProcMountIdentity(mountinfo) {
@@ -48,30 +56,57 @@ function linuxMountIdentity() {
 	return posixProcMountIdentity(fs.readFileSync("/proc/self/mountinfo", "utf8"));
 }
 
+function readLinuxRow(pid) {
+	return parseLinuxRow(fs.readFileSync(`/proc/${pid}/stat`, "utf8"), pid, true);
+}
+
+export function readLinuxProcessStartTime(pid) {
+	if (process.platform !== "linux" || !Number.isInteger(pid) || pid < 1 || pid > maxPid) return;
+	try { return readLinuxRow(pid)?.startTime; } catch { return; }
+}
+
+function linuxPids() {
+	return fs.readdirSync("/proc").filter(entry => pidPattern.test(entry)).map(Number);
+}
+
 function linuxProcessTable() {
 	try {
 		const mount = linuxMountIdentity();
 		if (!mount) return;
 		const parentPid = process.ppid;
-		const rows = new Map();
-		for (const entry of fs.readdirSync("/proc")) {
-			if (!pidPattern.test(entry)) continue;
-			const pid = Number(entry);
-			if (pid > maxPid) return;
-			let raw;
+		// /proc is a walk, not an atomic snapshot. An exiting task may fork or
+		// reparent work after its entry was listed. Require matching process
+		// instances and release-relevant fields in two complete observations,
+		// bracketed by a final PID enumeration. Never skip a disappearing row.
+		for (let attempt = 0; attempt < 3; attempt++) {
 			try {
-				raw = fs.readFileSync(`/proc/${entry}/stat`, "utf8");
+				const first = new Map();
+				for (const pid of linuxPids()) {
+					if (pid > maxPid) return;
+					const row = readLinuxRow(pid);
+					if (!row) return;
+					first.set(pid, row);
+				}
+				const pids = linuxPids();
+				if (pids.length !== first.size || pids.some(pid => !first.has(pid))) continue;
+				const rows = new Map();
+				for (const pid of pids) {
+					const prior = first.get(pid);
+					const row = readLinuxRow(pid);
+					if (!row) return;
+					if (row.startTime !== prior.startTime || row.ppid !== prior.ppid || row.pgid !== prior.pgid ||
+						row.sid !== prior.sid || row.zombie !== prior.zombie) break;
+					rows.set(pid, row);
+				}
+				const finalPids = linuxPids();
+				if (rows.size !== first.size || finalPids.length !== rows.size || finalPids.some(pid => !rows.has(pid))) continue;
+				const writer = rows.get(process.pid);
+				if (!writer || writer.zombie || writer.ppid !== parentPid || linuxMountIdentity() !== mount || process.ppid !== parentPid) return;
+				return { kind: "linux", rows };
 			} catch (error) {
-				if (error.code === "ENOENT" || error.code === "ESRCH") continue; // A task exited during the walk.
-				return;
+				if (error.code !== "ENOENT" && error.code !== "ESRCH") return;
 			}
-			const row = parseLinuxPosixStat(raw, pid);
-			if (!row) return;
-			rows.set(pid, row);
 		}
-		const writer = rows.get(process.pid);
-		if (!writer || writer.zombie || writer.ppid !== parentPid || linuxMountIdentity() !== mount || process.ppid !== parentPid) return;
-		return { kind: "linux", rows };
 	} catch {
 		return;
 	}

@@ -8,6 +8,8 @@ import { setTimeout as wait } from "node:timers/promises";
 import { buildLegacyWindowsWorkerSessionKey, buildWorkerSessionKey, legacyWorkerSessionKeys, legacyWorkerDir, mainSessionDir, rosterLockDir, workerDir } from "../../mpep/relay-mode/paths.ts";
 import { RelayRosterStore } from "../../mpep/relay-mode/roster-store.ts";
 import { RelayLifecycleLock, WorkerDirectoryLock } from "../../mpep/relay-mode/worker/locks.ts";
+import { loadWorkerMeta } from "../../mpep/relay-mode/worker/manager-meta.ts";
+import { findExistingSessionFile, REBASE_COMPLETE_FILE } from "../../mpep/relay-mode/worker/session-files.ts";
 import { isPidAlive, LEGACY_LOCK_FILE, LOCK_FILE, META_FILE, WORKER_LEASE_DIR } from "../../mpep/relay-mode/worker/types.ts";
 
 function fixture(t: TestContext) {
@@ -523,14 +525,18 @@ test("POSIX trimmed keys import only slots with an exact foreground owner and re
 	try { assert.throws(() => f.open(key, { mainSessionFile: spaced }), /active writer/); }
 	finally { assert.ok(writer.releaseOwnership()); }
 	const store = f.open(key, { mainSessionFile: spaced });
-	assert.deepEqual(store.ids(), ["w1"]);
-	const imported = workerDir(key, "w1", f.root);
+	assert.deepEqual(store.ids(), ["w3"]);
+	assert.equal(store.importedWorkerId(oldKey, "w3"), "w3");
+	assert.equal(store.importedWorkerId(oldKey, "w2"), undefined);
+	const imported = workerDir(key, "w3", f.root);
 	assert.equal(JSON.parse(fs.readFileSync(path.join(imported, META_FILE), "utf8")).sessionFile, path.join(imported, "legacy.jsonl"));
 	assert.equal(fs.readFileSync(path.join(imported, "legacy.jsonl"), "utf8"), fs.readFileSync(owned, "utf8"));
 	assert.equal(fs.existsSync(path.join(imported, WORKER_LEASE_DIR)), false);
 	assert.ok(fs.existsSync(foreign) && fs.existsSync(unproved));
 	assert.ok(store.close());
-	assert.deepEqual(f.open(key, { mainSessionFile: spaced }).ids(), ["w1"]);
+	const reopened = f.open(key, { mainSessionFile: spaced });
+	assert.deepEqual(reopened.ids(), ["w3"]);
+	assert.equal(reopened.importedWorkerId(oldKey, "w3"), "w3");
 });
 
 test("a matching adoption stage cannot authorize a root whose live singleton is foreign", { skip: process.platform !== "win32" }, (t) => {
@@ -545,4 +551,208 @@ test("a matching adoption stage cannot authorize a root whose live singleton is 
 	assert.ok(fs.existsSync(related));
 	assert.equal(fs.existsSync(workerDir(key, "w1", f.root)), false);
 	assert.equal(fs.existsSync(path.join(old, LEGACY_LOCK_FILE)), false);
+});
+
+
+function hydrate(dir: string, cwd: string, mainSessionFile: string) {
+	return loadWorkerMeta({
+		dir, cwd, mainSessionFile, ephemeral: false,
+		creationDefaults: { thinking: "off" }, inheritThinking: "off",
+		config: { remindIntervalPercent: 0, stallTimeoutSeconds: 0, relayPrompt: "", remindPrompt: "", filePath: "" },
+	});
+}
+
+test("migration keeps an explicit pin through duplicate and missing same-ID transcripts", (t) => {
+	const f = fixture(t);
+	for (const removed of [false, true]) {
+		const key = `pinned-${removed}`;
+		const dir = legacyWorkerDir(key, f.root);
+		const pinned = writeLegacy(dir, f.root, f.mainSessionFile);
+		const replacement = path.join(dir, "replacement.jsonl");
+		fs.copyFileSync(pinned, replacement);
+		fs.writeFileSync(path.join(dir, "other.jsonl"), JSON.stringify({ type: "session", id: "other", cwd: f.root }) + "\n");
+		fs.writeFileSync(path.join(dir, META_FILE), JSON.stringify({
+			sessionId: "legacy", cwd: f.root, mainSessionFile: f.mainSessionFile, sessionFile: pinned, pinFormat: "exact-v1",
+		}));
+		if (removed) fs.unlinkSync(pinned);
+
+		const store = f.open(key);
+		assert.deepEqual(store.ids(), ["w1"]);
+		const destination = workerDir(key, "w1", f.root);
+		const loaded = hydrate(destination, f.root, f.mainSessionFile);
+		assert.equal(loaded.meta.sessionFile, path.join(destination, path.basename(pinned)));
+		assert.equal(loaded.resumed, !removed);
+		const wake = findExistingSessionFile(destination, "legacy", true, loaded.meta.sessionFile);
+		if (removed) assert.match(wake.reason ?? "", /missing/);
+		else assert.equal(wake.file, loaded.meta.sessionFile);
+		assert.equal(fs.readFileSync(path.join(destination, path.basename(replacement)), "utf8"), fs.readFileSync(replacement, "utf8"));
+	}
+});
+
+test("optional import does not follow a linked control directory", (t) => {
+	const f = fixture(t);
+	const key = "linked-import-controls";
+	const store = f.open(key);
+	assert.equal(store.allocate(), "w1");
+	assert.ok(store.close());
+	const original = writeLegacy(legacyWorkerDir(key, f.root), f.root, f.mainSessionFile);
+	const outside = path.join(f.root, "outside");
+	const unfinished = path.join(outside, ".copy-not-ours");
+	fs.mkdirSync(unfinished, { recursive: true });
+	fs.writeFileSync(path.join(unfinished, "keep"), "untouched");
+	const imports = path.join(path.dirname(workerDir(key, "w1", f.root)), ".legacy-imports");
+	fs.symlinkSync(outside, imports, process.platform === "win32" ? "junction" : "dir");
+
+	const reopened = f.open(key);
+	assert.deepEqual(reopened.ids(), ["w1"]);
+	assert.equal(reopened.archiveDirectory, mainSessionDir(key, f.root));
+	assert.deepEqual(fs.readdirSync(outside), [".copy-not-ours"]);
+	assert.equal(fs.readFileSync(path.join(unfinished, "keep"), "utf8"), "untouched");
+	assert.ok(fs.existsSync(original));
+});
+
+test("migration preserves free modern ordinals before assigning singletons and records collisions", (t) => {
+	const f = fixture(t);
+	const key = "modern-ordinals";
+	const alias = "predecessor-ordinals";
+	const exact = f.open(key);
+	assert.equal(exact.allocate(), "w1");
+	assert.ok(exact.close());
+	writeLegacy(legacyWorkerDir(key, f.root), f.root, f.mainSessionFile);
+	const predecessorSingleton = writeLegacy(legacyWorkerDir(alias, f.root), f.root, f.mainSessionFile);
+	fs.appendFileSync(predecessorSingleton, '{"type":"message","differentSingleton":true}\n');
+	writeLegacy(workerDir(alias, "w1", f.root), f.root, f.mainSessionFile);
+	writeLegacy(workerDir(alias, "w2", f.root), f.root, f.mainSessionFile);
+	writeLegacy(workerDir(alias, "w4", f.root), f.root, f.mainSessionFile);
+	const moved = f.open(key, { legacyWindowsKey: alias });
+	assert.deepEqual(moved.ids(), ["w1", "w2", "w4", "w5", "w6", "w7"]);
+	assert.equal(moved.importedWorkerId(alias, "w1"), "w5");
+	assert.equal(moved.importedWorkerId(alias, "w2"), "w2");
+	assert.equal(moved.importedWorkerId(alias, "w4"), "w4");
+	assert.equal(moved.importedWorkerId(alias, "w3"), undefined);
+	assert.ok(moved.close());
+	// A reopen can read the committed route without re-discovering the alias.
+	assert.equal(f.open(key).importedWorkerId(alias, "w1"), "w5");
+});
+
+test("an unpublished receipt does not expose a route and resumes without the alias", (t) => {
+	const f = fixture(t);
+	const key = "route-publication";
+	const alias = "route-source";
+	const initial = f.open(key);
+	assert.equal(initial.allocate(), "w1");
+	assert.ok(initial.close());
+	const source = writeLegacy(workerDir(alias, "w4", f.root), f.root, f.mainSessionFile);
+	const destination = workerDir(key, "w4", f.root);
+	const rename = fs.renameSync;
+	const deny = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+		if (to === destination) throw new Error("interrupted route publication");
+		return rename(from, to);
+	});
+	syncBuiltinESMExports();
+	try {
+		const interrupted = f.open(key, { legacyWindowsKey: alias });
+		assert.deepEqual(interrupted.ids(), ["w1"]);
+		assert.equal(interrupted.importedWorkerId(alias, "w4"), undefined);
+		assert.ok(interrupted.close());
+	} finally {
+		deny.mock.restore();
+		syncBuiltinESMExports();
+	}
+	const recovered = f.open(key);
+	assert.deepEqual(recovered.ids(), ["w1", "w4"]);
+	assert.equal(recovered.importedWorkerId(alias, "w4"), "w4");
+	assert.equal(fs.readFileSync(path.join(destination, "legacy.jsonl"), "utf8"), fs.readFileSync(source, "utf8"));
+});
+
+test("Windows imports a metadata-less historical case-fold only with observable case-only ownership", { skip: process.platform !== "win32" }, (t) => {
+	const f = fixture(t);
+	const foreground = path.join(f.root, "MixedCase.jsonl");
+	fs.writeFileSync(foreground, "");
+	const oldKey = buildLegacyWindowsWorkerSessionKey("case-owner", foreground);
+	const key = buildWorkerSessionKey("case-owner", foreground);
+	assert.ok(oldKey && oldKey !== key);
+	const original = writeLegacy(legacyWorkerDir(oldKey, f.root), f.root);
+	const roster = f.open(key, { mainSessionFile: foreground });
+	assert.deepEqual(roster.ids(), ["w1"]);
+	assert.ok(roster.close());
+	assert.ok(fs.existsSync(original));
+
+	const unrelated = "not-a-case-fold";
+	writeLegacy(legacyWorkerDir(unrelated, f.root), f.root);
+	assert.throws(() => f.open(key, { mainSessionFile: foreground, legacyWindowsKey: unrelated }), /Cannot verify ownership/);
+	assert.equal(fs.existsSync(rosterLockDir(unrelated, f.root)), false);
+
+	fs.unlinkSync(foreground);
+	assert.throws(() => f.open(key, { mainSessionFile: foreground }), /Cannot verify ownership/);
+	assert.ok(fs.existsSync(original));
+});
+
+test("POSIX reopens modern slots and independently restores a fenced old stage during a live singleton write", { skip: process.platform === "win32" }, (t) => {
+	const f = fixture(t);
+	const key = "busy-singleton-with-stage";
+	const initial = f.open(key);
+	assert.equal(initial.allocate(), "w1");
+	assert.ok(initial.close());
+	const singleton = legacyWorkerDir(key, f.root);
+	const source = writeLegacy(singleton, f.root, f.mainSessionFile);
+	const writer = new WorkerDirectoryLock(mainSessionDir(key, f.root), singleton);
+	assert.ok(writer.acquireOwnership().ok);
+	t.after(() => writer.releaseOwnership());
+	const stage = path.join(path.dirname(workerDir(key, "w1", f.root)), ".adopting-w1");
+	const staged = writeLegacy(stage, f.root, f.mainSessionFile);
+	fs.appendFileSync(staged, '{"type":"message","fromStage":true}\n');
+	const stageBytes = fs.readFileSync(staged, "utf8");
+	const reopened = f.open(key);
+	assert.deepEqual(reopened.ids(), ["w1", "w2"]);
+	assert.ok(writer.verifyCurrentOwnership().ok);
+	assert.equal(fs.readFileSync(path.join(workerDir(key, "w2", f.root), "legacy.jsonl"), "utf8"), stageBytes);
+	assert.ok(!fs.readFileSync(source, "utf8").includes("fromStage"));
+	assert.ok(reopened.close());
+	assert.ok(writer.releaseOwnership());
+	assert.deepEqual(f.open(key).ids(), ["w1", "w2", "w3"]);
+});
+
+test("a source-slot fork is proved under lease and publishes an exact destination pin without changing ancestry", (t) => {
+	const f = fixture(t);
+	const key = "verified-fork-current";
+	const alias = "verified-fork-old";
+	const source = workerDir(alias, "w3", f.root);
+	const saved = writeLegacy(source, f.root, f.mainSessionFile);
+	fs.unlinkSync(saved);
+	const oldCwd = path.join(f.root, "old-cwd");
+	const timestamp = "2026-01-01T00:00:01.000Z";
+	const forkName = `${timestamp.replace(/[:.]/g, "-")}_legacy.jsonl`;
+	const forkHeader = { type: "session", id: "legacy", version: 3, cwd: f.root, parentSession: saved, timestamp };
+	const row = '{"type":"model_change","id":"entry","parentId":null,"provider":"synthetic","modelId":"test"}\n';
+	const original = JSON.stringify(forkHeader) + "\n" + row;
+	const backup = `${saved}.rebased-1.bak`;
+	fs.writeFileSync(backup, JSON.stringify({ type: "session", id: "legacy", version: 3, cwd: oldCwd }) + "\n" + row);
+	const stage = path.join(source, ".rebase-1-1");
+	fs.mkdirSync(stage);
+	fs.writeFileSync(path.join(stage, REBASE_COMPLETE_FILE), JSON.stringify({ target: forkName, entries: 1 }));
+	const staged = path.join(stage, forkName);
+	fs.writeFileSync(staged, original);
+	fs.writeFileSync(path.join(source, META_FILE), JSON.stringify({
+		sessionId: "legacy", cwd: oldCwd, mainSessionFile: f.mainSessionFile, sessionFile: saved, createdAt: 1, updatedAt: 2,
+	}));
+	const writer = new RelayLifecycleLock(path.join(source, WORKER_LEASE_DIR));
+	assert.ok(writer.acquireOwnership().ok);
+	try { assert.throws(() => f.open(key, { legacyWindowsKey: alias }), /active writer/); }
+	finally { assert.ok(writer.releaseOwnership()); }
+
+	const store = f.open(key, { legacyWindowsKey: alias });
+	assert.deepEqual(store.ids(), ["w3"]);
+	assert.equal(store.importedWorkerId(alias, "w3"), "w3");
+	const destination = workerDir(key, "w3", f.root);
+	const loaded = hydrate(destination, f.root, f.mainSessionFile);
+	assert.ok(loaded.resumed);
+	assert.equal(loaded.meta.sessionFile, path.join(destination, forkName));
+	assert.equal(findExistingSessionFile(destination, "legacy", true, loaded.meta.sessionFile).file, loaded.meta.sessionFile);
+	assert.equal(fs.readFileSync(loaded.meta.sessionFile!, "utf8"), original);
+	assert.equal(fs.readFileSync(staged, "utf8"), original);
+	assert.ok(fs.existsSync(backup));
+	assert.equal(fs.existsSync(path.join(source, forkName)), false);
+	assert.ok(store.close());
+	assert.equal(f.open(key).importedWorkerId(alias, "w3"), "w3");
 });

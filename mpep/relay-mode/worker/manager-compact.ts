@@ -13,6 +13,8 @@ interface CompactAttempt {
 	client: RelayRpcClient;
 	receipt?: string;
 	acknowledged: boolean;
+	localWait: AbortController;
+	onCompacted?(): void;
 	outcome?: CompactOutcome;
 	complete(): void;
 }
@@ -49,6 +51,21 @@ export class WorkerCompaction {
 		this.attempt = undefined;
 		this.lastOutcome = lastOutcome;
 		op.complete();
+		if (outcome.kind === "completed" && outcome.receipt === "ok") {
+			try { op.onCompacted?.(); }
+			catch { /* A stats refresh cannot change a known compaction outcome. */ }
+		}
+	}
+
+	/** Pipe failure can interrupt the caller even after ACK, but says nothing about the writer. */
+	disconnect(client: RelayRpcClient): void {
+		const op = this.attempt;
+		if (op?.client === client) op.localWait.abort();
+	}
+
+	/** Reset commits a new session only after the old writer has drained. */
+	clearLastOutcome(): void {
+		this.lastOutcome = undefined;
 	}
 
 	/** A drain observer must pass the client whose writer was confirmed dead. */
@@ -58,13 +75,13 @@ export class WorkerCompaction {
 		this.finish(op, { kind: "retired" }, "unknown: Worker stopped before compaction was confirmed.");
 	}
 
-	async dispatch(client: RelayRpcClient, unknown: () => Error, signal?: AbortSignal): Promise<string> {
+	async dispatch(client: RelayRpcClient, unknown: () => Error, signal?: AbortSignal, onCompacted?: () => void): Promise<string> {
 		signal?.throwIfAborted();
 		if (this.attempt) throw unknown();
 		const nonce = randomUUID();
 		let complete!: () => void;
 		const done = new Promise<void>(resolve => { complete = resolve; });
-		const op: CompactAttempt = { nonce, client, complete, acknowledged: false };
+		const op: CompactAttempt = { nonce, client, complete, acknowledged: false, localWait: new AbortController(), onCompacted };
 		this.attempt = op;
 		const acknowledge = () => {
 			op.acknowledged = true;
@@ -76,7 +93,7 @@ export class WorkerCompaction {
 			this.finish(op, { kind: "rejected", error }, `err:${sanitizeControlText(detail, 216)}`);
 		};
 		const timeout = AbortSignal.timeout(COMPACT_TIMEOUT_MS);
-		const waitSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+		const waitSignal = AbortSignal.any([op.localWait.signal, timeout, ...(signal ? [signal] : [])]);
 		// Cancellation releases the local RPC waiter (and its stdout reference),
 		// not the attempt. The transport still routes correlated late replies.
 		const prompt = client.prompt(

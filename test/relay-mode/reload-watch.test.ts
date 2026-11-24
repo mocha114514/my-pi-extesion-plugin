@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { ReloadWatch } from "../../mpep/relay-mode/reload-watch.ts";
-import { claimForeground, getSharedLifecycle, releaseForeground, suspendForeground } from "../../mpep/relay-mode/foreground-lifecycle.ts";
+import { claimForeground, forgetForegroundArchive, getSharedLifecycle, releaseForeground, suspendForeground } from "../../mpep/relay-mode/foreground-lifecycle.ts";
 import { buildWorkerSessionKey } from "../../mpep/relay-mode/paths.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
@@ -63,6 +63,7 @@ test("parked activation requires the same session and storage key, not just a re
 	const claim = (context = ctx) => {
 		const owner = claimForeground(context, Symbol(), true)!;
 		releaseForeground(owner);
+		getSharedLifecycle().managerTokens.delete(context.sessionManager);
 		return owner.activation;
 	};
 	try {
@@ -103,7 +104,9 @@ test("an unconfirmed factory expires and a different TUI can claim the abandoned
 		replacement = claimForeground(incoming, Symbol(), false);
 		assert.ok(replacement, "abandonment must release the obsolete SessionManager identity");
 	} finally {
-		if (replacement) releaseForeground(replacement);
-		else releaseForeground(old);
+		if (replacement) {
+			releaseForeground(replacement);
+			forgetForegroundArchive(replacement);
+		} else releaseForeground(old);
 	}
 });

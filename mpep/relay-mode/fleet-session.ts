@@ -1,10 +1,33 @@
+import { createHash, randomUUID } from "node:crypto";
 import { RelayRoster } from "./roster.ts";
 import { RelayRosterStore } from "./roster-store.ts";
-import { RelayUnreadEvents } from "./unread-events.ts";
+import { RelayUnreadEvents, type RelayUnreadEvent, type RelayUnreadPageOptions } from "./unread-events.ts";
 import type { RelayWorkerHooks, RelayWorkerManager } from "./worker/index.ts";
 
 const RELOADING = "Relay roster is reloading; retry once the session is ready.";
 type RestoreFailures = Awaited<ReturnType<RelayRoster["restoreDegraded"]>>;
+const MANAGER_UNREAD_HOOK = Symbol.for("mpep.relay-mode.unread-hook.v2");
+const RUN_COMPLETION_HOOK = Symbol.for("mpep.relay-mode.run-completion-hook.v1");
+const LEGACY_NOTICE_BATCHES = Symbol.for("mpep.relay-mode.legacy-notice-batches.v2");
+const UNREAD_RETRY_MS = 250;
+
+type LegacyBatch = { id: string; createdAt: number };
+const globals = globalThis as typeof globalThis & { [LEGACY_NOTICE_BATCHES]?: WeakMap<readonly string[], LegacyBatch> };
+const legacyBatches = globals[LEGACY_NOTICE_BATCHES] ??= new WeakMap();
+
+export interface RelayLegacyNoticeImportEntry {
+	index: number;
+	sourceWorkerId?: string;
+	workerId?: string;
+	eventId?: string;
+	status: "committed" | "pending" | "unmapped" | "ignored";
+}
+
+export interface RelayLegacyNoticeImportResult {
+	/** Reuse this ID if the same ordered handoff is copied to a new array. */
+	batchId: string;
+	entries: RelayLegacyNoticeImportEntry[];
+}
 
 interface FleetBinding {
 	make(id: string, hooks: RelayWorkerHooks): RelayWorkerManager;
@@ -22,7 +45,12 @@ export class FleetSession {
 	private bindingCommitted = false;
 	private readonly notices: string[] = [];
 	private unreadEvents?: RelayUnreadEvents;
-	private launchCwd: string;
+	private pendingUnread?: Map<string, RelayUnreadEvent>;
+	private unreadRetry?: ReturnType<typeof setTimeout>;
+	private unreadRetryDelay?: number;
+	private unreadFailure?: string;
+	private forwardingUnread?: { manager: RelayWorkerManager; message: string };
+	private unreadTakeover?: true;
 	private retired = false;
 	private resumeRestore?: () => void;
 	private missedBindings?: Set<string>;
@@ -38,7 +66,9 @@ export class FleetSession {
 		options: Parameters<typeof RelayRosterStore.open>[2], binding: FleetBinding): FleetSession {
 		const store = RelayRosterStore.open(key, launchCwd, options);
 		try {
-			return new FleetSession(key, ephemeral, launchCwd, store, binding);
+			const fleet = new FleetSession(key, ephemeral, store, binding);
+			fleet.tryFlushUnread();
+			return fleet;
 		} catch (error) {
 			store.close();
 			throw error;
@@ -47,36 +77,30 @@ export class FleetSession {
 
 	/** Preserve the live objects: running RPC callbacks and queued mutations
 	 * close over their identities. Never replace the worker or store prototypes. */
-	static adopt(fleet: FleetSession, launchCwd: string): FleetSession {
-		if (typeof fleet.listUnread === "function") return fleet;
+	static adopt(fleet: FleetSession, _launchCwd?: string): FleetSession {
+		// A v1 fleet already tried to persist these display strings. A string alone
+		// cannot prove a failed save vs. a previously acknowledged event.
+		const importBuffer = !fleet.unreadTakeover && typeof fleet.listUnread !== "function";
 		if (typeof fleet.restore !== "function") fleet.detach(); // Cancel the original abandonment timer.
-		Object.setPrototypeOf(fleet, FleetSession.prototype);
-		fleet.launchCwd = launchCwd;
-		// A predecessor can already have restore() while its managers still speak
-		// the old tree protocol. Keep their objects, but upgrade roster admission.
-		RelayRoster.adopt(fleet.roster, id => fleet.createManager(id));
-		fleet.importLegacyNotices(fleet.notices);
-		for (const manager of fleet.roster.managers()) {
-			const { workerId } = manager;
-			// After importing the old buffer, record new notifications at the source,
-			// not when the foreground replays or batches them.
-			const { hooks } = manager as unknown as { hooks?: RelayWorkerHooks };
-			if (!hooks) continue;
-			const wake = hooks.onWakeup;
-			hooks.onWakeup = message => {
-				if (fleet.recordUnread(workerId, manager, message)) wake.call(hooks, message);
-			};
+		if (Object.getPrototypeOf(fleet) !== FleetSession.prototype) {
+			Object.setPrototypeOf(fleet, FleetSession.prototype);
+			// Discard only the v1 handle, never an already-bound physical archive.
+			if (!fleet.unreadTakeover) fleet.unreadEvents = undefined;
 		}
+		fleet.reconcileManagers();
+		if (importBuffer) fleet.importLegacyNotices(fleet.notices);
+		fleet.unreadTakeover = true;
+		fleet.tryFlushUnread();
 		return fleet;
 	}
 
-	private constructor(key: string, ephemeral: boolean, launchCwd: string, store: RelayRosterStore, binding: FleetBinding) {
+	private constructor(key: string, ephemeral: boolean, store: RelayRosterStore, binding: FleetBinding) {
 		this.key = key;
 		this.ephemeral = ephemeral;
-		this.launchCwd = launchCwd;
+		this.unreadTakeover = true;
 		this.store = store;
 		this.stageBinding(binding);
-		this.roster = new RelayRoster(store, id => this.createManager(id), () => this.binding?.changed());
+		this.roster = new RelayRoster(store, id => this.createManager(id), () => this.binding?.changed(), true);
 	}
 
 	private createManager(id: string): RelayWorkerManager {
@@ -84,63 +108,167 @@ export class FleetSession {
 			this.missedBindings?.add(id);
 			throw new Error(RELOADING);
 		}
+		const wake = (message: string) => {
+			if (this.recordUnread(id, manager, message)) this.deliverWorkerWake(id, manager, message);
+		};
+		Object.defineProperty(wake, MANAGER_UNREAD_HOOK, { value: true });
 		const manager = this.binding.make(id, {
-			onWakeup: (message) => {
-				if (!this.recordUnread(id, manager, message)) return;
-				const tagged = `[Relay ${id}] ${message}`;
-				if (this.binding) this.binding.wake(tagged);
-				else this.notices.push(tagged);
-			},
+			onWakeup: wake,
+			onRunCompletion: this.runCompletionHook(id, () => manager),
 			onStateChange: () => this.binding?.changed(),
 		});
 		return manager;
 	}
 
+	private deliverWorkerWake(id: string, manager: RelayWorkerManager, message: string): void {
+		if (this.retired || !this.roster.owns(id, manager)) return;
+		const tagged = `[Relay ${id}] ${message}`;
+		if (this.binding) this.binding.wake(tagged);
+		else this.notices.push(tagged);
+	}
+
+	private runCompletionHook(id: string, getManager: () => RelayWorkerManager): NonNullable<RelayWorkerHooks["onRunCompletion"]> {
+		const settle = (message: string) => {
+			const manager = getManager();
+			if (this.retired || !this.roster.owns(id, manager)) return;
+			this.saveWorkerUnread(id, message);
+			// The idle probe can finish after a reload or another run. Deliver to the
+			// current binding (or buffer), without calling the combined wakeup hook.
+			let delivered = false;
+			return () => {
+				if (delivered) return;
+				delivered = true;
+				this.deliverWorkerWake(id, manager, message);
+			};
+		};
+		Object.defineProperty(settle, RUN_COMPLETION_HOOK, { value: true });
+		return settle;
+	}
+
+	private reconcileManagers(): void {
+		RelayRoster.adopt(this.roster, id => this.createManager(id));
+		for (const manager of this.roster.managers()) {
+			const { workerId } = manager;
+			const { hooks } = manager as unknown as { hooks?: RelayWorkerHooks };
+			if (!hooks) continue;
+			// A retained manager can already have the combined hook from an older
+			// fleet. Check the split hook independently; legacy managers just ignore it.
+			if (!hooks.onRunCompletion || !Object.hasOwn(hooks.onRunCompletion, RUN_COMPLETION_HOOK)) {
+				hooks.onRunCompletion = this.runCompletionHook(workerId, () => manager);
+			}
+			const wake = hooks.onWakeup;
+			if (!wake || Object.hasOwn(wake, MANAGER_UNREAD_HOOK)) continue;
+			const wrapped = (message: string) => {
+				if (!this.recordUnread(workerId, manager, message)) return;
+				const enclosing = this.forwardingUnread;
+				this.forwardingUnread = { manager, message };
+				try { wake.call(hooks, message); }
+				finally { this.forwardingUnread = enclosing; }
+			};
+			Object.defineProperty(wrapped, MANAGER_UNREAD_HOOK, { value: true });
+			hooks.onWakeup = wrapped;
+		}
+	}
+
 	private unreadStorage(): RelayUnreadEvents {
-		this.store.assertOpen();
-		return this.unreadEvents ??= RelayUnreadEvents.open(this.key, this.launchCwd);
+		return this.unreadEvents ??= RelayUnreadEvents.open(this.store);
 	}
 
 	private recordUnread(id: string, manager: RelayWorkerManager, message: string): boolean {
 		if (this.retired || !this.roster.owns(id, manager)) return false;
-		this.saveUnread(id, message);
+		// V1 hooks also call recordUnread dynamically. Forward their delivery,
+		// but don't record the same invocation twice (equal separate events stay distinct).
+		if (this.forwardingUnread?.manager === manager && this.forwardingUnread.message === message) return true;
+		this.saveWorkerUnread(id, message);
 		return true;
 	}
 
-	/** Import only a known legacy buffer; keep the original notices for replay. */
-	importLegacyNotices(notices: readonly string[]): void {
-		if (!notices.length) return;
-		const ids = new Set(this.roster.rows().map(({ workerId }) => workerId));
-		for (const notice of notices) {
-			// Only the outer fleet tag determines the source. Payloads can contain
-			// further worker tags and newlines, neither of which starts a new event.
-			const match = /^\[Relay (w[1-9]\d*)\] ([\s\S]*)$/.exec(notice);
-			if (match && ids.has(match[1])) this.saveUnread(match[1], match[2]);
-		}
+	private saveWorkerUnread(id: string, message: string): void {
+		this.enqueueUnread({ id: randomUUID(), workerId: id, message, createdAt: Date.now() });
+		this.tryFlushUnread();
 	}
 
-	private saveUnread(id: string, message: string): void {
+	private enqueueUnread(event: RelayUnreadEvent): void {
+		const pending = this.pendingUnread ??= new Map();
+		if (!pending.has(event.id)) pending.set(event.id, event);
+	}
+
+	/** Import a proved same-key legacy buffer; keep its original strings for replay. */
+	importLegacyNotices(notices: readonly string[]): RelayLegacyNoticeImportResult {
+		return this.importLegacyNoticesFrom(this.key, notices);
+	}
+
+	/** The store receipt, never a same-numbered destination slot, proves cross-key ownership. */
+	importLegacyNoticesFrom(sourceKey: string, notices: readonly string[], batchId?: string): RelayLegacyNoticeImportResult {
+		let batch = legacyBatches.get(notices);
+		if (!batch || (batchId !== undefined && batchId !== batch.id)) {
+			batch = { id: batchId ?? randomUUID(), createdAt: Date.now() };
+			legacyBatches.set(notices, batch);
+		}
+		const known = new Set(this.store.ids());
+		const entries = notices.map((notice, index): RelayLegacyNoticeImportEntry => {
+			// Only the outer fleet tag identifies the source; message text is never deduplicated.
+			const match = /^\[Relay (w[1-9]\d*)\] ([\s\S]*)$/.exec(notice);
+			if (!match) return { index, status: "ignored" };
+			const sourceWorkerId = match[1];
+			// Retained predecessor stores do not expose an import proof API.
+			const workerId = sourceKey === this.key ? sourceWorkerId : this.store.importedWorkerId?.(sourceKey, sourceWorkerId);
+			if (!workerId || !known.has(workerId)) return { index, sourceWorkerId, status: "unmapped" };
+			const eventId = "legacy-" + createHash("sha256").update(JSON.stringify([sourceKey, batch.id, index, sourceWorkerId])).digest("hex");
+			this.enqueueUnread({ id: eventId, workerId, message: match[2], createdAt: batch.createdAt });
+			return { index, sourceWorkerId, workerId, eventId, status: "pending" };
+		});
+		if (entries.some(entry => entry.status === "pending") && this.tryFlushUnread()) {
+			for (const entry of entries) if (entry.status === "pending") entry.status = "committed";
+		}
+		return { batchId: batch.id, entries };
+	}
+
+	private tryFlushUnread(): boolean {
+		if (this.unreadRetry) clearTimeout(this.unreadRetry);
+		this.unreadRetry = undefined;
 		try {
-			this.unreadStorage().record(id, message);
+			const queued = [...(this.pendingUnread?.values() ?? [])];
+			this.unreadStorage().persist(queued);
+			for (const event of queued) this.pendingUnread?.delete(event.id);
+			this.unreadRetryDelay = undefined;
+			this.unreadFailure = undefined;
+			return true;
 		} catch (error) {
-			const detail = `Failed to save an unread relay event for ${id}: ${error instanceof Error ? error.message : String(error)}`;
-			// There may be no live TUI binding during reload. Reporting failures
-			// must not block the original notification even if the UI is gone.
-			if (this.binding?.reportUnreadError) {
-				try { this.binding.reportUnreadError(detail); return; }
-				catch { /* Fall back to a process warning. */ }
+			const detail = `Failed to save unread relay events: ${error instanceof Error ? error.message : String(error)}`;
+			if (!this.retired) {
+				const delay = this.unreadRetryDelay ?? UNREAD_RETRY_MS;
+				this.unreadRetryDelay = Math.min(delay * 2, 4_000);
+				this.unreadRetry = setTimeout(() => this.tryFlushUnread(), delay);
+				this.unreadRetry.unref?.();
 			}
-			try { process.emitWarning(detail); } catch { /* Keep the original wakeup. */ }
+			if (detail !== this.unreadFailure) {
+				this.unreadFailure = detail;
+				// Reporting must not block the original wakeup, even if there is no live UI.
+				try {
+					if (this.binding?.reportUnreadError) this.binding.reportUnreadError(detail);
+					else process.emitWarning(detail);
+				} catch { /* Keep the queued event and the original wakeup. */ }
+			}
+			return false;
 		}
 	}
 
 	listUnread(id: string) {
 		this.roster.row(id); // Includes archived slots, not only resident managers.
+		this.tryFlushUnread();
 		return this.unreadStorage().list(id);
+	}
+
+	listUnreadPage(id: string, options?: RelayUnreadPageOptions) {
+		this.roster.row(id);
+		this.tryFlushUnread();
+		return this.unreadStorage().listUnreadPage(id, options);
 	}
 
 	consumeUnread(id: string, ids: readonly string[]): void {
 		this.roster.row(id);
+		this.tryFlushUnread();
 		this.unreadStorage().consume(id, ids);
 	}
 
@@ -210,8 +338,10 @@ export class FleetSession {
 	}
 
 	bind(binding: FleetBinding): void {
+		this.reconcileManagers();
 		for (const manager of this.roster.managers()) binding.refresh?.(manager);
 		this.stageBinding(binding);
+		this.tryFlushUnread();
 		this.resumeRestore?.();
 		this.resumeRestore = undefined;
 		binding.changed();
@@ -223,7 +353,9 @@ export class FleetSession {
 	}
 
 	retire(): RelayWorkerManager[] {
+		if (this.retired) return this.roster.managers();
 		this.retired = true;
+		this.tryFlushUnread();
 		this.detach();
 		this.notices.length = 0;
 		this.roster.retire();
@@ -242,6 +374,7 @@ export class FleetSession {
 				if (released || retry || !managers.every(manager => manager.isCleanupCompleted())) return;
 				let closed = false;
 				try {
+					if (this.pendingUnread?.size) this.tryFlushUnread();
 					const result = this.store.close();
 					if (typeof result === "boolean") closed = result;
 					else {

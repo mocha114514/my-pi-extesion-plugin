@@ -8,6 +8,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
+// Resident launchers from 3608556 and b31dc5f both resolve this filename.
+// Keep their wire protocols separate; current launchers use the V2 source.
 public static class MpepRelayJob {
     [StructLayout(LayoutKind.Sequential)] struct Startup {
         public int Size;
@@ -87,7 +89,7 @@ public static class MpepRelayJob {
         return handle;
     }
 
-    static ProcessInfo Launch(IntPtr job, string app, string line) {
+    static void Launch(IntPtr job, string app, string line, ref ProcessInfo writer) {
         var startup = new Startup {
             Size = Marshal.SizeOf(typeof(Startup)), Flags = 0x100, // STARTF_USESTDHANDLES
             Stdin = StdHandle(-10), Stdout = StdHandle(-11), Stderr = StdHandle(-12)
@@ -112,10 +114,8 @@ public static class MpepRelayJob {
                     Check(UpdateProcThreadAttribute(list, 0, new IntPtr(0x20002), IntPtr.Add(values, IntPtr.Size),
                         new IntPtr(3 * IntPtr.Size), IntPtr.Zero, IntPtr.Zero)); // HANDLE_LIST
                     startup.Attributes = list;
-                    ProcessInfo writer;
                     Check(CreateProcess(app, new StringBuilder(line), IntPtr.Zero, IntPtr.Zero, true,
                         ExtendedStartup | CreateNoWindow | CreateSuspended, IntPtr.Zero, IntPtr.Zero, ref startup, out writer));
-                    return writer;
                 } finally { DeleteProcThreadAttributeList(list); }
             } finally { Marshal.FreeHGlobal(values); }
         } finally { Marshal.FreeHGlobal(list); }
@@ -127,7 +127,7 @@ public static class MpepRelayJob {
         return data.Active;
     }
 
-    static string Members(IntPtr job) {
+    static string Members(IntPtr job, bool legacy) {
         // JOBOBJECT_BASIC_PROCESS_ID_LIST: two DWORDs followed by ULONG_PTR IDs.
         // ERROR_MORE_DATA can occur when the Job grows after the accounting query.
         uint capacity = Math.Max(16u, Active(job));
@@ -142,6 +142,11 @@ public static class MpepRelayJob {
                     var pids = new string[listed];
                     for (int i = 0; i < listed; i++) {
                         int pid = checked((int)Marshal.ReadIntPtr(buffer, 8 + i * IntPtr.Size).ToInt64());
+                        if (legacy) {
+                            // The five-argument caller only understands bare PIDs.
+                            pids[i] = pid.ToString(CultureInfo.InvariantCulture);
+                            continue;
+                        }
                         var process = OpenProcess(0x101000, false, pid); // SYNCHRONIZE | QUERY_LIMITED_INFORMATION
                         Check(process != IntPtr.Zero);
                         try {
@@ -163,7 +168,7 @@ public static class MpepRelayJob {
         throw new InvalidOperationException("Relay Job member list exceeded the query limit");
     }
 
-    static void ReplyMembers(IntPtr job, uint writerPid, string dir) {
+    static void ReplyMembers(IntPtr job, uint writerPid, string dir, bool legacy) {
         try {
             var pending = Path.Combine(dir, "members-response.tmp");
             var published = Path.Combine(dir, "members-response");
@@ -176,7 +181,7 @@ public static class MpepRelayJob {
                 Guid nonce;
                 if (parts.Length != 2 || !Guid.TryParseExact(parts[0], "D", out nonce) ||
                     parts[1] != writerPid.ToString(CultureInfo.InvariantCulture)) return;
-                File.WriteAllText(pending, parts[0] + ":" + Members(job) + "\n");
+                File.WriteAllText(pending, parts[0] + ":" + Members(job, legacy) + "\n");
             }
             // Retry publication on the next poll if the worker was reading
             // the previous response and Windows would not let us replace it.
@@ -188,9 +193,13 @@ public static class MpepRelayJob {
         catch (InvalidOperationException) { /* An incomplete list is not a release proof. */ }
     }
 
-    static void Drain(IntPtr job, IntPtr writer) {
+    static void Drain(IntPtr job, IntPtr writer, bool membershipVerified) {
         const int timeout = 3000;
         var elapsed = Stopwatch.StartNew();
+        // If membership could not be verified, the writer is still suspended.
+        // Terminate it by its exact handle rather than relying on Job accounting.
+        if (writer != IntPtr.Zero && !membershipVerified && !Exited(writer))
+            Check(TerminateProcess(writer, 1) || Exited(writer));
         if (Active(job) != 0) {
             Check(TerminateJobObject(job, 1));
             while (Active(job) != 0) {
@@ -208,51 +217,42 @@ public static class MpepRelayJob {
         }
     }
 
-    static uint? Supervise(IntPtr job, IntPtr owner, string dir, string app, string line) {
+    static uint? Supervise(IntPtr job, IntPtr owner, string dir, string app, string line,
+        bool legacy, ref ProcessInfo writer, ref bool membershipVerified) {
         string stop = Path.Combine(dir, "stop"), go = Path.Combine(dir, "go");
-        if (Exited(owner) || File.Exists(stop)) {
-            Drain(job, IntPtr.Zero);
-            return null;
-        }
-        var writer = Launch(job, app, line);
-        try {
-            bool member;
-            if (!IsProcessInJob(writer.Process, job, out member) || !member) {
-                // Do not resume an unverified process. The retained handle is
-                // safe even if the process died during registration.
-                Check(TerminateProcess(writer.Process, 1) || Exited(writer.Process));
-                Check(WaitForSingleObject(writer.Process, 0xffffffff) == Signaled);
-                throw new InvalidOperationException("Relay writer job assignment was not verified");
-            }
-            var pending = Path.Combine(dir, "pid.tmp");
-            File.WriteAllText(pending, writer.Pid.ToString(CultureInfo.InvariantCulture));
-            File.Move(pending, Path.Combine(dir, "pid"));
+        if (Exited(owner) || File.Exists(stop)) return null;
 
-            var handles = new[] { writer.Process, owner };
-            bool authorized = false;
-            for (;;) {
-                uint result = WaitForMultipleObjects(2, handles, false, 25);
-                if (result == Signaled) {
-                    if (!authorized) return null;
-                    uint exitCode;
-                    Check(GetExitCodeProcess(writer.Process, out exitCode));
-                    return exitCode;
-                }
-                // A cancellation or forced Job termination isn't a natural writer exit.
-                if (result == 1 || File.Exists(stop)) return null;
-                Check(result == Timeout);
-                if (!authorized && File.Exists(go)) {
-                    Check(ResumeThread(writer.Thread) == 1);
-                    authorized = true;
-                }
-                if (authorized) ReplyMembers(job, writer.Pid, dir);
+        // The old caller treats absence of this marker after helper exit as
+        // evidence that no writer could have been created.
+        if (legacy) File.WriteAllBytes(Path.Combine(dir, "creating"), new byte[0]);
+        Launch(job, app, line, ref writer);
+        bool member;
+        if (!IsProcessInJob(writer.Process, job, out member) || !member)
+            throw new InvalidOperationException("Relay writer job assignment was not verified");
+        membershipVerified = true;
+
+        var pending = Path.Combine(dir, "pid.tmp");
+        File.WriteAllText(pending, writer.Pid.ToString(CultureInfo.InvariantCulture));
+        File.Move(pending, Path.Combine(dir, "pid"));
+
+        var handles = new[] { writer.Process, owner };
+        bool authorized = false;
+        for (;;) {
+            uint result = WaitForMultipleObjects(2, handles, false, 25);
+            if (result == Signaled) {
+                if (!authorized) return null;
+                uint exitCode;
+                Check(GetExitCodeProcess(writer.Process, out exitCode));
+                return exitCode;
             }
-        } finally {
-            try { Drain(job, writer.Process); }
-            finally {
-                CloseHandle(writer.Thread);
-                CloseHandle(writer.Process);
+            // A cancellation or forced Job termination isn't a natural writer exit.
+            if (result == 1 || File.Exists(stop)) return null;
+            Check(result == Timeout);
+            if (!authorized && File.Exists(go)) {
+                Check(ResumeThread(writer.Thread) == 1);
+                authorized = true;
             }
+            if (authorized) ReplyMembers(job, writer.Pid, dir, legacy);
         }
     }
 
@@ -286,12 +286,25 @@ public static class MpepRelayJob {
             }
         } catch (IOException) { /* Diagnostics must not suppress native drain. */ }
         catch (UnauthorizedAccessException) { /* Diagnostics must not suppress native drain. */ }
-        try { Console.Error.WriteLine("Windows relay writer exited with code {0}.", text); }
+        Report("Windows relay writer exited with code {0}.", text);
+    }
+
+    static void Report(string format, object details) {
+        try { Console.Error.WriteLine(format, details); }
         catch (IOException) { /* The owner may have closed stderr. */ }
+    }
+
+    public static int Run(int ownerPid, long ownerStart, string dir, string app, string line) {
+        return RunCore(ownerPid, ownerStart, dir, app, line, true, 0, 0, null);
     }
 
     public static int Run(int ownerPid, long ownerStart, string dir, string app, string line,
         int drainCode, int cleanDrainCode, string exitKey) {
+        return RunCore(ownerPid, ownerStart, dir, app, line, false, drainCode, cleanDrainCode, exitKey);
+    }
+
+    static int RunCore(int ownerPid, long ownerStart, string dir, string app, string line,
+        bool legacy, int drainCode, int cleanDrainCode, string exitKey) {
         var owner = OpenProcess(0x101000, false, ownerPid); // SYNCHRONIZE | QUERY_LIMITED_INFORMATION
         Check(owner != IntPtr.Zero);
         bool sameOwner = false;
@@ -307,9 +320,33 @@ public static class MpepRelayJob {
                 // also kills descendants if this supervisor is terminated.
                 var limits = new ExtendedLimit { Basic = new BasicLimit { Flags = 0x2000 } };
                 Check(SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf(typeof(ExtendedLimit))));
-                uint? writerExit = Supervise(job, owner, dir, app, line);
-                // Both native receipts require completed Job accounting. Only
-                // a zero from the retained, authorized writer handle is clean.
+                var writer = new ProcessInfo();
+                bool membershipVerified = false;
+                uint? writerExit = null;
+                Exception failure = null;
+                try {
+                    writerExit = Supervise(job, owner, dir, app, line, legacy, ref writer, ref membershipVerified);
+                } catch (Exception error) {
+                    failure = error;
+                } finally {
+                    // A startup error may precede CreateProcess or leave a
+                    // suspended writer. Prove drain either way, but let any
+                    // failure of the proof itself escape without a receipt.
+                    try { Drain(job, writer.Process, membershipVerified); }
+                    finally {
+                        if (writer.Thread != IntPtr.Zero) CloseHandle(writer.Thread);
+                        if (writer.Process != IntPtr.Zero) CloseHandle(writer.Process);
+                    }
+                }
+                if (failure != null) Report("Windows relay supervision failed: {0}", failure);
+                if (legacy) {
+                    // 3608556 may block Node while polling this file. Never
+                    // publish it for the authenticated eight-argument route.
+                    File.WriteAllBytes(Path.Combine(dir, "drained"), new byte[0]);
+                    return writerExit.HasValue ? unchecked((int)writerExit.Value) : 1;
+                }
+                // Drain alone is never a clean writer exit. The zero must
+                // come from the retained handle after authorization.
                 if (writerExit == 0) return cleanDrainCode;
                 if (writerExit.HasValue) RecordWriterExit(dir, writerExit.Value, exitKey);
                 return drainCode;
@@ -317,8 +354,8 @@ public static class MpepRelayJob {
         } finally {
             try {
                 if (sameOwner && Exited(owner)) {
-                    foreach (var name in new[] { "pid.tmp", "pid", "go", "stop", "writer-exit",
-                        "members-request", "members-response.tmp", "members-response" })
+                    foreach (var name in new[] { "creating", "pid.tmp", "pid", "go", "stop", "drained",
+                        "writer-exit", "members-request", "members-response.tmp", "members-response" })
                         File.Delete(Path.Combine(dir, name));
                     Directory.Delete(dir);
                 }

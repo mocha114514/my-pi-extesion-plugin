@@ -374,7 +374,7 @@ test("Windows last Job handle close kills the writer without authenticating a fo
 });
 
 test("release checks managed members and ordinary direct children, exempting only owned MCP transports", {
-	...options, skip: !windows && process.platform !== "linux",
+	...options, skip: !windows && process.platform !== "linux" && process.platform !== "darwin",
 }, async t => {
 	const f = fixture(t);
 	const client = await rawWriter(f);

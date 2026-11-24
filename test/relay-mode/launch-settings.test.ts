@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { setRelayPiEntryForTest } from "../../mpep/relay-mode/rpc-client.ts";
+import { getPiInvocation, setRelayPiEntryForTest } from "../../mpep/relay-mode/rpc-client.ts";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,6 +26,7 @@ const catalog = [
 	{ provider: "example", id: "nested/vendor/first:high" },
 ];
 const key = "synthetic-bound-key";
+const piCli = getPiInvocation([]).args.at(-1)!;
 
 function foregroundRegistry() {
 	const runtime = new Map([["example/nested", key], ["other", "different-synthetic-key"]]);
@@ -71,7 +72,7 @@ test("structured slot identity survives persistence independently of display tex
 	});
 });
 
-test("raw thinking suffixes stay on the model spec; an exact literal retains slot thinking", async () => {
+test("raw thinking suffixes stay on the model spec even for literals in the foreground catalog", async () => {
 	const resolve = (model: string, thinking?: string) => selectWorkerLaunchSettings({ model, thinking }, defaults, catalog);
 	assert.deepEqual(resolve("other/nested/second:high").target, { kind: "raw", model: "other/nested/second:high" });
 	const suffixed = await planLaunch({ config: { ...config, model: "other/nested/second:high" } });
@@ -82,7 +83,7 @@ test("raw thinking suffixes stay on the model spec; an exact literal retains slo
 	assert.equal(value(explicit.args, "--model"), "other/nested/second:high");
 	assert.equal(value(explicit.args, "--thinking"), "off");
 	const literal = resolve("example/nested/vendor/first:high");
-	assert.equal(literal.thinkingArg, "low");
+	assert.equal(literal.thinkingArg, undefined);
 	assert.equal(literal.catalogMatch, undefined);
 	const custom = resolve("unlisted/custom-model:medium");
 	assert.deepEqual(custom.target, { kind: "raw", model: "unlisted/custom-model:medium" });
@@ -90,30 +91,41 @@ test("raw thinking suffixes stay on the model spec; an exact literal retains slo
 	assert.equal(resolve("unlisted/custom-model:unrecognized").thinkingArg, "low");
 });
 
-test("inline key forwarding needs both an exact worker target and the matching runtime credential", async () => {
+test("verified Pi CLI flags remain usable but never forward generic inline authentication", async () => {
 	const previous = process.argv;
 	const { registry } = foregroundRegistry();
 	try {
 		assert.equal(await verifyForegroundApiKey(registry, "example/nested", key), true);
-		assert.equal(await verifyForegroundApiKey(registry, "other", key), false);
-		assert.equal(await verifyForegroundApiKey(registry, "example", key), false);
-		process.argv = [process.execPath, "test", "--api-key", key, "--provider", "example/nested", "--models", "not forwarded"];
-		const unverified = launchArgs("example/nested", "vendor/first:high");
-		assert.deepEqual(unverified.apiKeyCandidate, { provider: "example/nested", apiKey: key });
-		assert.equal(unverified.args.includes(key), false);
-		const bound = await planLaunch({ verifyApiKeyForProvider: (provider, candidate) => verifyForegroundApiKey(registry, provider, candidate) });
-		assert.equal(value(bound.args, "--provider"), "example/nested");
-		assert.equal(value(bound.args, "--model"), "example/nested/vendor/first:high");
-		assert.equal(value(bound.args, "--api-key"), key);
-		assert.equal(bound.args.includes("--models"), false);
-		const wrong = launchArgs("other", "nested/second");
-		assert.equal(wrong.apiKeyCandidate, undefined);
-		assert.equal(wrong.args.includes("--api-key"), false);
-		assert.equal(value(wrong.args, "--provider"), "other");
-		process.argv = [process.execPath, "test", `--api-key=${key}`, "--", "--api-key", key];
-		const unbound = launchArgs("example/nested", "vendor/first:high");
-		assert.equal(unbound.apiKeyCandidate, undefined);
-		assert.equal(unbound.args.some((arg) => arg.includes(key)), false);
+		process.argv = [process.execPath, piCli, "--api-key", key, "--provider", "example/nested",
+			"--models", "not forwarded", "--offline", "--no-tools", "--", "--approve"];
+		const launch = await planLaunch({ verifyApiKeyForProvider: async () => assert.fail("Foreground verification is not child proof") });
+		assert.equal(value(launch.args, "--provider"), "example/nested");
+		assert.equal(value(launch.args, "--model"), "example/nested/vendor/first:high");
+		assert.equal(launch.args.includes("--offline"), true);
+		assert.equal(launch.args.includes("--no-tools"), true);
+		assert.equal(launch.args.includes("--approve"), false);
+		assert.equal(launch.args.includes("--models"), false);
+		assert.equal(launch.args.includes("--api-key"), false);
+		assert.equal(launch.args.some((arg) => arg.includes(key)), false);
+		process.argv = [process.execPath, piCli, `--api-key=${key}`, "--api-key"];
+		assert.equal(launchArgs("example/nested", "vendor/first:high").args.some(arg => arg.startsWith("--api-key")), false);
+	} finally {
+		process.argv = previous;
+	}
+});
+
+test("SDK host flags cannot affect worker trust, tools, resource discovery, or credentials", async () => {
+	const previous = process.argv;
+	try {
+		process.argv = [process.execPath, fileURLToPath(import.meta.url), "--approve", "--no-extensions",
+			"--no-tools", "--extension", "unrelated-host-script.ts", "--no-mcp", "--host-secret", key, "--api-key", key];
+		const launch = await planLaunch({ projectTrusted: true });
+		assert.equal(launch.env.MPEP_RELAY_TRUSTED_CWD, process.cwd());
+		for (const flag of ["--approve", "--no-extensions", "--no-tools", "--no-mcp", "--host-secret", "--api-key", key]) {
+			assert.equal(launch.args.includes(flag), false, flag);
+		}
+		assert.equal(launch.args.some(arg => arg.endsWith("unrelated-host-script.ts")), false);
+		assert.ok(launch.args.some(arg => /relay-mode[\\/]index\.ts$/.test(arg)), "the worker's own extension remains enabled");
 	} finally {
 		process.argv = previous;
 	}
@@ -144,7 +156,7 @@ test("user or legacy raw references let child Pi resolve provider ambiguity with
 	const verifyApiKeyForProvider = async () => assert.fail("Raw references cannot bind an inline key");
 	const original = process.argv;
 	try {
-		process.argv = [process.execPath, "test", "--provider", "gateway", "--api-key", key];
+		process.argv = [process.execPath, piCli, "--provider", "gateway", "--api-key", key];
 		const configured = await planLaunch({ config: { ...config, model }, availableModels, verifyApiKeyForProvider });
 		const legacy = await planLaunch({
 			meta: { sessionId: "legacy", cwd: process.cwd(), createdAt: 0, updatedAt: 0, launchDefaults: { model } },
@@ -209,6 +221,27 @@ test("a gateway's literal ID never forces inherited thinking onto a raw model re
 	assert.equal(gatewayOnly.thinkingArg, undefined);
 });
 
+test("a short foreground provider's literal ID cannot override the longer child provider's raw thinking", async () => {
+	const { resolveCliModel } = await import(new URL(
+		"./core/model-resolver.js", import.meta.resolve("@earendil-works/pi-coding-agent"),
+	).href);
+	const model = "vendor/tenant/custom:high";
+	const short = { provider: "vendor", id: "tenant/custom:high" };
+	const longer = { provider: "vendor/tenant", id: "default-template" };
+	const modelRuntime = { getModels: () => [short, longer], hasConfiguredAuth: () => true };
+	const { args } = await planLaunch({ config: { ...config, model }, availableModels: [short] });
+	assert.equal(value(args, "--thinking"), undefined);
+	const direct = resolveCliModel({ cliModel: model, modelRuntime });
+	assert.equal(direct.error, undefined);
+	assert.deepEqual(resolveCliModel({
+		cliModel: value(args, "--model"), cliProvider: value(args, "--provider"), cliThinking: value(args, "--thinking"), modelRuntime,
+	}), direct);
+	if (direct.model?.provider === longer.provider) {
+		assert.equal(direct.model.id, "custom");
+		assert.equal(direct.thinkingLevel, "high");
+	}
+});
+
 // A real stdio fixture makes launch argv and the observed child model disagree on purpose.
 test("new slots sample current settings; retained and archived slots keep structured defaults across rebind", { timeout: 35_000 }, async (t) => {
 	const supported = process.platform === "win32"
@@ -224,7 +257,7 @@ test("new slots sample current settings; retained and archived slots keep struct
 		process.env.PI_CODING_AGENT_DIR = dir;
 		const fixtureEntry = fileURLToPath(new URL("./fixtures/rpc-launch.mjs", import.meta.url));
 		cleanups.push(setRelayPiEntryForTest(fixtureEntry));
-		process.argv = [process.execPath, fixtureEntry,
+		process.argv = [process.execPath, piCli,
 			"--api-key", key, "--models", "not-inherited"];
 		const { RelayWorkerManager } = await import("../../mpep/relay-mode/worker/manager.ts");
 		const { RelayRosterStore } = await import("../../mpep/relay-mode/roster-store.ts");
@@ -250,7 +283,7 @@ test("new slots sample current settings; retained and archived slots keep struct
 		const observed = (worker: { dir: string }) => JSON.parse(readFileSync(join(worker.dir, "observed-launch.json"), "utf8"));
 		const first = make(store.allocate());
 		await first.startReady();
-		const initial = { model: "example/nested/vendor/first:high", provider: "example/nested", thinking: "low", credential: "accepted", scoped: false };
+		const initial = { model: "example/nested/vendor/first:high", provider: "example/nested", thinking: "low", credential: "missing", scoped: false };
 		assert.deepEqual(observed(first), initial);
 		const meta = () => JSON.parse(readFileSync(join(first.dir, "meta.json"), "utf8"));
 		assert.deepEqual(meta().launchDefaults, { provider: "example/nested", modelId: "vendor/first:high", thinking: "low" });
@@ -267,7 +300,7 @@ test("new slots sample current settings; retained and archived slots keep struct
 		runtime.set("example/nested", "replaced-synthetic-key");
 		await first.control("restart");
 		assert.deepEqual(observed(first), { ...initial, credential: "missing" });
-		assert.equal(verified.at(-1), "rebound:example/nested");
+		assert.deepEqual(verified, [], "no foreground credential verifier should be consulted");
 		runtime.set("example/nested", key);
 		// Close the first manager without dropping its persistent archive. The
 		// launch-settings test does not depend on the idle release protocol.

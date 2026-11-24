@@ -17,6 +17,7 @@ interface WorkerLaunchInput {
 	sessionMatchesCwd: boolean;
 	projectTrusted?: boolean;
 	availableModels: readonly ModelDescriptor[];
+	// Retained for the manager/rebind API; a foreground check never grants worker auth.
 	verifyApiKeyForProvider?: (provider: string, apiKey: string) => Promise<boolean>;
 	workerStartupEnv: Record<string, string>;
 	checkCurrent(): void;
@@ -30,14 +31,6 @@ export async function planWorkerLaunch(input: WorkerLaunchInput) {
 		input.config, input.meta.launchDefaults ?? input.creationDefaults, input.availableModels,
 	);
 	const inherited = buildInheritedCliArgs(input.launchCwd, effectiveProjectTrusted, target);
-	if (inherited.apiKeyCandidate && input.verifyApiKeyForProvider) {
-		const candidate = inherited.apiKeyCandidate;
-		const ok = await input.verifyApiKeyForProvider(candidate.provider, candidate.apiKey).catch(() => false);
-		input.checkCurrent();
-		// Use exactly the candidate that was verified; don't resample process.argv
-		// across an asynchronous credential check or change the resolved provider.
-		if (ok) inherited.args.push("--api-key", candidate.apiKey);
-	}
 	const absSessionDir = path.resolve(input.launchCwd, input.dir);
 	const absExistingFile = path.resolve(input.launchCwd, input.existingFile);
 	const args = [

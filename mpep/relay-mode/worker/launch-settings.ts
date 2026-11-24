@@ -48,22 +48,6 @@ function exactModels(reference: string, catalog: readonly ModelDescriptor[]): Mo
 	return catalog.filter(({ provider, id }) => id.toLowerCase() === lower || `${provider}/${id}`.toLowerCase() === lower);
 }
 
-function canTreatAsLiteralModel(reference: string, exact: readonly ModelDescriptor[], catalog: readonly ModelDescriptor[]): boolean {
-	if (exact.length === 0) return false;
-	const lower = reference.toLowerCase();
-	const slash = lower.indexOf("/");
-	if (slash === -1) return true;
-
-	// A gateway's slash-bearing bare ID can lose to Pi's provider-first parse,
-	// even when the named provider is known only to the child. For qualified
-	// IDs, respect a known first-segment provider before considering longer ones.
-	const prefix = lower.slice(0, slash);
-	const hasInferredProvider = catalog.some(({ provider }) => provider.toLowerCase() === prefix);
-	return exact.some(({ provider, id }) =>
-		(!hasInferredProvider || provider.toLowerCase() === prefix) && `${provider}/${id}`.toLowerCase() === lower,
-	);
-}
-
 export function selectWorkerLaunchSettings(
 	config: Pick<RelayConfig, "model" | "thinking">,
 	defaults: LaunchDefaults,
@@ -80,8 +64,10 @@ export function selectWorkerLaunchSettings(
 		target = { kind: "raw", model: raw };
 		const exact = exactModels(raw, catalog);
 		const parsed = splitThinkingSuffix(raw);
-		if (parsed.suffix && !canTreatAsLiteralModel(raw, exact, catalog)) suffix = parsed.suffix;
-		const matches = suffix ? exactModels(parsed.base, catalog) : exact;
+		suffix = parsed.suffix;
+		// The child may know a longer provider prefix or a literal ID that is
+		// absent here. Use the catalog only for a best-effort description.
+		const matches = exact.length > 0 || !suffix ? exact : exactModels(parsed.base, catalog);
 		catalogMatch = matches.length === 1 ? matches[0] : undefined;
 	} else if (defaults.provider && defaults.modelId) {
 		target = {

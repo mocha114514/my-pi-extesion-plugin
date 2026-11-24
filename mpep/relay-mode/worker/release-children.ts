@@ -44,7 +44,7 @@ export function probePosixReleaseProcesses(
 	const live = [...rows.values()].filter(row => !row.zombie && row.pid !== writerPid && row.pid !== scannerPid);
 	const direct = live.filter(row => row.ppid === writerPid);
 	// Only a visibility-checked table may retire a detached transport group.
-	const groups = new Set(kind === "diagnostic" ? undefined : posixGroups?.(new Set([...rows.values()].map(row => row.pgid))));
+	const groups = new Set(kind === "diagnostic" ? undefined : posixGroups?.(rows));
 	for (const row of direct) if (row.pgid === row.pid && row.pgid !== pgid) groups.add(row.pgid);
 	const transportGroupWork = live.filter(row => groups.has(row.pgid) && row.pid !== row.pgid).map(row => row.pid);
 	return {

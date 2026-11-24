@@ -1,28 +1,12 @@
-import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { AgentSession, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { inspectPiRuntime } from "./pi-runtime.ts";
 import { installMcpOwnership, type McpChildOwnership } from "./release-mcp.ts";
 
 export interface ReleaseRuntime {
 	pendingNextTurn(ctx: ExtensionContext): boolean | undefined;
 	ownsMcpChild: McpChildOwnership;
-}
-
-// Resolve the executable actually running the worker, not a possibly different Pi
-// installation resolved by the extension loader. Never consult user settings here.
-function findPi(): { root: string; bundle: boolean } | undefined {
-	try {
-		if (!process.argv[1]) return;
-		const entry = fs.realpathSync(process.argv[1]);
-		let root = path.dirname(entry);
-		const bundle = path.basename(root) === "bundle";
-		if (bundle) root = path.dirname(root);
-		if (path.basename(root) !== "dist") return;
-		root = path.dirname(root);
-		const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-		if (pkg.name === "@earendil-works/pi-coding-agent" || pkg.name === "@mariozechner/pi-coding-agent") return { root, bundle };
-	} catch { /* An unsupported launcher has no quiescence proof. */ }
 }
 
 interface IdleProbe {
@@ -40,11 +24,8 @@ const observerKey = Symbol.for("mpep.relay.release.idle-observer.v1");
 const carrier = process as NodeJS.Process & { [observerKey]?: IdleObserver };
 const observer = carrier[observerKey] ??= { patched: new WeakSet<object>() };
 
-function installIdleProbe(root: string, bundle: boolean): void {
+function installIdleProbe(proto: object | undefined): void {
 	try {
-		const host = createRequire(path.join(root, "package.json"));
-		const api = bundle ? "./dist/bundle/index.js" : "./dist/index.js";
-		const proto = host(api).AgentSession?.prototype;
 		if (!proto || observer.patched.has(proto)) return;
 		const idle = Object.getOwnPropertyDescriptor(proto, "isIdle");
 		const getIdle = idle?.get;
@@ -68,8 +49,19 @@ function installIdleProbe(root: string, bundle: boolean): void {
 
 /** Called only in the relay worker. Probe the live Pi session even if another extension queued first. */
 export function workerReleaseRuntime(): ReleaseRuntime {
-	const host = findPi();
-	if (host) installIdleProbe(host.root, host.bundle);
+	// Pi's extension loader provides the actual SDK class in source and in the
+	// standalone binary. A foreign class cannot report a live context's queue.
+	installIdleProbe(AgentSession?.prototype);
+	const { activeCli, root } = inspectPiRuntime();
+	const dist = activeCli?.kind === "node-dist" || activeCli?.kind === "bun-dist";
+	if (dist && root && activeCli.bundle) {
+		// A native ESM extension can resolve the unbundled SDK of the same
+		// installation. Observe the proven bundle too, not an arbitrary argv path.
+		try {
+			const host = createRequire(activeCli.file);
+			installIdleProbe(host("./index.js").AgentSession?.prototype);
+		} catch { /* The live context must still witness the actual queue. */ }
+	}
 	return {
 		pendingNextTurn(ctx) {
 			const probe: IdleProbe = { manager: ctx.sessionManager };
@@ -77,10 +69,14 @@ export function workerReleaseRuntime(): ReleaseRuntime {
 			observer.probe = probe;
 			try {
 				return ctx.isIdle() ? probe.pending : undefined;
+			} catch {
+				return undefined;
 			} finally {
 				observer.probe = prior;
 			}
 		},
-		ownsMcpChild: host ? installMcpOwnership(host.root, host.bundle) : () => false,
+		// The queue and MCP ownership have independent proof requirements. No
+		// source/standalone path evidence means no MCP exemptions there.
+		ownsMcpChild: dist && root ? installMcpOwnership(root, activeCli.bundle) : () => false,
 	};
 }

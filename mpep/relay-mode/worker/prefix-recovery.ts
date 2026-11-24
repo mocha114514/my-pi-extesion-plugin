@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { copyBytes, fsyncDirectoryBestEffort } from "../storage-fs.ts";
+import { copyBytes, fsyncDirectoryBestEffort, sameFsIdentity } from "../storage-fs.ts";
 
 const RECORD = "intent.json";
 const STAGED_PREFIX = "prefix";
@@ -130,6 +130,35 @@ export function linkedPrefixSource(dir: string, id: string, files: string[]): st
 	return undefined;
 }
 
+function initializeCopyOwner(stage: string, id: string, source: string, sourceDigest: string): void {
+	const readIdentity = (file: string) => fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+	const original = readIdentity(stage);
+	if (!original?.isDirectory() || original.ino === 0n) throw new Error("Unverified worker prefix staging directory.");
+	const owner = path.join(stage, COPY_OWNER);
+	let created: fs.BigIntStats | undefined;
+	try {
+		const fd = fs.openSync(owner, "wx", 0o600);
+		try {
+			created = fs.fstatSync(fd, { bigint: true });
+			fs.writeFileSync(fd, JSON.stringify({ id, source, sourceDigest }), "utf8");
+			fs.fsyncSync(fd);
+		} finally { fs.closeSync(fd); }
+	} catch (error) {
+		// A torn first record cannot prove ownership on a later pass. We can
+		// still prove both identities here; never recursively remove the stage.
+		try {
+			if (sameFsIdentity(original, readIdentity(stage))) {
+				if (created && sameFsIdentity(created, readIdentity(owner))) fs.unlinkSync(owner);
+				if (sameFsIdentity(original, readIdentity(stage))) {
+					fs.rmdirSync(stage);
+					fsyncDirectoryBestEffort(path.dirname(stage));
+				}
+			}
+		} catch { /* Leave unverified entries untouched and preserve the original error. */ }
+		throw error;
+	}
+}
+
 /** Publish a receipt before moving the verified prefix into the visible archive namespace. */
 export function recoverPrefix(dir: string, source: string, id: string, length: number): string {
 	const base = path.basename(source);
@@ -148,7 +177,7 @@ export function recoverPrefix(dir: string, source: string, id: string, length: n
 		const stage = path.join(dir, `${copyPrefix(id)}${randomUUID()}`);
 		fs.mkdirSync(stage, { mode: 0o700 });
 		// Keep interrupted staging recognizable for the next exclusive recovery pass.
-		fs.writeFileSync(path.join(stage, COPY_OWNER), JSON.stringify({ id, source: base, sourceDigest: expected.full }), { flag: "wx", flush: true });
+		initializeCopyOwner(stage, id, base, expected.full);
 		if (!fsyncDirectoryBestEffort(stage) || !fsyncDirectoryBestEffort(dir)) {
 			throw new Error("Could not sync unpublished prefix ownership.");
 		}

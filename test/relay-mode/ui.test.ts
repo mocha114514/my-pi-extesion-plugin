@@ -230,12 +230,17 @@ test("shared roster and panel keep archive and compaction warnings distinct from
 	assert.match(formatRelayRosterRow(compact, theme), /Idle · Compaction pending confirmation/);
 	assert.match(formatRelayRosterRow(crashed, theme), /Crashed · Compaction pending confirmation/);
 	assert.equal(formatRelayRosterRow(released, theme), "parked — Released");
-	const f = panelFixture(32, () => [blocked, compact, crashed, released]);
+	const closing: RelayRosterRow = { ...blocked, workerId: "closing", state: "releasing" };
+	const f = panelFixture(32, () => [blocked, compact, crashed, released, closing]);
 	const screen = f.panel.render(68).join("\n");
 	assert.match(screen, /Shutdown unconfirmed · Archive recovery blocked/);
 	assert.match(screen, /Crashed · Compaction pending confirmation/);
 	assert.match(screen, /parked — Released/);
 	assert.doesNotMatch(screen, /parked[^\n]*Compaction pending confirmation/);
+	assert.match(screen, /closing — Releasing…/);
+	assert.doesNotMatch(screen, /closing[^\n]*(?:Archive recovery blocked|Shutdown unconfirmed)/);
+	closing.state = "crashed";
+	assert.match(f.panel.render(68).join("\n"), /closing — Shutdown unconfirmed · Archive recovery blocked/);
 	assert.match(screen, /Done/);
 });
 

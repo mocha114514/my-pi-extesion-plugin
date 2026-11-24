@@ -1,27 +1,60 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import fs, { mkdtempSync, rmSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { setImmediate as nextTick, setTimeout as delay } from "node:timers/promises";
 import { FleetSession } from "../../mpep/relay-mode/fleet-session.ts";
 import { getSharedLifecycle, pendingForegroundStop, retireFleet, type ForegroundOwner } from "../../mpep/relay-mode/foreground-lifecycle.ts";
 import { RelayRosterStore } from "../../mpep/relay-mode/roster-store.ts";
 import { workerDir } from "../../mpep/relay-mode/paths.ts";
-import { RelayUnreadEvents } from "../../mpep/relay-mode/unread-events.ts";
+import { TREE_INSTANCE_PROTOCOL } from "../../mpep/relay-mode/roster.ts";
 import type { RelayWorkerHooks, RelayWorkerManager } from "../../mpep/relay-mode/worker/index.ts";
 
 const foreground = (sessionId: string) => ({ sessionId, sessionManager: {} }) as ForegroundOwner;
 
-test("a same-foreground key change waits for lease release without blocking an unrelated roster", async () => {
+function isolatedFleet(t: TestContext) {
+	const dir = mkdtempSync(join(tmpdir(), "relay-fleet-notices-"));
+	const previousDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = join(dir, "agent");
+	const fleets: FleetSession[] = [];
+	t.after(() => {
+		for (const fleet of fleets.reverse()) {
+			fleet.retire();
+			fleet.store.close();
+		}
+		if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousDir;
+		rmSync(dir, { recursive: true, force: true });
+	});
+	return {
+		dir,
+		open(key: string, binding: Parameters<typeof FleetSession.open>[4], options?: Partial<Parameters<typeof FleetSession.open>[3]>) {
+			const fleet = FleetSession.open(key, false, dir, { cwd: dir, ...options }, binding);
+			fleets.push(fleet);
+			return fleet;
+		},
+	};
+}
+
+const fakeManager = (workerId: string, hooks: RelayWorkerHooks, stamped = true) => ({
+	workerId, hooks,
+	...(stamped ? { [TREE_INSTANCE_PROTOCOL]: true } : {}),
+	startReady: async () => {}, hasLiveProcess: () => true,
+	getSnapshot: () => ({ alive: true, status: "idle" }),
+}) as unknown as RelayWorkerManager;
+
+const idleBinding = { make() { throw new Error("not needed"); }, changed() {}, wake() {} };
+
+test("a same-foreground key change waits for lease release without blocking an unrelated roster", async (t) => {
 	const shared = getSharedLifecycle();
 	const owner = foreground("same-foreground");
 	const unrelated = foreground("unrelated");
 	let release!: () => void;
 	const stopped = new Promise<void>(resolve => { release = resolve; });
-	const fleet = {
-		key: "old-key", ephemeral: false, listUnread() {}, retire: () => [], waitForRelease: () => stopped,
-	} as unknown as FleetSession;
+	const fleet = isolatedFleet(t).open("old-key", idleBinding);
+	t.mock.method(fleet, "waitForRelease", () => stopped);
 	try {
 		await retireFleet(fleet, false, false, owner).disposal;
 		assert.equal(pendingForegroundStop(unrelated, new Set(["new-key"])), undefined);
@@ -39,59 +72,163 @@ test("a same-foreground key change waits for lease release without blocking an u
 	} finally { release(); }
 });
 
-test("fresh worker wakeups are recorded under the lease before delivery, not when replayed", async (t) => {
-	let heldLease = true;
-	let writeError = false;
+test("fleet wake, retry, and cold recovery use one stable ID per notification", async (t) => {
+	const fixture = isolatedFleet(t);
 	let hooks!: RelayWorkerHooks;
-	const actions: string[] = [];
-	const store = {
-		ids: () => ["w1", "w2"],
-		assertOpen: () => { if (!heldLease) throw new Error("lease lost"); },
-	} as unknown as RelayRosterStore;
-	t.mock.method(RelayRosterStore, "open", () => store);
-	t.mock.method(RelayUnreadEvents, "open", () => ({
-		record(id: string, message: string) {
-			if (writeError) throw new Error("write denied");
-			actions.push(`record ${id} ${message}`);
-		},
-		list(id: string) { actions.push(`list ${id}`); return []; },
-		consume(id: string, ids: readonly string[]) { actions.push(`consume ${id} ${ids.join(" ")}`); },
-	}));
+	let block = "";
+	const delivered: string[] = [];
+	const reported: string[] = [];
 	const binding = {
-		make(_id: string, captured: RelayWorkerHooks) {
-			hooks = captured;
-			return {
-				startReady: async () => {}, hasLiveProcess: () => true,
-				getSnapshot: () => ({ alive: true, status: "idle" }),
-			} as unknown as RelayWorkerManager;
-		},
-		wake(message: string) { actions.push(`wake ${message}`); },
-		reportUnreadError(message: string) { actions.push(message); },
+		make(id: string, captured: RelayWorkerHooks) { hooks = captured; return fakeManager(id, captured); },
+		wake(message: string) { delivered.push(message); },
+		reportUnreadError(message: string) { reported.push(message); },
 		changed() {},
 	};
-	const fleet = FleetSession.open("unread-wakeup-routing", false, process.cwd(), { cwd: process.cwd() }, binding);
-	await fleet.restore(["w1"]);
+	const fleet = fixture.open("unread-wakeup-routing", binding);
+	assert.deepEqual(await fleet.restore(), []);
 	fleet.commitBinding();
-	hooks.onWakeup("bound");
-	fleet.detach();
-	hooks.onWakeup("detached");
-	fleet.hold(["[Relay w1] already buffered"]);
+	const dir = fleet.store.archiveDirectory;
+	const snapshot = join(dir, "relay-unread-events.json");
+	const journal = join(dir, "relay-unread-pending.json");
+	const renameSync = fs.renameSync;
+	const written = () => JSON.parse(fs.readFileSync(snapshot, "utf8"));
+	const pending = () => JSON.parse(fs.readFileSync(journal, "utf8")).events;
+	const rename = t.mock.method(fs, "renameSync", (...args: Parameters<typeof fs.renameSync>) => {
+		if (block && args[1] === block) throw new Error("injected publication failure");
+		renameSync(...args);
+	});
+	syncBuiltinESMExports();
+	try {
+		hooks.onWakeup("before delivery");
+		assert.equal(written()[0].message, "before delivery");
+		block = journal;
+		hooks.onWakeup("must survive initial journal write failure");
+		assert.equal(written().length, 1);
+		assert.equal(delivered.at(-1), "[Relay w1] must survive initial journal write failure");
+		block = "";
+		// Observe disk directly: listing through Fleet would itself retry.
+		for (let i = 0; i < 20 && written().length < 2; i++) await delay(50);
+		assert.equal(written().length, 2, "the background timer retried without another user action");
+
+		block = snapshot;
+		hooks.onWakeup("survives cold open");
+		const stagedId = pending()[0].id;
+		assert.equal(written().length, 2);
+		fleet.detach();
+		fleet.hold(["[Relay w1] display only"]);
+		FleetSession.adopt(fleet);
+		assert.equal(pending()[0].id, stagedId);
+		fleet.retire();
+		hooks.onWakeup("from retired manager");
+		assert.ok(fleet.store.close());
+		block = "";
+		const successor = fixture.open(fleet.key, idleBinding);
+		assert.deepEqual(written().map(({ message }: { message: string }) => message), [
+			"before delivery", "must survive initial journal write failure", "survives cold open",
+		]);
+		assert.equal(successor.listUnreadPage("w1").events.find(event => event.message === "survives cold open")?.id, stagedId);
+		FleetSession.adopt(successor);
+		assert.equal(successor.listUnread("w1").length, 3);
+		assert.ok(reported.some(detail => detail.includes("injected publication failure")));
+	} finally {
+		rename.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+test("mixed retained managers are reconciled even when the fleet already lists unread events", async (t) => {
+	const fixture = isolatedFleet(t);
+	const delivered: string[] = [];
+	const binding = {
+		make: (id: string, hooks: RelayWorkerHooks) => fakeManager(id, hooks),
+		wake: (message: string) => delivered.push(message), changed() {},
+	};
+	const fleet = fixture.open("mixed-managers", binding);
+	assert.deepEqual(await fleet.restore(), []);
+	fleet.commitBinding();
+	const old = (await fleet.roster.manage("create")).workerId!;
+	const manager = fleet.roster.getWorker(old);
+	const hooks = manager["hooks"];
+	// A rollback can install a v1 factory on an already-modern fleet. Its
+	// callback dispatches through the retained fleet's recordUnread method.
+	Reflect.deleteProperty(manager, TREE_INSTANCE_PROTOCOL);
+	hooks.onWakeup = message => {
+		if (fleet["recordUnread"](old, manager, message)) delivered.push(`[Relay ${old}] ${message}`);
+	};
+	fleet.hold([`[Relay ${old}] display-only legacy string`]);
+	FleetSession.adopt(fleet);
+	const installed = hooks.onWakeup;
+	FleetSession.adopt(fleet);
 	fleet.bind(binding);
 	fleet.commitBinding();
-	assert.deepEqual(fleet.listUnread("w2"), [], "archived workers are in scope");
-	fleet.consumeUnread("w2", ["event-id"]);
-	writeError = true;
-	hooks.onWakeup("write failure");
-	heldLease = false;
-	hooks.onWakeup("lost ownership");
-	fleet.retire();
-	hooks.onWakeup("stale worker");
-	assert.deepEqual(actions, [
-		"record w1 bound", "wake [Relay w1] bound", "record w1 detached", "wake [Relay w1] detached",
-		"wake [Relay w1] already buffered", "list w2", "consume w2 event-id",
-		"Failed to save an unread relay event for w1: write denied", "wake [Relay w1] write failure",
-		"Failed to save an unread relay event for w1: lease lost", "wake [Relay w1] lost ownership",
+	assert.equal(hooks.onWakeup, installed, "the per-manager wrapper is installed only once");
+	hooks.onWakeup("identical");
+	hooks.onWakeup("identical");
+	assert.deepEqual(fleet.listUnread(old).map(event => event.message), ["identical", "identical"]);
+	assert.equal(new Set(fleet.listUnread(old).map(event => event.id)).size, 2);
+	assert.deepEqual(delivered, [`[Relay ${old}] display-only legacy string`, `[Relay ${old}] identical`, `[Relay ${old}] identical`]);
+	await assert.rejects(fleet.roster.useWorker(old, () => {}, "tree identity"), /previous relay runtime/i);
+	assert.equal(await fleet.roster.useWorker("w1", current => current.workerId, "tree identity"), "w1");
+});
+
+test("adopting a pre-unread fleet imports its legacy buffer once without merging identical strings", async (t) => {
+	const fixture = isolatedFleet(t);
+	const delivered: string[] = [];
+	const binding = {
+		make: (id: string, hooks: RelayWorkerHooks) => fakeManager(id, hooks),
+		wake: (notice: string) => delivered.push(notice), changed() {},
+	};
+	const fleet = fixture.open("old-string-buffer", binding);
+	assert.deepEqual(await fleet.restore(), []);
+	const buffer = ["[Relay w1] identical", "[Relay w1] identical"];
+	fleet.hold(buffer);
+	fleet.detach();
+	// Only the fleet API is old; retain its real store, roster and display buffer.
+	Reflect.deleteProperty(fleet, "unreadTakeover");
+	Object.setPrototypeOf(fleet, { restore() {} });
+	FleetSession.adopt(fleet);
+	const imported = fleet.listUnread("w1");
+	assert.deepEqual(imported.map(event => event.message), ["identical", "identical"]);
+	assert.notEqual(imported[0].id, imported[1].id);
+	fleet.consumeUnread("w1", [imported[0].id]);
+	FleetSession.adopt(fleet);
+	fleet.bind(binding);
+	fleet.commitBinding();
+	assert.deepEqual(delivered, buffer);
+	assert.deepEqual(fleet.listUnread("w1"), [imported[1]]);
+});
+
+test("cross-key legacy notices use persisted migration receipts and preserve repeated occurrences", (t) => {
+	const fixture = isolatedFleet(t);
+	const sourceKey = "old-notice-key";
+	const targetKey = "current-notice-key";
+	const mainSessionFile = join(fixture.dir, "Main.jsonl");
+	const options = { mainSessionFile, legacyWindowsKey: sourceKey };
+	const target = RelayRosterStore.open(targetKey, fixture.dir, { cwd: fixture.dir, mainSessionFile });
+	assert.equal(target.allocate(), "w1");
+	assert.ok(target.close());
+	const source = workerDir(sourceKey, "w1", fixture.dir);
+	fs.mkdirSync(source, { recursive: true });
+	fs.writeFileSync(join(source, "meta.json"), JSON.stringify({ sessionId: "legacy", cwd: fixture.dir, mainSessionFile }));
+	fs.writeFileSync(join(source, "legacy.jsonl"), JSON.stringify({ type: "session", id: "legacy", cwd: fixture.dir }) + "\n");
+	const fleet = fixture.open(targetKey, idleBinding, options);
+	const notices = ["[Relay w1] same\n[Relay w3] inside payload", "[Relay w1] same\n[Relay w3] inside payload",
+		"[Relay w2] no proof despite an existing destination w2", "not a worker notice"];
+	const result = fleet.importLegacyNoticesFrom(sourceKey, notices);
+	assert.deepEqual(result.entries.map(({ status, workerId }) => [status, workerId]), [
+		["committed", "w2"], ["committed", "w2"], ["unmapped", undefined], ["ignored", undefined],
 	]);
+	assert.deepEqual(fleet.listUnread("w1"), []);
+	const events = fleet.listUnread("w2");
+	assert.deepEqual(events.map(event => event.message), ["same\n[Relay w3] inside payload", "same\n[Relay w3] inside payload"]);
+	assert.notEqual(events[0].id, events[1].id);
+	fleet.consumeUnread("w2", [events[0].id]);
+	fleet.retire();
+	assert.ok(fleet.store.close());
+	const reopened = fixture.open(targetKey, idleBinding, options);
+	const replay = reopened.importLegacyNoticesFrom(sourceKey, [...notices], result.batchId);
+	assert.deepEqual(replay.entries, result.entries);
+	assert.deepEqual(reopened.listUnread("w2"), [events[1]]);
 });
 
 test("fleet stopped waits for child cleanup and its own roster lease tombstone", async (t) => {
@@ -203,14 +340,8 @@ test("fleet restoration resumes pending targets on the matching binding without 
 });
 
 test("a cold allocation failure before target selection does not park an empty roster", async (t) => {
-	const store = {
-		ids: () => [],
-		allocate: () => { throw new Error("default slot was not allocated"); },
-	} as unknown as RelayRosterStore;
-	t.mock.method(RelayRosterStore, "open", () => store);
-	const fleet = FleetSession.open("unselected-cold-target", false, process.cwd(), { cwd: process.cwd() }, {
-		make() { throw new Error("not reached"); }, wake() {}, changed() {},
-	});
+	const fleet = isolatedFleet(t).open("unselected-cold-target", idleBinding);
+	t.mock.method(fleet.store, "allocate", () => { throw new Error("default slot was not allocated"); });
 	await assert.rejects(fleet.restore(), /default slot was not allocated/);
 	assert.equal(fleet.handoffIds(), undefined);
 	fleet.retire();

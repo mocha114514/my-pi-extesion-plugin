@@ -18,6 +18,17 @@ interface SlotMetaOptions {
 	inheritThinking: string;
 }
 
+/** Inspect the raw on-disk record before filling modern defaults during hydration or import. */
+export function legacyPinCwdFromMetadata(parsed: Partial<WorkerMeta> | null | undefined): string | undefined {
+	// 5477dec's forkFrom could leave the pin at A. 3608556 still wrote unversioned
+	// exact pins, but every such record included launchDefaults.
+	return typeof parsed?.sessionFile === "string" && path.isAbsolute(parsed.sessionFile) &&
+		typeof parsed.sessionId === "string" && !!parsed.sessionId.trim() &&
+		!Object.hasOwn(parsed, "pinFormat") && !Object.hasOwn(parsed, "launchDefaults") &&
+		Number.isFinite(parsed.createdAt) && Number.isFinite(parsed.updatedAt) &&
+		typeof parsed.cwd === "string" && path.isAbsolute(parsed.cwd) ? parsed.cwd : undefined;
+}
+
 export function loadWorkerMeta(options: SlotMetaOptions): { meta: WorkerMeta; resumed: boolean; conflict?: string; legacyPinCwd?: string } {
 	let conflict = checkExistingSessionIdentityConflict(options.dir, options.ephemeral, options.cwd, options.mainSessionFile);
 	const metaPath = path.join(options.dir, META_FILE);
@@ -29,12 +40,7 @@ export function loadWorkerMeta(options: SlotMetaOptions): { meta: WorkerMeta; re
 		}
 		if (typeof parsed?.sessionId === "string" && parsed.sessionId.trim()) {
 			const savedFile = typeof parsed.sessionFile === "string" ? parsed.sessionFile : undefined;
-			// 5477dec's forkFrom can leave sessionFile at the old path. In 3608556,
-			// exact pins were still unversioned, but every metadata write carried launchDefaults.
-			// Check the raw record before readLaunchDefaults fills that field for old slots.
-			const legacyPinCwd = savedFile && !Object.hasOwn(parsed, "pinFormat") && !Object.hasOwn(parsed, "launchDefaults") &&
-				Number.isFinite(parsed.createdAt) && Number.isFinite(parsed.updatedAt) &&
-				typeof parsed.cwd === "string" && path.isAbsolute(parsed.cwd) ? parsed.cwd : undefined;
+			const legacyPinCwd = legacyPinCwdFromMetadata(parsed);
 			// The constructor only inspects. The owner re-verifies the archive before wake.
 			const lookup = findExistingSessionFile(options.dir, parsed.sessionId, false, savedFile, legacyPinCwd);
 			const sessionExists = Boolean(lookup.file || lookup.pendingRecovery);

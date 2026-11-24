@@ -89,6 +89,95 @@ test("a failed snapshot replacement preserves all unread events for retry", (t) 
 	assert.deepEqual(archive.open().list("w1"), []);
 });
 
+test("held stores use their physical paths, not the Pi directory at handle creation", (t) => {
+	const first = fixture(t, "physical-archive");
+	const owner = first.lease();
+	const firstId = owner.allocate();
+	process.env.PI_CODING_AGENT_DIR = join(first.root, "other-agent");
+	const other = first.lease();
+	const otherId = other.allocate();
+	const writer = RelayUnreadEvents.open(owner);
+	const secondWriter = RelayUnreadEvents.open(other);
+	writer.record(firstId, "first physical archive");
+	secondWriter.record(otherId, "second physical archive");
+	assert.deepEqual(writer.list(firstId).map(event => event.message), ["first physical archive"]);
+	assert.deepEqual(secondWriter.list(otherId).map(event => event.message), ["second physical archive"]);
+	assert.match(fs.readFileSync(first.file, "utf8"), /first physical archive/);
+	assert.ok(owner.close());
+	assert.throws(() => writer.record(firstId, "stale writer"), /closed|ownership/);
+});
+
+test("listing pages survives acknowledgment and continues long bodies with exact IDs and offsets", (t) => {
+	const archive = fixture(t);
+	const writer = RelayUnreadEvents.open(archive.lease());
+	const long = "x".repeat(11_999) + "😀" + "末".repeat(25_000);
+	writer.persist([
+		{ id: "first-full-uuid", workerId: "w1", message: "first", createdAt: 1 },
+		{ id: "long-full-uuid", workerId: "w1", message: long, createdAt: 2 },
+		{ id: "last-full-uuid", workerId: "w1", message: "last", createdAt: 3 },
+		{ id: "another-worker", workerId: "w2", message: "foreign", createdAt: 3 },
+	]);
+	const first = writer.listUnreadPage("w1", { limit: 1 });
+	assert.deepEqual(first.events.map(event => event.id), ["first-full-uuid"]);
+	writer.consume("w1", [first.events[0].id]);
+	const beginning = writer.listUnreadPage("w1", { cursor: first.nextCursor, limit: 1 });
+	assert.deepEqual(beginning, writer.listUnreadPage("w1", { cursor: "long-full-uuid", offset: 0, limit: 1 }));
+	assert.equal(beginning.nextOffset, 11_999, "don't split the surrogate pair at the page limit");
+	let message = "";
+	let page = beginning;
+	while (true) {
+		const [event] = page.events;
+		assert.equal(event.id, "long-full-uuid");
+		assert.equal(event.offset, message.length);
+		assert.equal(event.totalLength, long.length);
+		message += event.message;
+		if (!event.truncated) break;
+		page = writer.listUnreadPage("w1", { cursor: page.nextCursor, offset: page.nextOffset, limit: 1 });
+	}
+	assert.equal(message, long);
+	assert.deepEqual(writer.listUnreadPage("w1", { cursor: page.nextCursor }).events.map(event => event.id), ["last-full-uuid"]);
+	writer.consume("w1", ["long-full-uuid"]);
+	const next = writer.listUnreadPage("w1", { cursor: beginning.nextCursor, offset: beginning.nextOffset });
+	assert.equal(next.events[0].id, "last-full-uuid");
+	assert.equal(next.events[0].offset, 0);
+	assert.throws(() => writer.listUnreadPage("w2", { cursor: first.nextCursor }), /cursor/i);
+	assert.throws(() => writer.listUnreadPage("w1", { cursor: "another-worker" }), /event ID/i);
+});
+
+test("publication recovery never resurrects an event consumed by a predecessor before journal cleanup", (t) => {
+	const archive = fixture(t);
+	const owner = archive.lease();
+	const writer = RelayUnreadEvents.open(owner);
+	const incoming = { id: "legacy-stable-occurrence", workerId: "w1", message: "once", createdAt: 1 };
+	const journal = join(archive.archive, "relay-unread-pending.json");
+	const receipts = join(archive.archive, "relay-unread-receipts.json");
+	const renameSync = fs.renameSync;
+	const rename = t.mock.method(fs, "renameSync", (...args: Parameters<typeof fs.renameSync>) => {
+		if (args[1] === receipts) throw new Error("injected post-commit receipt failure");
+		renameSync(...args);
+	});
+	syncBuiltinESMExports();
+	try {
+		writer.persist([incoming]);
+		assert.deepEqual(writer.list("w1"), [incoming]);
+		const { publication } = JSON.parse(fs.readFileSync(journal, "utf8"));
+		assert.ok(publication);
+		assert.equal(fs.existsSync(join(archive.archive, publication)), false);
+		// The predecessor honors the v1 snapshot but does not know the journal.
+		const replacement = join(archive.archive, "predecessor.tmp");
+		fs.writeFileSync(replacement, "[]");
+		fs.renameSync(replacement, archive.file);
+	} finally {
+		rename.mock.restore();
+		syncBuiltinESMExports();
+	}
+	assert.ok(owner.close());
+	const successor = RelayUnreadEvents.open(archive.lease());
+	successor.persist([incoming]);
+	assert.deepEqual(successor.list("w1"), []);
+	assert.equal(fs.existsSync(journal), false);
+});
+
 test("unsafe paths and corrupt snapshots fail closed instead of replacing pending data", (t) => {
 	const archive = fixture(t, "../not-a-path");
 	archive.lease();

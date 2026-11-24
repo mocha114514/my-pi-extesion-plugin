@@ -9,7 +9,9 @@ import type { RelayProcessContainment, RelayProcessSpec } from "./process-contai
 import { decodeWindowsWriterExitReceipt, WINDOWS_WRITER_EXIT_RECEIPT_MAX_BYTES } from "./process-windows-exit.ts";
 
 const powershell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-const source = fileURLToPath(new URL("./process-windows-job.cs", import.meta.url));
+// Resident 3608556 and b31dc5f launchers keep using the unversioned helper
+// after an in-place update. Both commands in the current launcher use V2.
+const source = fileURLToPath(new URL("./process-windows-job-v2.cs", import.meta.url));
 const writerExitFile = "writer-exit";
 const stateFiles = ["pid.tmp", "pid", "go", "stop", writerExitFile, "members-request", "members-response.tmp", "members-response"];
 const pollMs = 25;
@@ -113,7 +115,7 @@ export function launchWindowsRelayProcess(spec: RelayProcessSpec): RelayProcessC
 		"$line = $env:MPEP_RELAY_JOB_LINE; $env:MPEP_RELAY_JOB_LINE = $null",
 		"Add-Type -LiteralPath $source",
 		"$env:MPEP_RELAY_PROCESS_SCOPE = 'win32:' + $dir",
-		`exit ([MpepRelayJob]::Run(${process.pid}, ${start}, $dir, $app, $line, $drainCode, $cleanCode, $exitKey))`,
+		`exit ([MpepRelayJobV2]::Run(${process.pid}, ${start}, $dir, $app, $line, $drainCode, $cleanCode, $exitKey))`,
 	].join("; ");
 	let proc;
 	try {
@@ -183,7 +185,7 @@ export function launchWindowsRelayProcess(spec: RelayProcessSpec): RelayProcessC
 		// PID until the last process handle closes, and libuv still holds the
 		// original handle until it delivers that event on this thread.
 		const query = `$ErrorActionPreference = 'Stop'; Add-Type -LiteralPath $env:MPEP_RELAY_JOB_SOURCE; ` +
-			`[MpepRelayJob]::PrintExitCode(${pid}, ${stopMs})`;
+			`[MpepRelayJobV2]::PrintExitCode(${pid}, ${stopMs})`;
 		try {
 			const code = execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", query], {
 				encoding: "utf8", timeout: stopMs + 3_000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],

@@ -3,8 +3,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { CURRENT_SESSION_VERSION } from "@earendil-works/pi-coding-agent";
-import { copyBytes, fsyncDirectoryBestEffort, hashFileBytes, linkPrivateArchive } from "../storage-fs.ts";
+import { isDeepStrictEqual } from "node:util";
+import { CURRENT_SESSION_VERSION, migrateSessionEntries, type FileEntry } from "@earendil-works/pi-coding-agent";
+import { copyBytes, fsyncDirectoryBestEffort, hashFileBytes, linkPrivateArchive, recoverLinkedSessionHeader } from "../storage-fs.ts";
 import { activeBranchProof, recordedBranchProof } from "./archive-active-branch.ts";
 import { linkedPrefixSource, recoverPrefix, recoverUnpublishedPrefixes } from "./prefix-recovery.ts";
 import { canonicalizeFsPath, META_FILE, type WorkerMeta } from "./types.ts";
@@ -12,6 +13,8 @@ import { canonicalizeFsPath, META_FILE, type WorkerMeta } from "./types.ts";
 export { fsyncDirectoryBestEffort } from "../storage-fs.ts";
 
 const BACKUP_SUFFIX = /\.rebased-\d+(?:-[a-f0-9-]+)?\.bak$/;
+const LEGACY_BACKUP_SUFFIX = /\.rebased-\d+\.bak$/;
+const LEGACY_STAGE_DIR = /^\.rebase-\d+-\d+$/;
 const MAX_HEADER_BYTES = 1024 * 1024;
 
 type SessionHeader = { id?: string; cwd?: string; timestamp?: string; parentSession?: string; version?: number };
@@ -126,6 +129,13 @@ interface Artifact {
 function inspectArtifact(kind: Artifact["kind"], file: string, base: string, stat: fs.Stats): Artifact {
 	const header = stat.isFile() && stat.nlink === 1 ? readSessionHeader(file, true) : undefined;
 	return { kind, file, base, header, stat };
+}
+
+/** Only startup discovery recognizes the two links of a new, default-name header. */
+function inspectLinkedPublication(item: Artifact, id = item.base.slice(0, -".jsonl".length)): SessionHeader | undefined {
+	if (item.kind !== "live" || item.base !== `${id}.jsonl` || !item.stat.isFile() || item.stat.nlink !== 2) return undefined;
+	const header = recoverLinkedSessionHeader(item.file, CURRENT_SESSION_VERSION);
+	return header?.id === id ? header : undefined;
 }
 
 function listArtifacts(dir: string, allowMissing = true, exactBase?: string): Artifact[] {
@@ -330,6 +340,21 @@ export function verifyCompleteWorkerArchive(file: string, id: string): boolean {
 	return isPrivateArchive(file) && validateJsonlFile(file, id).state === "complete";
 }
 
+function validateLegacyArchive(file: string, id: string, visit?: (entry: unknown) => void): Validation {
+	const line = readFirstLine(file, true);
+	if (line === undefined || parseHeader(line)?.id !== id) return { state: "damaged" };
+	const { version = 1 } = JSON.parse(line);
+	if (version !== 1 && version !== 2 && version !== CURRENT_SESSION_VERSION) return { state: "damaged" };
+	const proof = recordedBranchProof(version);
+	const check = validateJsonlFile(file, id, (entry) => { proof.visit(entry); visit?.(entry); });
+	return proof.complete() ? check : { state: "damaged" };
+}
+
+/** Read-only Pi shape check for a legacy archive before authorizing a new exact pin. */
+export function verifyLegacyWorkerArchive(file: string, id: string): boolean {
+	return isPrivateArchive(file) && validateLegacyArchive(file, id).state === "complete";
+}
+
 export function workerArchiveMatchesActiveBranch(file: string, id: string, entries: readonly unknown[], leaf: string | null): boolean {
 	const proof = activeBranchProof(entries, leaf);
 	// A legacy header may cause Pi to migrate the graph or payload on reopen.
@@ -367,24 +392,59 @@ function completedStage(item: Artifact, entries: number): RebaseCompleteMarker |
 }
 
 /** Compare unchanged JSONL body bytes; counts alone never establish a rebase generation. */
-function containsHistory(file: string, prior: string, exact = false): boolean {
+function sameRebaseLineage(file: string, prior: string, exact = false, prefixBytes?: number): boolean {
 	const current = readHeaderLine(file, true);
 	const source = readHeaderLine(prior, true);
 	if (!current || !source) return false;
+	const { cwd: _currentCwd, ...currentHeader } = JSON.parse(current.text);
+	const { cwd: _sourceCwd, ...sourceHeader } = JSON.parse(source.text);
+	if (JSON.stringify(currentHeader) !== JSON.stringify(sourceHeader)) return false;
 	const length = fs.statSync(prior).size - source.bytes;
-	const currentLength = fs.statSync(file).size - current.bytes;
+	const currentLength = (prefixBytes ?? fs.statSync(file).size) - current.bytes;
 	return (exact ? currentLength === length : currentLength >= length) &&
 		hashFileBytes(file, current.bytes, length) === hashFileBytes(prior, source.bytes, length);
 }
 
-function sameRebaseLineage(file: string, prior: string, exact = false): boolean {
-	const identity = (name: string) => {
-		const line = readHeaderLine(name, true);
-		if (!line) return undefined;
-		const { cwd: _cwd, ...header } = JSON.parse(line.text);
-		return JSON.stringify(header);
-	};
-	return identity(file) === identity(prior) && containsHistory(file, prior, exact);
+/** Pi rewrites older files on first open. Recognize only that lossless rewrite of an
+ * existing backup, never use it to authorize publication or retire a receipt. */
+function containsMigratedBackup(file: string, backup: Artifact, id: string): boolean {
+	const version = backup.header?.version ?? 1;
+	if (version !== 1 && version !== 2) return false;
+	const source = readFirstLine(backup.file, true);
+	const current = readFirstLine(file, true);
+	if (!source || !current) return false;
+	const { cwd: _sourceCwd, ...header } = JSON.parse(source);
+	const { cwd: _currentCwd, ...liveHeader } = JSON.parse(current);
+	if (!isDeepStrictEqual(liveHeader, { ...header, version: CURRENT_SESSION_VERSION })) return false;
+
+	const expected = [header] as FileEntry[];
+	if (validateLegacyArchive(backup.file, id, entry => expected.push(entry as FileEntry)).state !== "complete") return false;
+	migrateSessionEntries(expected);
+	const ids = new Map<string, string>();
+	const seen = new Set<string>();
+	let index = 1;
+	let matches = true;
+	validateJsonlFile(file, id, value => {
+		if (!matches || index >= expected.length) return;
+		const want = expected[index++]!;
+		const actual = value as FileEntry;
+		if (version === 1 && want.type !== "session" && actual.type !== "session") {
+			// v1 migration assigns fresh IDs. Match each by position, retaining
+			// the exact parent graph and the compaction's migrated kept-entry reference.
+			if (typeof actual.id !== "string" || !actual.id || seen.has(actual.id)) { matches = false; return; }
+			ids.set(want.id, actual.id);
+			seen.add(actual.id);
+			want.id = actual.id;
+			if (want.parentId !== null) want.parentId = ids.get(want.parentId)!;
+			if (want.type === "compaction") {
+				// Pi's JSONL rewrite omits unresolved legacy references set to undefined.
+				if (want.firstKeptEntryId === undefined) Reflect.deleteProperty(want, "firstKeptEntryId");
+				else want.firstKeptEntryId = ids.get(want.firstKeptEntryId) ?? want.firstKeptEntryId;
+			}
+		}
+		matches = isDeepStrictEqual(actual, want);
+	});
+	return matches && index === expected.length;
 }
 
 function blocked(reason: string): SessionLookup {
@@ -472,7 +532,7 @@ function rebaseConflict(dir: string, file: string, id: string, check: Validation
 		return [item];
 	});
 	const conflict = `Worker transcript conflicts with a complete rebase generation at ${file}; archives were left intact.`;
-	if (check.state !== "complete") return complete.length ? conflict : undefined;
+	if (check.state === "damaged") return complete.length ? conflict : undefined;
 
 	// Each rebase stages one transcript. After publication its receipt can still
 	// own a same-name backup, but a receipt without either candidate cannot compete.
@@ -488,6 +548,8 @@ function rebaseConflict(dir: string, file: string, id: string, check: Validation
 	const retired = new Set<string>();
 	const actions: Array<() => void> = [];
 	for (const [stageDir, receipt] of receipts) {
+		// A torn live file can prove a prefix, not a fully published receipt.
+		if (check.state !== "complete") break;
 		const staged = path.join(stageDir, base);
 		const backup = path.join(dir, receipt.backup);
 		if (!fileInfo(staged, true) && fileInfo(backup, true) && hashFileBytes(file) === receipt.stagedDigest) {
@@ -502,14 +564,25 @@ function rebaseConflict(dir: string, file: string, id: string, check: Validation
 			actions.push(() => retireRebase(dir, stageDir, undefined, staged));
 		}
 	}
-	if (complete.some(item => !retired.has(item.file) && !sameRebaseLineage(file, item.file))) return conflict;
+	const receiptBackups = new Set([...receipts.values()].map(receipt => receipt.backup));
+	const prefixBytes = check.state === "truncated" ? check.prefixBytes : undefined;
+	for (const item of complete) {
+		if (retired.has(item.file) || sameRebaseLineage(file, item.file, false, prefixBytes)) continue;
+		if (item.kind === "backup" && !receiptBackups.has(path.basename(item.file)) && containsMigratedBackup(file, item, id)) continue;
+		return conflict;
+	}
 	if (recover) for (const action of actions) action();
 	return undefined;
 }
 
-function checkLiveFile(dir: string, file: string, id: string): SessionLookup {
+function checkLiveFile(dir: string, file: string, id: string, requireLegacyProof = false, linkedPublication = false): SessionLookup {
+	// The caller holds the slot lease. Re-prove the pair before removing the
+	// staging link, then apply the ordinary private-file and rebase checks.
+	if (linkedPublication && recoverLinkedSessionHeader(file, CURRENT_SESSION_VERSION, true)?.id !== id) {
+		return blocked(`Linked worker transcript publication could not be verified: ${file}.`);
+	}
 	if (!isPrivateArchive(file)) return blocked(`Saved worker transcript could not be verified: ${file}.`);
-	const check = validateJsonlFile(file, id);
+	const check = requireLegacyProof ? validateLegacyArchive(file, id) : validateJsonlFile(file, id);
 	const conflict = rebaseConflict(dir, file, id, check, true);
 	if (conflict) return blocked(conflict);
 	if (check.state === "truncated") {
@@ -542,45 +615,98 @@ function legacySourceProof(item: Artifact, id: string): { cwd: string; entries: 
 	const cwd = item.header?.cwd;
 	if (item.header?.id !== id || !cwd || !path.isAbsolute(cwd)) return undefined;
 	const hash = createHash("sha256");
-	const check = validateJsonlFile(item.file, id, entry => hash.update(`${JSON.stringify(entry)}\n`));
-	return check.state === "complete" ? { cwd, entries: check.entryCount, digest: hash.digest("hex") } : undefined;
+	const check = validateLegacyArchive(item.file, id, entry => hash.update(JSON.stringify(entry) + "\n"));
+	return check.state === "complete"
+		? { cwd: canonicalizeFsPath(cwd), entries: check.entryCount, digest: hash.digest("hex") }
+		: undefined;
 }
 
-/** Old forkFrom removed its source backup after a successful relocation. This evidence is
- * usable only for metadata from the fork-era writer, not for unversioned exact pins. */
-function legacyRelocations(dir: string, exact: string, id: string, backups: Artifact[], savedCwd: string): string[] {
-	const sources = backups.map(item => legacySourceProof(item, id));
-	if (!path.isAbsolute(savedCwd) || sources.some(source => !source)) return [];
-	const verified = sources.filter(source => source !== undefined);
+interface LegacyForkEvidence {
+	file: string;
+	stagedFile?: string;
+	sourceBackups: readonly string[];
+}
+
+type LegacyForkLookup = LegacyForkEvidence | { reason: string } | undefined;
+
+function oldForkMarkerMatches(dir: string, base: string, count: number): boolean {
+	const marker = readRebaseMarker(dir, base);
+	return !!marker && Object.keys(marker).length === 2 && marker.entries === count;
+}
+
+/** Read-only fork-era evidence. Callers must first verify the raw legacy metadata and
+ * hold the appropriate lease before acting on the result. Paths refer to the original slot. */
+export function inspectLegacyForkRecovery(dir: string, savedFile: string, id: string, savedCwd: string): LegacyForkLookup {
+	const exact = pinnedPath(dir, savedFile);
+	if (!exact || fileInfo(exact, true)) return undefined;
+	return legacyForkRecovery(dir, exact, id, savedCwd, listArtifacts(dir, true, path.basename(exact)));
+}
+
+function legacyForkRecovery(dir: string, exact: string, id: string, savedCwd: string, artifacts: Artifact[]): LegacyForkLookup {
+	if (!path.isAbsolute(savedCwd) || artifacts.some(item => item.kind !== "backup" || !LEGACY_BACKUP_SUFFIX.test(item.file))) return undefined;
+	const sources = artifacts.flatMap(item => legacySourceProof(item, id) ?? []);
+	// A missing source and an unidentified or unusable source are not equivalent.
+	if (sources.length !== artifacts.length) return undefined;
+	const sourceBackups = artifacts.map(item => item.file);
+	const recordedCwd = canonicalizeFsPath(savedCwd);
 	const suffix = `_${id}.jsonl`;
-	return readEntries(dir, true).flatMap(({ name }) => {
-		if (name === path.basename(exact) || !name.endsWith(suffix)) return [];
+	const names = readEntries(dir, true);
+	const source = sources.length === 1 ? sources[0] : undefined;
+	const stages = !source ? [] : names.flatMap(({ name }) => {
+		const stageDir = path.join(dir, name);
+		if (!LEGACY_STAGE_DIR.test(name) || !fileInfo(stageDir)!.isDirectory()) return [];
+		const children = readEntries(stageDir).map(child => child.name);
+		return children.includes(REBASE_COMPLETE_FILE) ? [{ dir: stageDir, children }] : [];
+	});
+	const candidates: LegacyForkEvidence[] = [];
+	const inspect = (name: string, stageDir?: string) => {
+		if (name === path.basename(exact) || !name.endsWith(suffix)) return;
 		const stamp = name.slice(0, -suffix.length);
-		if (!/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/.test(stamp)) return [];
+		if (!/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/.test(stamp)) return;
 		const file = path.join(dir, name);
-		if (!isPrivateArchive(file)) return [];
-		const header = readSessionHeader(file, true);
+		const candidate = stageDir ? path.join(stageDir, name) : file;
+		if (!isPrivateArchive(candidate)) return;
+		const header = readSessionHeader(candidate, true);
 		if (header?.id !== id || header.version !== CURRENT_SESSION_VERSION || !header.timestamp ||
 			!LEGACY_FORK_TIME.test(header.timestamp) || header.timestamp.replace(/[:.]/g, "-") !== stamp ||
 			!Number.isFinite(Date.parse(header.timestamp)) || new Date(header.timestamp).toISOString() !== header.timestamp ||
 			!header.cwd || !path.isAbsolute(header.cwd) || !header.parentSession ||
-			!path.isAbsolute(header.parentSession) || canonicalizeFsPath(header.parentSession) !== canonicalizeFsPath(exact)) return [];
+			!path.isAbsolute(header.parentSession) || canonicalizeFsPath(header.parentSession) !== canonicalizeFsPath(exact)) return;
 		const cwd = canonicalizeFsPath(header.cwd);
-		if (cwd !== canonicalizeFsPath(savedCwd) || verified.some(source => canonicalizeFsPath(source.cwd) === cwd)) return [];
-		const proof = recordedBranchProof();
-		const digests = new Map(verified.map(source => [source.entries, ""]));
+		const matchesPreSwapCwd = source?.cwd === recordedCwd;
+		if (sources.some(prior => prior.cwd === cwd) || (cwd !== recordedCwd && !matchesPreSwapCwd)) return;
+		if (stageDir && !source) return; // A marker alone cannot tie staged B to the missing A pin.
+
+		const digests = new Map(sources.map(prior => [prior.entries, ""]));
 		const hash = createHash("sha256");
 		if (digests.has(0)) digests.set(0, hash.copy().digest("hex"));
 		let count = 0;
-		const check = validateJsonlFile(file, id, entry => {
-			proof.visit(entry);
-			hash.update(`${JSON.stringify(entry)}\n`);
+		const check = validateLegacyArchive(candidate, id, entry => {
+			hash.update(JSON.stringify(entry) + "\n");
 			if (digests.has(++count)) digests.set(count, hash.copy().digest("hex"));
 		});
-		return check.state === "complete" && proof.complete() &&
-			verified.every(source => digests.get(source.entries) === source.digest) &&
-			!rebaseConflict(dir, file, id, check, false) ? [file] : [];
-	});
+		if (check.state !== "complete" || sources.some(prior => digests.get(prior.entries) !== prior.digest)) return;
+		if (stageDir) {
+			if (count !== source!.entries || !oldForkMarkerMatches(stageDir, name, count)) return;
+		} else if (cwd !== recordedCwd) {
+			// The second rename may have committed without the metadata write. B
+			// must still be the exact, unappended stage named by the leftover marker.
+			if (count !== source?.entries || stages.filter(stage => stage.children.length === 1 &&
+				oldForkMarkerMatches(stage.dir, name, count)).length !== 1) return;
+		}
+		if (rebaseConflict(dir, candidate, id, check, false)) return;
+		candidates.push({ file, stagedFile: stageDir ? candidate : undefined, sourceBackups });
+	};
+	for (const { name } of names) inspect(name);
+	for (const stage of stages) {
+		if (stage.children.length === 2) inspect(stage.children.find(name => name !== REBASE_COMPLETE_FILE)!, stage.dir);
+	}
+	if (candidates.length > 1) return { reason: `Multiple legacy cwd relocations match the saved worker transcript at ${exact}.` };
+	const candidate = candidates[0];
+	if (candidate?.stagedFile && fileInfo(candidate.file, true)) {
+		return { reason: `Recovery would overwrite an existing worker transcript at ${candidate.file}; archives were left intact.` };
+	}
+	return candidate;
 }
 
 /** Resolve the saved exact file first; only a verified legacy cwd rebase can move its pin. */
@@ -592,14 +718,24 @@ export function findExistingSessionFile(dir: string, id: string, allowRecovery =
 			const stat = fileInfo(exact, true);
 			if (stat) {
 				const item = inspectArtifact("live", exact, path.basename(exact), stat);
-				if (item.header?.id !== id) return blocked(`Saved worker transcript could not be verified: ${exact}.`);
-				return allowRecovery ? checkLiveFile(dir, exact, id) : { file: exact };
+				const linked = !item.header && !!inspectLinkedPublication(item, id);
+				if (!linked && item.header?.id !== id) return blocked(`Saved worker transcript could not be verified: ${exact}.`);
+				return allowRecovery ? checkLiveFile(dir, exact, id, legacyPinCwd !== undefined, linked)
+					: linked ? { pendingRecovery: true } : { file: exact };
 			}
 		}
 
 		const artifacts = listArtifacts(dir, !allowRecovery, exact ? path.basename(exact) : undefined);
 		const target = (item: Artifact) => item.header?.id === id;
 		const live = exact ? [] : artifacts.filter((item) => item.kind === "live" && target(item));
+		const linked = exact ? undefined : artifacts.find(item => item.kind === "live" &&
+			item.base === `${id}.jsonl` && item.stat.isFile() && item.stat.nlink > 1);
+		if (linked) {
+			if (!inspectLinkedPublication(linked, id)) return blocked(`Linked worker transcript publication could not be verified: ${linked.file}.`);
+			// A fresh header cannot be one half of the separately proven prefix-recovery pair.
+			if (live.length) return blocked(`Multiple worker transcripts have session ID ${id}; no exact saved path disambiguates them.`);
+			return allowRecovery ? checkLiveFile(dir, linked.file, id, false, true) : { pendingRecovery: true };
+		}
 		if (live.length > 1) {
 			const source = linkedPrefixSource(dir, id, live.map(({ file }) => file));
 			if (source) return allowRecovery ? checkLiveFile(dir, source, id) : { pendingRecovery: true };
@@ -608,14 +744,20 @@ export function findExistingSessionFile(dir: string, id: string, allowRecovery =
 		if (live[0]) return allowRecovery ? checkLiveFile(dir, live[0].file, id) : { file: live[0].file };
 
 		const known = artifacts.filter((item) => item.kind !== "live" && target(item));
-		if (exact && legacyPinCwd && artifacts.every(item => item.kind === "backup" && /\.rebased-\d+\.bak$/.test(item.file))) {
-			// An unidentified backup of the exact path is not equivalent to no backup.
-			const relocated = legacyRelocations(dir, exact, id, artifacts, legacyPinCwd);
-			if (relocated.length > 1) return blocked(`Multiple legacy cwd relocations match the saved worker transcript at ${exact}.`);
-			if (relocated.length === 1) {
-				const file = relocated[0]!;
+		if (exact && legacyPinCwd) {
+			const relocated = legacyForkRecovery(dir, exact, id, legacyPinCwd, artifacts);
+			if (relocated && "reason" in relocated) return blocked(relocated.reason);
+			if (relocated) {
+				const { file, stagedFile } = relocated;
+				if (stagedFile && fileInfo(file, true)) return blocked(`Recovery would overwrite an existing worker transcript at ${file}; archives were left intact.`);
 				if (!allowRecovery) return { pendingRecovery: true };
-				const result = checkLiveFile(dir, file, id);
+				if (stagedFile) {
+					fs.renameSync(stagedFile, file);
+					// Preserve both A's backup and the old marker until (and after) the
+					// exact pin is persisted: they prove B even if we stop after rename.
+					syncRebasePublication(dir, path.dirname(stagedFile));
+				}
+				const result = checkLiveFile(dir, file, id, true);
 				return result.file ? { ...result, warning: `Recovered legacy cwd relocation of ${exact} at ${file}.` } : result;
 			}
 		}
@@ -624,7 +766,7 @@ export function findExistingSessionFile(dir: string, id: string, allowRecovery =
 			return exact ? blocked(`Saved worker transcript is missing: ${exact}.`) : {};
 		}
 		const complete = known.flatMap(item => {
-			const check = validateJsonlFile(item.file, id);
+			const check = legacyPinCwd ? validateLegacyArchive(item.file, id) : validateJsonlFile(item.file, id);
 			if (check.state !== "complete") return [];
 			const marker = item.kind === "stage" ? completedStage(item, check.entryCount) : undefined;
 			return item.kind === "stage" && !marker ? [] : [{ item, marker, needsNewline: check.needsNewline }];
@@ -677,15 +819,18 @@ export function recoverStaleRebaseBackups(dir: string, id: string): SessionLooku
 	return findExistingSessionFile(dir, id, true);
 }
 
-export function discoverOrphanSession(dir: string): { sessionId?: string; cwd?: string; reason?: string } | undefined {
+export function discoverOrphanSession(dir: string): { sessionId?: string; cwd?: string; pendingRecovery?: boolean; reason?: string } | undefined {
 	try {
-		const artifacts = listArtifacts(dir);
+		const artifacts = listArtifacts(dir).map(item => ({ ...item, header: item.header ?? inspectLinkedPublication(item) }));
 		const identities = new Set(artifacts.flatMap(({ header }) => header?.id ? [header.id] : []));
-		if (identities.size > 1 || artifacts.some(({ header, stat }) => !header?.id && stat.size > 0)) {
+		const live = artifacts.filter(item => item.kind === "live" && item.header?.id);
+		const linked = live.find(item => item.stat.nlink === 2);
+		if (identities.size > 1 || (linked && live.length > 1) || artifacts.some(({ header, stat }) => !header?.id && stat.size > 0)) {
 			return { reason: "Worker metadata is missing or invalid and the archive identity is ambiguous; archives were left intact." };
 		}
 		const sessionId = [...identities][0];
 		if (!sessionId) return undefined;
+		if (linked) return { sessionId, cwd: linked.header?.cwd, pendingRecovery: true };
 		return { sessionId, cwd: artifacts.find(({ header }) => header?.id === sessionId)?.header?.cwd };
 	} catch (error) {
 		return { reason: `Could not inspect worker archives without metadata: ${errorMessage(error)}` };

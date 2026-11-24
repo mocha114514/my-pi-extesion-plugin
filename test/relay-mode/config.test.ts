@@ -30,8 +30,10 @@ for (const [locale, template, other] of [["en", en, zh], ["zh-CN", zh, en]]) {
 		const navigate = config.relayPrompt.split("\n").find((line) => line.includes('"navigate"')) ?? "";
 		assert.match(navigate, /entryId.*targetId.*sessionId.*expectedSessionId.*instanceId.*expectedInstanceId/);
 		assert.match(config.relayPrompt, /"tree".*entryId.*sessionId.*instanceId/);
-		assert.match(config.relayPrompt, /"unread".*consumeIds.*workerId/);
+		assert.match(config.relayPrompt, /"unread".*consumeIds.*workerId.*nextCursor.*cursor.*nextOffset.*offset.*consumeIds/);
+		assert.match(config.relayPrompt, /不带分页参数|without pagination arguments/);
 		assert.match(config.relayPrompt, /未选中的事件仍保留|Unselected events remain unread/);
+		assert.match(config.relayPrompt, /"node".*entryId.*(?:脱敏后的工具声明|redacted tool declarations).*(?:只显示名称|names only).*nextOffset.*offset/);
 		assert.match(config.relayPrompt, /通知不保证启动新回合|notification does not guarantee a new turn/);
 		assert.match(config.relayPrompt, /"branch_summary".*receiptAt/);
 		assert.match(config.remindPrompt, /workerId/);

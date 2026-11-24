@@ -6,6 +6,7 @@ import type { RelayWorkerManager } from "../../mpep/relay-mode/worker/manager.ts
 import {
 	decodeNavigationReceipt,
 	encodeNavigationCommand,
+	NAVIGATION_CAPABILITY,
 	NAVIGATION_COMMAND,
 	registerWorkerNavigation,
 } from "../../mpep/relay-mode/worker/navigation.ts";
@@ -42,7 +43,7 @@ test("navigation refuses a stale tree or outstanding RPC after preflight without
 		sendWithTimeout: async () => { callOrder.push("state"); return { sessionId: newSession }; },
 		getCommands: async () => {
 			callOrder.push("commands");
-			return { commands: [{ name: NAVIGATION_COMMAND, source: "extension" }] };
+			return { commands: [{ name: NAVIGATION_COMMAND, source: "extension", description: NAVIGATION_CAPABILITY }] };
 		},
 		hasOutstandingRemoteCommands() {
 			if (!callOrder.includes("state")) return false;
@@ -60,6 +61,20 @@ test("navigation refuses a stale tree or outstanding RPC after preflight without
 	assert.equal(fenced.outcome, "busy");
 	assert.match(fenced.message ?? "", /outstanding RPC commands/);
 	assert.deepEqual(callOrder, ["commands", "state", "outstanding"]);
+});
+
+test("a legacy handler with the current command name never receives a v2 request or fences the slot", async () => {
+	const worker = await managerFixture({
+		getCommands: async () => ({ commands: [{ name: NAVIGATION_COMMAND, source: "extension", description: "legacy" }] }),
+		sendWithTimeout: async () => ({ sessionId: newSession }),
+		hasOutstandingRemoteCommands: () => false,
+		prompt: () => assert.fail("no request may be written without the advertised receipt protocol"),
+	});
+	for (let i = 0; i < 2; i++) {
+		const result = await worker.navigate({ targetId, expectedSessionId: newSession, expectedInstanceId: instanceId });
+		assert.equal(result.outcome, "error");
+		assert.match(result.message ?? "", /protocol|unavailable/i);
+	}
 });
 
 test("dispatch pins the expected session and instance without changing the command name", async (t) => {

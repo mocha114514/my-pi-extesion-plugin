@@ -1,26 +1,40 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import { ChildProcess } from "node:child_process";
 import { readFileSync, readdirSync, realpathSync } from "node:fs";
 import * as nodeModule from "node:module";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { readLinuxProcessStartTime, type PosixProcessRow } from "../process-posix-table.mjs";
 
 export interface McpChildOwnership {
 	(pid: number): boolean;
-	/** Retain detached transport groups until a verified process table no longer contains them. */
-	posixGroups?(observedGroups: ReadonlySet<number>): Iterable<number>;
+	/** Inspect detached transport groups against verified rows, including their leaders. */
+	posixGroups?(rows: ReadonlyMap<number, PosixProcessRow>): Iterable<number>;
+}
+
+interface StdioTransport {
+	start(...args: unknown[]): unknown;
+	child?: ChildProcess;
+	closed?: boolean;
+}
+
+interface TransportChild {
+	connection: object;
+	transport: StdioTransport;
+	child: ChildProcess;
+	startTime?: string;
 }
 
 interface McpObserver {
-	managed: Map<number, ChildProcess>;
-	groups: Set<number>;
+	managed: Map<number, TransportChild>;
+	current: WeakMap<object, TransportChild>;
+	groups: Map<number, TransportChild>;
 	installedFor?: string;
 }
 
 // Pi reloads the extension modules without reloading its own MCP connections.
-const observerKey = Symbol.for("mpep.relay.release.mcp-observer.v2");
+const observerKey = Symbol.for("mpep.relay.release.mcp-observer.v3");
 const carrier = process as NodeJS.Process & { [observerKey]?: McpObserver };
-const observer = carrier[observerKey] ??= { managed: new Map<number, ChildProcess>(), groups: new Set<number>() };
+const observer: McpObserver = carrier[observerKey] ??= { managed: new Map(), current: new WeakMap(), groups: new Map() };
 
 type Source = "transport" | "connection" | "owner";
 
@@ -111,9 +125,55 @@ interface ConnectionPrototype {
 	connectOnce(this: object, ...args: unknown[]): unknown;
 }
 
-function patchMcpConnections(root: string, sources: ReturnType<typeof mcpSources>) {
+interface Opening {
+	spawns: Map<ChildProcess, boolean>;
+}
+
+type ActiveTransport = { opening?: Opening };
+
+function recordTransport(connection: object, transport: StdioTransport | undefined, opening: Opening) {
+	const child = transport?.child;
+	const pid = child?.pid;
+	if (!transport || !child || !pid || !opening.spawns.has(child)) return;
+	const record = { connection, transport, child, startTime: readLinuxProcessStartTime(pid) };
+	child.once("exit", () => {
+		if (observer.managed.get(pid) === record) observer.managed.delete(pid);
+		if (observer.current.get(connection) === record) observer.current.delete(connection);
+	});
+	observer.managed.set(pid, record);
+	observer.current.set(connection, record);
+	// The leader can exit first. Keep the separate group for later inspection,
+	// but never grant ownership to any of its other members.
+	if (process.platform !== "win32" && opening.spawns.get(child)) observer.groups.set(pid, record);
+}
+
+function observeTransportStart(connection: object, transport: StdioTransport, active: ActiveTransport): (() => void) | undefined {
+	const start = transport?.start;
+	if (typeof start !== "function") return;
+	const descriptor = Object.getOwnPropertyDescriptor(transport, "start");
+	function observeStart(this: StdioTransport, ...args: unknown[]) {
+		if (this !== transport) return start.apply(this, args);
+		const prior = active.opening;
+		const opening: Opening = { spawns: new Map() };
+		active.opening = opening;
+		try {
+			return start.apply(this, args);
+		} finally {
+			active.opening = prior;
+			// The original start stores its native child before it first awaits.
+			// Nothing spawned later by a callback can inherit this observation.
+			try { recordTransport(connection, transport, opening); } catch { /* No exemption without proof. */ }
+		}
+	}
+	Object.defineProperty(transport, "start", { configurable: true, value: observeStart });
+	return () => {
+		if (descriptor) Object.defineProperty(transport, "start", descriptor);
+		else Reflect.deleteProperty(transport, "start");
+	};
+}
+
+function patchMcpConnections(root: string, sources: ReturnType<typeof mcpSources>, active: ActiveTransport) {
 	const trusted = new WeakSet<object>();
-	const opening = new AsyncLocalStorage<object>();
 	const patched = new WeakSet<ConnectionPrototype>();
 	const host = nodeModule.createRequire(path.join(root, "package.json"));
 	for (const file of sources.connections) {
@@ -137,19 +197,49 @@ function patchMcpConnections(root: string, sources: ReturnType<typeof mcpSources
 				};
 				proto.connectOnce = function observeConnect(this: object, ...args: unknown[]) {
 					if (!trusted.has(this)) return connectOnce.apply(this, args);
-					return opening.run(this, () => connectOnce.apply(this, args));
+					// A new opening supersedes the old exemption even if it does not
+					// produce an observable stdio transport (for example, HTTP).
+					observer.current.delete(this);
+					const factory = Object.getOwnPropertyDescriptor(this, "createTransport");
+					if (!factory?.writable || typeof factory.value !== "function") return connectOnce.apply(this, args);
+					const create = factory.value as (...args: unknown[]) => StdioTransport;
+					const connection = this;
+					let restoreStart: (() => void) | undefined;
+					function observeFactory(this: object, ...args: unknown[]) {
+						const transport = create.apply(this, args);
+						try {
+							if (this === connection && sources.has(stackUntil(observeFactory)[0], "connection")) {
+								restoreStart = observeTransportStart(connection, transport, active);
+							}
+						} catch { /* The returned transport was not proved. */ }
+						return transport;
+					}
+					// Pi synchronously passes the factory result to McpClient.connect,
+					// which calls start. Other transports launched by the factory or
+					// connection have no wrapper on their own start method.
+					Object.defineProperty(this, "createTransport", { ...factory, value: observeFactory });
+					try {
+						return connectOnce.apply(this, args);
+					} finally {
+						Object.defineProperty(this, "createTransport", factory);
+						restoreStart?.();
+					}
 				};
 				patched.add(proto);
 			}
 		} catch { /* This host cannot prove a connection identity. */ }
 	}
-	return opening;
+}
+
+function isNewGroupLeader(pgid: number, record: TransportChild, row: PosixProcessRow): boolean {
+	return row.ppid !== process.pid || observer.managed.get(pgid) !== record ||
+		(record.startTime !== undefined && row.startTime !== undefined && record.startTime !== row.startTime);
 }
 
 export function installMcpOwnership(root: string, bundle?: boolean): McpChildOwnership {
 	if (!observer.installedFor) {
 		const sources = mcpSources(root, bundle);
-		const opening = patchMcpConnections(root, sources);
+		const active: ActiveTransport = {};
 		// Native spawn is shared by bundled and unbundled cross-spawn. Keep
 		// the exact ChildProcess instead of comparing argv or configuration.
 		const proto = ChildProcess.prototype as ChildProcess & { spawn(options: { detached?: boolean }): unknown };
@@ -157,34 +247,44 @@ export function installMcpOwnership(root: string, bundle?: boolean): McpChildOwn
 		if (typeof spawn !== "function") return () => false;
 		function observe(this: ChildProcess, options: { detached?: boolean }) {
 			const result = spawn.call(this, options);
-			const pid = this.pid;
-			if (!pid || !opening.getStore()) return result;
+			const opening = active.opening;
+			if (!this.pid || !opening) return result;
 			try {
 				const frames = stackUntil(observe);
-				const transport = frames.findIndex(frame => frame.getMethodName() === "start" && sources.has(frame, "transport"));
-				// V8 no longer reports the original implementation as a method
-				// once our wrapper replaces its prototype slot.
-				if (transport < 0 || !frames.slice(transport + 1).some(frame =>
-					frame.getFunctionName()?.split(".").at(-1) === "connectOnce" && sources.has(frame, "connection"))) return result;
-				this.once("exit", () => { if (observer.managed.get(pid) === this) observer.managed.delete(pid); });
-				observer.managed.set(pid, this);
-				// The leader can exit first. Keep the separate group for later
-				// inspection, but never grant its other members MCP ownership.
-				if (process.platform !== "win32" && options.detached === true) observer.groups.add(pid);
+				// The verified stdio implementation must be the method invoked by
+				// our wrapper, not a separate transport called by a custom start.
+				if (frames.some((frame, index) => frame.getFunctionName()?.split(".").at(-1) === "start" &&
+					sources.has(frame, "transport") && frames[index + 1]?.getFunctionName()?.split(".").at(-1) === "observeStart")) {
+					opening.spawns.set(this, options.detached === true);
+				}
 			} catch { /* The process started but its ownership was not proved. */ }
 			return result;
 		}
+		patchMcpConnections(root, sources, active);
 		proto.spawn = observe;
 		observer.installedFor = root;
 	}
 	const owns: McpChildOwnership = pid => {
-		const child = observer.installedFor === root ? observer.managed.get(pid) : undefined;
-		return child?.pid === pid && child.exitCode === null && child.signalCode === null;
+		const record = observer.installedFor === root ? observer.managed.get(pid) : undefined;
+		if (!record) return false;
+		const { child, connection, transport, startTime } = record;
+		return observer.current.get(connection) === record && transport.child === child && !transport.closed &&
+			child.pid === pid && child.exitCode === null && child.signalCode === null &&
+			(process.platform !== "linux" || (startTime !== undefined && startTime === readLinuxProcessStartTime(pid)));
 	};
-	owns.posixGroups = observedGroups => {
-		if (observer.installedFor !== root) return [];
-		for (const pgid of observer.groups) if (!observedGroups.has(pgid)) observer.groups.delete(pgid);
-		return observer.groups;
+	owns.posixGroups = rows => {
+		if (observer.installedFor !== root || !observer.groups.size) return [];
+		const observed = new Set<number>();
+		for (const { pgid } of rows.values()) if (observer.groups.has(pgid)) observed.add(pgid);
+		for (const [pgid, record] of observer.groups) {
+			const leader = rows.get(pgid);
+			// A verified new leader is positive evidence that this PGID is now
+			// unrelated. Without a leader, live orphan members can still be ours.
+			if (!observed.has(pgid) || (leader?.pgid === pgid && isNewGroupLeader(pgid, record, leader))) {
+				observer.groups.delete(pgid);
+			}
+		}
+		return observer.groups.keys();
 	};
 	return owns;
 }

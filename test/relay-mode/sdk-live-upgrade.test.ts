@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,7 +17,8 @@ const relay = new URL("mpep/relay-mode/", root);
  * Both generations share the real Pi SDK and process-wide ownership slots.
  */
 async function loadBaseline(baseline: string, dir: string): Promise<ExtensionFactory> {
-	const tag = `?upgrade-from=${baseline}`;
+	// Each fixture is a different installation: cached supervisors retain their on-disk helper paths.
+	const tag = `?upgrade-from=${baseline}&install=${encodeURIComponent(dir)}`;
 	const readSource = (url: string) => execFileSync("git", ["show", `${baseline}:${url.slice(root.href.length)}`], {
 		cwd: fileURLToPath(root), encoding: "utf8", windowsHide: true,
 	});
@@ -67,6 +68,7 @@ async function verifySdkUpgrade(baseline: string, t: TestContext): Promise<void>
 	const agentDir = process.env.PI_CODING_AGENT_DIR;
 	const offline = process.env.PI_OFFLINE;
 	const workerRole = process.env.MPEP_RELAY_WORKER;
+	const { getSharedLifecycle } = await import("../../mpep/relay-mode/foreground-lifecycle.ts");
 	const keepAlive = setInterval(() => {}, 1_000);
 	process.env.PI_CODING_AGENT_DIR = dir;
 	process.env.PI_OFFLINE = "1";
@@ -91,7 +93,6 @@ console.log(JSON.stringify({ type: "extension_ui_request", id: "tree", method: "
 await import(${JSON.stringify(fixture.href)});
 `);
 	let close: (() => Promise<void>) | undefined;
-	const { getSharedLifecycle } = await import("../../mpep/relay-mode/foreground-lifecycle.ts");
 	const shared = getSharedLifecycle();
 	try {
 		const { createAgentSession, DefaultResourceLoader, SessionManager } = await import("@earendil-works/pi-coding-agent");
@@ -111,8 +112,9 @@ await import(${JSON.stringify(fixture.href)});
 		};
 		const errors: string[] = [];
 		const notices: string[] = [];
+		const oldWidgetOps: string[] = [];
 		await session.bindExtensions({
-			mode: "tui", uiContext: { setWidget() {}, notify(message: string) { notices.push(message); } } as unknown as ExtensionUIContext,
+			mode: "tui", uiContext: fixtureUI(notices, oldWidgetOps),
 			onError: error => errors.push(`${error.event}: ${error.error}`),
 		});
 		const call = async (name: string, args: Record<string, unknown>) => {
@@ -154,6 +156,12 @@ await import(${JSON.stringify(fixture.href)});
 		await assert.rejects(call("relay_status", { workerId: "w2", view: "tree" }), /previous relay runtime.*tree provenance/i);
 		await assert.rejects(call("relay_worker", { workerId: "w2", action: "release" }), /cannot prove managed release/i);
 		assert.deepEqual(await slot("w2"), after[1], "unsupported proofs do not disturb the old writer");
+		const newWidgetOps: string[] = [];
+		await session.bindExtensions({ mode: "tui", uiContext: fixtureUI(notices, newWidgetOps) });
+		assert.equal(oldWidgetOps.at(-1), "clear");
+		assert.deepEqual(newWidgetOps, ["mount"]);
+		assert.equal(shared.fleet, oldFleet);
+		assert.deepEqual(await Promise.all([slot("w1"), slot("w2")]), before, "a UI-only rebind does not replace either writer");
 		const unreadMarker = "baseline-unread-after-upgrade";
 		await call("relay_send", { workerId: "w2", message: unreadMarker });
 		let unread = "";
@@ -232,3 +240,200 @@ for (const baseline of ["5477dec", "3608556"]) {
 	test(`Pi SDK reload takes over live archived slots from the actual ${baseline} plugin`, { timeout: 90_000 },
 		t => verifySdkUpgrade(baseline, t));
 }
+
+function fixtureUI(notices: string[], widgetOps: string[] = [], failMount = false): ExtensionUIContext {
+	return {
+		setWidget(_key: string, factory?: unknown) {
+			widgetOps.push(factory ? "mount" : "clear");
+			if (factory && failMount) throw new Error("fixture UI rejected registry mount");
+		},
+		notify(message: string) { notices.push(message); },
+	} as unknown as ExtensionUIContext;
+}
+
+async function withForegroundSdk<T>(run: (fixture: {
+	dir: string;
+	sdk: typeof import("@earendil-works/pi-coding-agent");
+	shared: ReturnType<typeof import("../../mpep/relay-mode/foreground-lifecycle.ts").getSharedLifecycle>;
+	create: (manager: import("@earendil-works/pi-coding-agent").SessionManager, getFactory: () => ExtensionFactory) =>
+		Promise<import("@earendil-works/pi-coding-agent").AgentSession>;
+}) => Promise<T>): Promise<T> {
+	const sdk = await import("@earendil-works/pi-coding-agent");
+	const { getSharedLifecycle } = await import("../../mpep/relay-mode/foreground-lifecycle.ts");
+	const shared = getSharedLifecycle();
+	const dir = mkdtempSync(join(tmpdir(), "relay-foreground-sdk-"));
+	const priorDir = process.env.PI_CODING_AGENT_DIR;
+	const savedArgv = process.argv;
+	const savedOffline = process.env.PI_OFFLINE;
+	const savedWorkerRole = process.env.MPEP_RELAY_WORKER;
+	const keepAlive = setInterval(() => {}, 1_000);
+	const restoreEntry = setRelayPiEntryForTest(fileURLToPath(new URL("./fixtures/rpc-worker.mjs", import.meta.url)));
+	process.env.PI_CODING_AGENT_DIR = dir;
+	process.env.PI_OFFLINE = "1";
+	delete process.env.MPEP_RELAY_WORKER;
+	const sessions: import("@earendil-works/pi-coding-agent").AgentSession[] = [];
+	try {
+		return await run({ dir, sdk, shared, async create(sessionManager, getFactory) {
+			const loader = new sdk.DefaultResourceLoader({
+				cwd: dir, agentDir: dir, noExtensions: true, noSkills: true, noPromptTemplates: true,
+				noThemes: true, noContextFiles: true, extensionFactories: [pi => getFactory()(pi)],
+			});
+			await loader.reload();
+			assert.deepEqual(loader.getExtensions().errors, []);
+			const { session } = await sdk.createAgentSession({ cwd: dir, agentDir: dir, resourceLoader: loader, sessionManager });
+			sessions.push(session);
+			return session;
+		} });
+	} finally {
+		try {
+			for (const session of sessions) {
+				try { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); }
+				finally { session.dispose(); }
+			}
+			await Promise.all(shared.retiringFleets.values());
+		} finally {
+			clearInterval(keepAlive);
+			restoreEntry();
+			process.argv = savedArgv;
+			for (const [key, value] of [["PI_CODING_AGENT_DIR", priorDir], ["PI_OFFLINE", savedOffline], ["MPEP_RELAY_WORKER", savedWorkerRole]] as const) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+			rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+		}
+	}
+}
+
+async function until(check: () => boolean, message: string): Promise<void> {
+	for (let i = 0; i < 200; i++) {
+		if (check()) return;
+		await delay(25);
+	}
+	assert.fail(message);
+}
+
+const relayStateType = "mpep-relay-mode-state";
+
+// One manager and one transcript ID are deliberately reused; the physical file is the only difference.
+test("SDK rebinding uses the exact file identity and returns the claim on UI initialization failure", { timeout: 30_000 }, () =>
+	withForegroundSdk(async ({ dir, sdk, shared, create }) => {
+		const { default: install } = await import("../../mpep/relay-mode/index.ts");
+		const { saveRelayPreferences } = await import("../../mpep/relay-mode/preferences.ts");
+		saveRelayPreferences({ defaultEnabled: true });
+		const fileA = join(dir, "foreground-A.jsonl");
+		const fileB = join(dir, "foreground-B.jsonl");
+		const id = "same-transcript-id";
+		const header = JSON.stringify({ type: "session", version: 3, id, cwd: dir, timestamp: new Date().toISOString() });
+		writeFileSync(fileA, `${header}\n`);
+		writeFileSync(fileB, `${header}\n${JSON.stringify({ type: "custom", customType: relayStateType, id: "replacement-state", parentId: null, data: { enabled: false } })}\n`);
+		const manager = sdk.SessionManager.open(fileA, dir);
+		const session = await create(manager, () => install);
+		const errors: string[] = [];
+		const notices: string[] = [];
+		await session.bindExtensions({ mode: "tui", uiContext: fixtureUI(notices, [], true), onError: error => errors.push(error.error) });
+		assert.match(errors.join("\n"), /fixture UI rejected registry mount/);
+		assert.equal(shared.owner, undefined, "a failed SDK hook leaves the foreground claim retryable");
+		assert.equal(shared.fleet, undefined);
+
+		// The SDK still has its open SessionManager. A directory at the original
+		// file path produces a real failing append after the old SDK advances its leaf.
+		rmSync(fileA);
+		mkdirSync(fileA);
+		await session.bindExtensions({ mode: "tui", uiContext: fixtureUI(notices) });
+		const first = shared.fleet!;
+		assert.ok(first?.roster.getWorker("w1"));
+		const fallback = shared.sessionStateFallback.get(first.key);
+		assert.ok(typeof fallback === "object" && fallback.enabled);
+		assert.ok(shared.unsafeLegacyLeafIdsBySession.get(first.key)?.has(manager.getLeafId()!));
+		manager.setSessionFile(fileB);
+		assert.equal(manager.getSessionId(), id);
+		await session.bindExtensions({ mode: "tui", uiContext: fixtureUI(notices) });
+		assert.equal(shared.owner?.sessionManager, manager);
+		assert.notEqual(shared.owner?.storageKey, first.key);
+		assert.equal(shared.fleet, undefined, "the other file's explicitly disabled state wins over the old fallback");
+		assert.ok(!session.getActiveToolNames().includes("relay_status"));
+		assert.equal(shared.sessionStateFallback.has(first.key), false);
+	}));
+
+test("SDK print rebind preserves the ephemeral archive and failed-append guard until quit", { timeout: 30_000 }, t =>
+	withForegroundSdk(async ({ dir, sdk, shared, create }) => {
+		const { default: install } = await import("../../mpep/relay-mode/index.ts");
+		const { saveRelayPreferences } = await import("../../mpep/relay-mode/preferences.ts");
+		const { mainSessionDir } = await import("../../mpep/relay-mode/paths.ts");
+		saveRelayPreferences({ defaultEnabled: true });
+		const manager = sdk.SessionManager.inMemory(dir);
+		const session = await create(manager, () => install);
+		const persist = t.mock.method(manager as unknown as { _persist(entry: { customType?: string }): void }, "_persist", entry => {
+			if (entry.customType === relayStateType) throw new Error("fixture failed legacy session write");
+		});
+		const notices: string[] = [];
+		const ui = fixtureUI(notices);
+		await session.bindExtensions({ mode: "tui", uiContext: ui });
+		const first = shared.fleet!;
+		const archive = mainSessionDir(first.key);
+		const originalId = first.roster.getWorker("w1").getSnapshot().sessionId;
+		assert.ok(originalId);
+		assert.match(notices.join("\n"), /fixture failed legacy session write/);
+		const failedLeaf = manager.getLeafId()!;
+		const attempts = persist.mock.callCount();
+		await session.bindExtensions({ mode: "print" });
+		await Promise.all(shared.retiringFleets.values());
+		assert.equal(shared.owner, undefined);
+		assert.equal(shared.fleet, undefined);
+		assert.equal(existsSync(archive), true);
+		assert.ok(shared.unsafeLegacyLeafIdsBySession.get(first.key)?.has(failedLeaf));
+		await session.bindExtensions({ mode: "tui", uiContext: ui });
+		assert.equal(shared.fleet?.key, first.key);
+		assert.equal(shared.fleet!.roster.getWorker("w1").getSnapshot().sessionId, originalId);
+		assert.equal(persist.mock.callCount(), attempts, "the unsafe branch must not get a child after returning from print");
+		await session.bindExtensions({ mode: "print" });
+		await session.reload();
+		assert.equal(existsSync(archive), true);
+		await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+		await Promise.all(shared.retiringFleets.values());
+		await until(() => !existsSync(archive), "headless quit must remove the matching ephemeral archive");
+		assert.equal(shared.unsafeLegacyLeafIdsBySession.has(first.key), false);
+	}));
+
+test("SDK takeover revives a real 3608556 parked activation without a sessionId", { timeout: 40_000 }, () =>
+	withForegroundSdk(async ({ dir, sdk, shared, create }) => {
+		const { saveRelayPreferences } = await import("../../mpep/relay-mode/preferences.ts");
+		saveRelayPreferences({ defaultEnabled: true });
+		let install = await loadBaseline("3608556", dir);
+		const blockedWorker = join(dir, "awaiting-legacy-handshake.mjs");
+		const entered = join(dir, "legacy-worker-entered");
+		writeFileSync(blockedWorker, `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(entered)}, "ready"); setInterval(() => {}, 1000);`);
+		process.argv = [process.execPath, blockedWorker];
+		const manager = sdk.SessionManager.create(dir, dir);
+		const session = await create(manager, () => install);
+		const errors: string[] = [];
+		const starting = session.bindExtensions({ mode: "tui", uiContext: fixtureUI([]), onError: e => errors.push(e.error) });
+		await until(() => existsSync(entered), "historical worker should enter the withheld RPC handshake");
+		const fleet = shared.fleet!;
+		const owner = shared.owner!;
+		assert.equal(owner.activation?.persistEntry, true);
+		await session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
+		fleet.hold(["[Relay w1] legacy-parked-before-commit"]);
+		const watch = owner.reloadWatch!;
+		// Invoke the historical timeout callback, not a constructed ParkedFleet.
+		watch.finish();
+		Reflect.get(watch, "abandon")();
+		const parked = shared.lateReload!;
+		assert.equal(parked.sessionManager, manager);
+		assert.equal(Reflect.has(parked, "sessionId"), false);
+		assert.equal(parked.key, fleet.key);
+		await parked.stopped;
+		await starting;
+		assert.equal(manager.getEntries().some(entry => entry.type === "custom" && entry.customType === relayStateType), false);
+
+		saveRelayPreferences({ defaultEnabled: false });
+		install = (await import("../../mpep/relay-mode/index.ts")).default;
+		await session.reload();
+		assert.deepEqual(errors, []);
+		const resumed = shared.fleet!;
+		assert.equal(resumed?.key, fleet.key);
+		assert.ok(session.getActiveToolNames().includes("relay_status"));
+		assert.deepEqual(resumed.listUnread("w1").map(event => event.message), ["legacy-parked-before-commit"]);
+		assert.equal(shared.lateReload, undefined);
+		assert.equal(manager.getEntries().some(entry => entry.type === "custom" && entry.customType === relayStateType && entry.data.enabled), true);
+	}));

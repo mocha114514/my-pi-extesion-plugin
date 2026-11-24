@@ -44,26 +44,34 @@ export class RelayRoster {
 	private readonly store: SlotStorage;
 	private factory: (id: string) => RelayWorkerManager;
 	private readonly changed: () => void;
+	private verifyManagerProtocol: boolean;
 
 	constructor(
 		store: SlotStorage,
 		factory: (id: string) => RelayWorkerManager,
 		changed: () => void,
+		verifyManagerProtocol = false,
 	) {
 		this.store = store;
 		// This roster owns allocation; its membership need not be read from disk on UI refreshes.
 		this.ids = new Set(store.ids());
 		this.factory = factory;
 		this.changed = changed;
+		this.verifyManagerProtocol = verifyManagerProtocol;
 	}
 
-	/** The predecessor roster has the same entries, leases and operation queue. */
+	/** A retained roster can contain managers created by different code generations. */
 	static adopt(roster: RelayRoster, factory: (id: string) => RelayWorkerManager): void {
 		Object.setPrototypeOf(roster, RelayRoster.prototype);
 		roster.factory = factory;
-		for (const entry of roster.entries.values()) {
-			if (entry.manager && !(TREE_INSTANCE_PROTOCOL in entry.manager)) entry.predecessor = true;
-		}
+		roster.verifyManagerProtocol = true;
+		for (const entry of roster.entries.values()) roster.checkManagerProtocol(entry);
+	}
+
+	private checkManagerProtocol(entry: WorkerEntry): void {
+		const manager = entry.manager as (RelayWorkerManager & { [TREE_INSTANCE_PROTOCOL]?: true }) | undefined;
+		entry.predecessor = manager && (!Object.hasOwn(manager, TREE_INSTANCE_PROTOCOL) || manager[TREE_INSTANCE_PROTOCOL] !== true)
+			? true : undefined;
 	}
 
 	rows(): RelayRosterRow[] {
@@ -358,6 +366,7 @@ export class RelayRoster {
 		this.entries.set(id, entry);
 		try {
 			entry.manager = this.factory(id);
+			if (this.verifyManagerProtocol) this.checkManagerProtocol(entry);
 			this.notify();
 			this.assertActive();
 			const result = await operation(entry.manager);

@@ -9,6 +9,8 @@ interface Observer { enter(): void; leave(): void }
 const GATES_SLOT = Symbol.for("mpep.relay-mode.legacy-prompt-gates.v1");
 const globals = globalThis as unknown as Record<symbol, unknown>;
 const gates = (globals[GATES_SLOT] ??= new WeakMap<LiveSession, PromptGate>()) as WeakMap<LiveSession, PromptGate>;
+const GENERATIONS_SLOT = Symbol.for("mpep.relay-mode.legacy-prompt-gate-generations.v1");
+const generations = (globals[GENERATIONS_SLOT] ??= new WeakMap<LiveSession, Set<PromptGate>>()) as WeakMap<LiveSession, Set<PromptGate>>;
 
 type PreflightCallback = (...result: unknown[]) => void;
 type PromptOptions = { preflightResult?: PreflightCallback };
@@ -60,12 +62,12 @@ class PromptGate {
 		const gate = this;
 		return async function (this: LiveSession, ...args: unknown[]) {
 			if (this !== gate.session) return gate.original.apply(this, args);
-			if (gate.pending++ === 0) for (const observer of gate.observers) gate.notify(observer, "enter");
+			if (gate.pending++ === 0) for (const observer of gate.observers) PromptGate.notify(observer, "enter");
 			let settled = false;
 			const settle = () => {
 				if (settled) return;
 				settled = true;
-				if (--gate.pending === 0) for (const observer of gate.observers) gate.notify(observer, "leave");
+				if (--gate.pending === 0) for (const observer of gate.observers) PromptGate.notify(observer, "leave");
 				gate.restoreIfIdle();
 			};
 			try {
@@ -80,18 +82,53 @@ class PromptGate {
 		};
 	})();
 
-	private notify(observer: Observer, event: keyof Observer): void {
+	private static notify(observer: Observer, event: keyof Observer): void {
 		try { observer[event](); }
 		catch { /* Relay observation cannot prevent or change the host's prompt. */ }
 	}
 
-	static isInstalled(gate: PromptGate, session: LiveSession): boolean {
-		return session.prompt === gate.observed;
+	static observeSession(session: LiveSession, observer: Observer): ReturnType<PromptGate["observe"]> {
+		let current = gates.get(session);
+		const retained = generations.get(session) ?? new Set<PromptGate>();
+		generations.set(session, retained);
+		if (current) retained.add(current);
+		for (const gate of retained) {
+			if (gate !== current && !gate.pending && !gate.pins && !gate.observers.size) retained.delete(gate);
+		}
+		if (!current || session.prompt !== current.observed) {
+			current = new PromptGate(session);
+			gates.set(session, current);
+		}
+		retained.add(current);
+
+		// A host can replace prompt while the detached wrapper still has work in
+		// flight. Observe all live generations, but restore/pin only their own
+		// descriptors. An old settlement cannot release a newer pending prompt.
+		const installed = current;
+		const pending = new Set<PromptGate>();
+		const detach = [...retained].map(gate => ({ gate, stop: gate.observe({
+			enter: () => {
+				const wasIdle = pending.size === 0;
+				pending.add(gate);
+				if (wasIdle) PromptGate.notify(observer, "enter");
+			},
+			leave: () => {
+				if (pending.delete(gate) && pending.size === 0) PromptGate.notify(observer, "leave");
+			},
+		}) }));
+		return (reload = false) => {
+			let unpin: (() => void) | undefined;
+			for (const { gate, stop } of detach) {
+				const release = stop(reload && gate === installed);
+				if (release) unpin = release;
+			}
+			return unpin;
+		};
 	}
 
 	observe(observer: Observer): (reload?: boolean) => (() => void) | undefined {
 		this.observers.add(observer);
-		if (this.pending) this.notify(observer, "enter");
+		if (this.pending) PromptGate.notify(observer, "enter");
 		return (reload = false) => {
 			if (!this.observers.delete(observer)) return;
 			if (!reload) {
@@ -113,6 +150,7 @@ class PromptGate {
 	private restoreIfIdle(): void {
 		if (this.pending || this.pins || this.observers.size) return;
 		if (gates.get(this.session) === this) gates.delete(this.session);
+		generations.get(this.session)?.delete(this);
 		if (this.session.prompt !== this.observed) return;
 		if (this.own) Object.defineProperty(this.session, "prompt", this.own);
 		else Reflect.deleteProperty(this.session, "prompt");
@@ -146,12 +184,7 @@ export function observeLegacyPrompt(
 			try { ctx.isIdle(); } finally { Object.defineProperty(proto, "isIdle", descriptor); }
 			const session = capture.live;
 			if (!session || typeof session.prompt !== "function") continue;
-			let gate = gates.get(session);
-			if (!gate || !PromptGate.isInstalled(gate, session)) {
-				gate = new PromptGate(session);
-				gates.set(session, gate);
-			}
-			return gate.observe({ enter, leave });
+			return PromptGate.observeSession(session, { enter, leave });
 		} catch { /* Do not compromise a third-party or frozen session object. */ }
 	}
 	return undefined;

@@ -6,19 +6,21 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { RelayRpcClient, type RpcEvent, type RpcUIResponder } from "../../mpep/relay-mode/rpc-client.ts";
+import { FleetSession } from "../../mpep/relay-mode/fleet-session.ts";
+import { RelayUnreadEvents } from "../../mpep/relay-mode/unread-events.ts";
 import type { WorkerActivity } from "../../mpep/relay-mode/worker/manager-activity.ts";
 import { COMPACT_COMMAND, type WorkerCompaction } from "../../mpep/relay-mode/worker/manager-compact.ts";
 import { RelayWorkerManager } from "../../mpep/relay-mode/worker/manager.ts";
-import { NAVIGATION_COMMAND } from "../../mpep/relay-mode/worker/navigation.ts";
-import { MAX_SETTLE_RETRIES, RELAY_COMPACT_PREFIX, SETTLE_CONFIRM_MS } from "../../mpep/relay-mode/worker/types.ts";
+import { NAVIGATION_CAPABILITY, NAVIGATION_COMMAND, NAVIGATION_PREFIX } from "../../mpep/relay-mode/worker/navigation.ts";
+import { MAX_SETTLE_RETRIES, RELAY_COMPACT_PREFIX, SETTLE_CONFIRM_MS, type RelayWorkerHooks } from "../../mpep/relay-mode/worker/types.ts";
 import { encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
 
-function managed(t: TestContext) {
+function managed(t: TestContext, hooks?: RelayWorkerHooks) {
 	const dir = mkdtempSync(join(tmpdir(), "relay-manager-mutation-"));
 	const notices: string[] = [];
 	const worker = new RelayWorkerManager("manager-mutation", "manager-mutation", dir, dir, {
 		remindIntervalPercent: 0, stallTimeoutSeconds: 0, relayPrompt: "", remindPrompt: "", filePath: "",
-	}, undefined, "off", undefined, true, { onWakeup: message => notices.push(message), onStateChange() {} });
+	}, undefined, "off", undefined, true, hooks ?? { onWakeup: message => notices.push(message), onStateChange() {} });
 	const state = worker as unknown as {
 		client: RelayRpcClient;
 		activity: WorkerActivity;
@@ -26,9 +28,12 @@ function managed(t: TestContext) {
 		status: string;
 		startupPromise?: Promise<void>;
 		spawnProcess(...args: unknown[]): Promise<boolean>;
+		acquireOwnership(): { ok: boolean };
+		dirLock: { releaseOwnership(): boolean };
+		detachListeners: Array<() => void>;
 		handleRpcEvent(client: RelayRpcClient, event: RpcEvent): void;
+		handleRpcExit(client: RelayRpcClient, code: number | null): void;
 		handleUIRequest(client: RelayRpcClient, event: Record<string, unknown>, respond: RpcUIResponder): boolean;
-		refreshStateFromRpc(): Promise<void>;
 	};
 	const client = new RelayRpcClient(dir, []);
 	const requests: Record<string, unknown>[] = [];
@@ -43,23 +48,28 @@ function managed(t: TestContext) {
 	};
 	state.client = client;
 	state.status = "idle";
-	state.refreshStateFromRpc = async () => undefined;
 	client.alive = true;
-	client.onEvent(event => state.handleRpcEvent(client, event));
-	client.onUIRequest((event, respond) => state.handleUIRequest(client, event, respond));
+	state.detachListeners.push(
+		client.onEvent(event => state.handleRpcEvent(client, event)),
+		client.onExit(code => state.handleRpcExit(client, code)),
+		client.onUIRequest((event, respond) => state.handleUIRequest(client, event, respond)),
+	);
 	const inject = (value: unknown) => wire.handleData(JSON.stringify(value) + "\n");
 	const reply = (index: number, data: unknown, error?: string) => inject({
 		type: "response", id: requests[index]?.id, command: requests[index]?.type, data, success: error === undefined, error,
 	});
 	t.after(() => {
 		state.activity.clearTimers();
+		for (const detach of state.detachListeners) detach();
 		wire.handleClose(null);
+		state.dirLock.releaseOwnership();
 		rmSync(dir, { recursive: true, force: true });
 	});
-	return { worker, state, notices, requests, inject, reply };
+	return { worker, state, notices, requests, inject, reply, disconnect: () => wire.handleClose(null) };
 }
 
-const available = (name: string) => ({ commands: [{ name, source: "extension" }] });
+const available = (name: string) => ({ commands: [{ name, source: "extension",
+	description: name === NAVIGATION_COMMAND ? NAVIGATION_CAPABILITY : undefined }] });
 
 test("cancellation removes a queued send without waiting for an unacknowledged prompt", async t => {
 	const f = managed(t);
@@ -116,8 +126,10 @@ test("a cancelled compact fences mutations until both its ACK and correlated rec
 	assert.deepEqual(f.state.compaction.snapshot(), { pending: false, lastOutcome: "ok" });
 	const sent = f.worker.sendInstruction("allowed after proof", "prompt");
 	await tick();
-	assert.equal(f.requests[2]?.message, "allowed after proof");
-	f.reply(2, { disposition: "started" });
+	assert.equal(f.requests[2]?.type, "get_state", "a late successful disposition independently schedules a stats read");
+	assert.equal(f.requests[3]?.message, "allowed after proof");
+	f.reply(3, { disposition: "started" });
+	f.reply(2, { isStreaming: true });
 	await sent;
 });
 
@@ -167,6 +179,103 @@ test("compaction preserves correlated outcomes when local cancellation races the
 	f.reply(1, undefined, "late refusal");
 	assert.deepEqual(f.state.compaction.snapshot(), { pending: false, lastOutcome: "err:late refusal" });
 	assert.equal(f.requests.length, 2, "neither local cancellation replays the command");
+});
+
+test("compaction accepts its old writer's matching receipt and ACK during retirement", async t => {
+	const f = managed(t);
+	const enteredStop = Promise.withResolvers<void>();
+	const finishStop = Promise.withResolvers<void>();
+	f.state.client.isProcessConfirmedDead = () => false;
+	f.state.client.gracefulStop = async () => { enteredStop.resolve(); await finishStop.promise; };
+	const compact = assert.rejects(f.worker.control("compact"), /compaction outcome is unknown/);
+	await tick();
+	f.reply(0, available(COMPACT_COMMAND));
+	await tick();
+	const nonce = String(f.requests[1]?.message).split(" ")[1];
+
+	const restart = assert.rejects(f.worker.control("restart"), /refusing to spawn a second writer/);
+	await enteredStop.promise;
+	try {
+		await compact;
+		f.inject({ type: "extension_ui_request", id: "retiring-noise", method: "notify", message: "old worker chatter" });
+		f.inject({ type: "extension_ui_request", id: "wrong-compact", method: "notify", message: `${RELAY_COMPACT_PREFIX}wrong:ok` });
+		f.reply(1, { disposition: "handled" });
+		assert.deepEqual(f.worker.getSnapshot().compaction, { pending: true });
+		f.inject({ type: "extension_ui_request", id: "retiring-compact", method: "notify", message: `${RELAY_COMPACT_PREFIX}${nonce}:ok` });
+		assert.deepEqual(f.worker.getSnapshot().compaction, { pending: false, lastOutcome: "ok" });
+		assert.equal(f.requests.length, 2, "a retiring writer cannot hydrate the current session");
+		assert.ok(!f.worker.getSnapshot().recentItems.some(item => item.text.includes("chatter")));
+	} finally {
+		finishStop.resolve();
+		await restart;
+	}
+});
+
+test("pipe loss after compact ACK ends only the local receipt wait", async t => {
+	const f = managed(t);
+	f.state.client.isProcessConfirmedDead = () => false;
+	const compact = assert.rejects(f.worker.control("compact"), /compaction outcome is unknown/);
+	await tick();
+	f.reply(0, available(COMPACT_COMMAND));
+	await tick();
+	f.reply(1, { disposition: "handled" });
+	await tick();
+	f.disconnect();
+	const ended = await Promise.race([compact.then(() => true), tick().then(() => false)]);
+	assert.equal(ended, true, "no outstanding prompt promise remains to interrupt the receipt wait");
+	assert.deepEqual(f.worker.getSnapshot().compaction, { pending: true });
+	assert.equal(f.worker.getSnapshot().physicalAlive, true);
+});
+
+test("late compact ACK restarts stats hydration after compaction_end could not read them", async t => {
+	const f = managed(t);
+	const cancel = new AbortController();
+	const compact = assert.rejects(f.worker.control("compact", cancel.signal), /compaction outcome is unknown/);
+	await tick();
+	f.reply(0, available(COMPACT_COMMAND));
+	await tick();
+	const nonce = String(f.requests[1]?.message).split(" ")[1];
+	cancel.abort();
+	await compact;
+	f.inject({ type: "compaction_start" });
+	f.inject({ type: "compaction_end" });
+	f.reply(2, { isCompacting: false });
+	await tick();
+	assert.equal(f.requests.length, 3, "the unconfirmed prompt blocks the first stats sample");
+	f.inject({ type: "extension_ui_request", id: "late-compact", method: "notify", message: `${RELAY_COMPACT_PREFIX}${nonce}:ok` });
+	assert.equal(f.requests.length, 3, "the receipt is not sufficient on its own");
+	f.reply(1, { disposition: "handled" });
+	assert.equal(f.requests[3]?.type, "get_state");
+	f.reply(3, { isCompacting: false });
+	await tick();
+	assert.equal(f.requests[4]?.type, "get_session_stats");
+	f.reply(4, { assistantMessages: 4, contextUsage: { tokens: 37 } });
+	await tick();
+	assert.deepEqual(f.worker.getSnapshot().compaction, { pending: false, lastOutcome: "ok" });
+	assert.equal(f.worker.getSnapshot().turns, 4);
+	assert.equal(f.worker.getSnapshot().contextTokens, 37);
+});
+
+test("successful reset does not expose the old session's compact outcome", async t => {
+	const f = managed(t);
+	assert.equal(f.state.acquireOwnership().ok, true);
+	const original = f.worker.getSnapshot().sessionId;
+	const compact = f.worker.control("compact");
+	await tick();
+	f.reply(0, available(COMPACT_COMMAND));
+	await tick();
+	const nonce = String(f.requests[1]?.message).split(" ")[1];
+	f.inject({ type: "extension_ui_request", id: "busy-compact", method: "notify", message: `${RELAY_COMPACT_PREFIX}${nonce}:busy` });
+	f.reply(1, { disposition: "handled" });
+	await assert.rejects(compact, /became busy/);
+	assert.deepEqual(f.worker.getSnapshot().compaction, { pending: false, lastOutcome: "busy" });
+
+	// Keep reset ownership, old-writer teardown and fresh metadata real; replace only process launch.
+	f.state.client.gracefulStop = async () => f.disconnect();
+	f.state.spawnProcess = async () => true;
+	assert.match(await f.worker.control("reset"), /started fresh session/);
+	assert.notEqual(f.worker.getSnapshot().sessionId, original);
+	assert.deepEqual(f.worker.getSnapshot().compaction, { pending: false });
 });
 
 test("heartbeat still probes an unconfirmed prompt after the local waiter is gone", async t => {
@@ -225,6 +334,156 @@ test("settlement recovers once an exhausted confirmation observes an idle heartb
 	assert.equal(f.state.status, "idle");
 	assert.equal(f.notices.length, 1);
 	assert.match(f.notices[0]!, /worker finished/i);
+});
+
+function endRun(f: ReturnType<typeof managed>, text: string) {
+	f.inject({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text }] }] });
+	f.inject({ type: "agent_settled" });
+}
+
+test("each terminal run is recorded once even when a follow-up outruns the idle probe", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const root = mkdtempSync(join(tmpdir(), "relay-fleet-settle-"));
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = join(root, "agent");
+	const notified: string[] = [];
+	let f!: ReturnType<typeof managed>;
+	const fleet = FleetSession.open("settle", false, root, { cwd: root }, {
+		make(_id, hooks) {
+			f = managed(t, hooks);
+			// The real parser is attached to an in-memory wire, not an OS process.
+			t.mock.method(f.worker, "startReady", async () => {});
+			t.mock.method(f.worker, "hasLiveProcess", () => true);
+			return f.worker;
+		},
+		changed() {}, wake: message => notified.push(message),
+	});
+	t.after(() => {
+		fleet.retire(); fleet.store.close();
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+		rmSync(root, { recursive: true, force: true });
+	});
+	assert.deepEqual(await fleet.restore(), []);
+	fleet.commitBinding();
+	// Read through a separate storage handle rather than the fleet's retry queue.
+	const saved = () => RelayUnreadEvents.open(fleet.store).list("w1").map(event => event.message);
+	f.inject({ type: "agent_start" });
+	endRun(f, "first result");
+	f.inject({ type: "agent_settled" });
+	assert.equal(saved().length, 1);
+	assert.match(saved()[0]!, /first result/);
+	assert.deepEqual(notified, []);
+	assert.equal(f.worker.getSnapshot().status, "running");
+
+	t.mock.timers.tick(SETTLE_CONFIRM_MS);
+	assert.equal(f.requests[0]?.type, "get_state");
+	f.inject({ type: "agent_start" });
+	f.reply(0, {});
+	await tick();
+	assert.equal(f.worker.getSnapshot().status, "running");
+	assert.deepEqual(notified, []);
+
+	endRun(f, "second result");
+	const recorded = saved();
+	assert.equal(recorded.length, 2);
+	assert.match(recorded[1]!, /second result/);
+	t.mock.timers.tick(SETTLE_CONFIRM_MS);
+	f.reply(1, {});
+	await tick();
+	f.inject({ type: "agent_settled" });
+	assert.deepEqual(notified, recorded.map(message => `[Relay w1] ${message}`));
+	assert.deepEqual(saved(), recorded, "late delivery must not record the same run again");
+	assert.equal(f.worker.getSnapshot().status, "idle");
+	assert.equal(f.worker.getSnapshot().finalOutput, "second result");
+});
+
+test("a navigation receipt re-arms settlement of a target hook run already ended", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const f = managed(t);
+	const sessionId = f.worker.getSnapshot().sessionId;
+	const targetId = "target-entry";
+	const navigation = f.worker.navigate({ targetId, expectedSessionId: sessionId, expectedInstanceId: "fixture-writer" });
+	await tick();
+	f.reply(0, available(NAVIGATION_COMMAND));
+	f.reply(1, { sessionId });
+	await tick();
+	assert.equal(f.requests[2]?.type, "prompt");
+	const nonce = String(f.requests[2]?.message).split(" ")[1]!.split(":")[0];
+	const result = { outcome: "navigated", targetId, sessionId, oldLeafId: "old-entry", newLeafId: targetId };
+	const encoded = Buffer.from(JSON.stringify(result)).toString("base64url");
+
+	f.inject({ type: "agent_start" });
+	endRun(f, "target branch result");
+	t.mock.timers.tick(SETTLE_CONFIRM_MS);
+	assert.equal(f.requests[3]?.type, "get_state");
+	f.inject({ type: "extension_ui_request", id: "nav", method: "notify", message: `${NAVIGATION_PREFIX}${nonce}:${encoded}` });
+	f.reply(2, { disposition: "handled" });
+	f.reply(3, {});
+	f.reply(4, {});
+	assert.deepEqual(await navigation, result);
+	assert.equal(f.worker.getSnapshot().status, "running", "the pre-receipt sample is stale");
+
+	t.mock.timers.tick(SETTLE_CONFIRM_MS);
+	assert.equal(f.requests[5]?.type, "get_state", "the target run still owns a settlement");
+	f.reply(5, {});
+	await tick();
+	assert.equal(f.worker.getSnapshot().status, "idle");
+	assert.equal(f.worker.getSnapshot().finalOutput, "target branch result");
+	assert.equal(f.notices.filter(message => message.includes("target branch result")).length, 1);
+});
+
+test("a slash identity read crossed by new run activity re-reads on the same writer", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const f = managed(t);
+	assert.equal(f.state.acquireOwnership().ok, true);
+	const original = f.worker.getSnapshot().sessionId;
+	const stateFor = (sessionId: string) => ({ sessionId, sessionFile: join(f.worker.dir, `${sessionId}.jsonl`) });
+	const slash = f.worker.sendInstruction("/switch", "prompt");
+	await tick();
+	f.reply(0, { disposition: "handled" });
+	await tick();
+	t.mock.timers.tick(25);
+	await tick();
+	assert.equal(f.requests[1]?.type, "get_state");
+	f.inject({ type: "agent_start" });
+	f.reply(1, stateFor("obsolete"));
+	await tick();
+	assert.equal(f.worker.getSnapshot().sessionId, original);
+	assert.equal(f.requests[2]?.type, "get_state");
+	f.reply(2, { ...stateFor("selected"), isStreaming: true });
+	assert.match(await slash, /Handled/);
+	assert.equal(f.worker.getSnapshot().sessionId, "selected");
+	assert.equal(f.worker.getSnapshot().status, "running");
+	assert.equal(f.state.activity.pendingStatsHydration, true);
+});
+
+test("a newer slash acknowledgement and its identity result are not blocked by a detached read", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const f = managed(t);
+	assert.equal(f.state.acquireOwnership().ok, true);
+	const stateFor = (sessionId: string) => ({ sessionId, sessionFile: join(f.worker.dir, `${sessionId}.jsonl`) });
+	const abort = new AbortController();
+	const older = assert.rejects(f.worker.sendInstruction("/older", "prompt", abort.signal), /delivery is unknown/i);
+	await tick();
+	abort.abort();
+	await older;
+	f.reply(0, { disposition: "handled" });
+	assert.equal(f.requests[1]?.type, "get_state");
+
+	const newer = f.worker.sendInstruction("/newer", "prompt");
+	await tick();
+	f.reply(2, { disposition: "handled" });
+	await tick();
+	t.mock.timers.tick(25);
+	await tick();
+	assert.equal(f.requests[3]?.type, "get_state");
+	f.reply(3, stateFor("newer"));
+	await newer;
+	f.reply(1, stateFor("older"));
+	await tick();
+	assert.equal(f.worker.getSnapshot().sessionId, "newer");
+	assert.equal(f.requests.length, 4, "the obsolete ACK cannot repin or start a competing retry");
 });
 
 test("out-of-order session stats cannot replace a newer sample", async t => {

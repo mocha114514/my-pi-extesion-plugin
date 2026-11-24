@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { childStatus } from "./release-children.ts";
+import { workerReleaseVerifier, type ReleaseAdmission } from "./release-authority.ts";
 import { workerReleaseRuntime, type ReleaseRuntime } from "./release-runtime.ts";
 import { fsyncDirectoryBestEffort, linkPrivateArchive } from "../storage-fs.ts";
 import { activeBranchProof } from "./archive-active-branch.ts";
@@ -12,11 +13,12 @@ export const RELEASE_COMMAND = "mpep-relay-release-idle-v2";
 export const LEGACY_RELEASE_COMMAND = "mpep-relay-release-idle";
 export const RELEASE_PREFIX = "mpep-relay-release:v2:";
 export const LEGACY_RELEASE_PREFIX = "mpep-relay-release:v1:";
-export const RELEASE_CAPABILITY = "Internal relay-mode command: verify quiescence and request clean shutdown (release proof v2).";
+export const RELEASE_CAPABILITY = "Internal relay-mode command: verify quiescence and request clean shutdown (signed admission v1, release proof v2).";
 export const RELEASE_IDENTITY_FENCE = ".release-identity-unresolved";
 export const RELEASE_IDENTITY_UNRESOLVED = "Worker session identity could not be verified after an idle release attempt. Keep the existing worker/session or explicitly reset; refusing to reopen an unverified archive.";
 
 export const RELEASE_REFUSALS = {
+	admission: "Worker did not receive a valid, fresh idle-release admission from its launching manager",
 	busy: "Worker became busy or has pending messages",
 	next_turn: "Worker has pending extension messages for the next turn",
 	next_turn_unverified: "Worker could not verify whether extension messages are queued for the next turn",
@@ -55,8 +57,8 @@ export function validateReleaseIdentity(dir: string, state: { sessionId?: unknow
 	return { sessionId, sessionFile, empty: !info };
 }
 
-export function releaseCommand(nonce: string, identity: ReleaseIdentity): string {
-	return `/${RELEASE_COMMAND} ${Buffer.from(JSON.stringify({ nonce, ...identity }), "utf8").toString("base64url")}`;
+export function releaseCommand(nonce: string, identity: ReleaseIdentity, admission: ReleaseAdmission): string {
+	return `/${RELEASE_COMMAND} ${Buffer.from(JSON.stringify({ nonce, ...identity, ...admission }), "utf8").toString("base64url")}`;
 }
 
 /** Both command tokens are protocol traffic, including the refusal-only legacy alias. */
@@ -64,7 +66,7 @@ export function isReservedReleaseCommand(command: string): boolean {
 	return command === `/${RELEASE_COMMAND}` || command === `/${LEGACY_RELEASE_COMMAND}`;
 }
 
-function decodeReleaseRequest(args: string): (Partial<ReleaseIdentity> & { nonce: string }) | undefined {
+function decodeReleaseRequest(args: string): (Partial<ReleaseIdentity & ReleaseAdmission> & { nonce: string }) | undefined {
 	if (args.length > 16_384) return;
 	try {
 		const request = JSON.parse(Buffer.from(args, "base64url").toString("utf8"));
@@ -126,7 +128,8 @@ type ReleaseSession = Pick<ExtensionContext["sessionManager"], "getSessionDir" |
 /** Finish a verified idle release synchronously; a refusal means no lazy checkpoint was left at Pi's path. */
 export function finishReleaseArchive(
 	session: ReleaseSession, identity: ReleaseIdentity, shutdown: () => void,
-): "leaf" | "checkpoint" | "shutdown_failed" | undefined {
+	finalCheck?: () => ReleaseRefusal["reason"] | undefined,
+): ReleaseRefusal["reason"] | undefined {
 	const { sessionFile, sessionId, empty } = identity;
 	let entries: ReturnType<ReleaseSession["getEntries"]>;
 	let leaf: ReturnType<ReleaseSession["getLeafId"]>;
@@ -154,6 +157,14 @@ export function finishReleaseArchive(
 			return "checkpoint";
 		}
 	}
+	// Archive work can outlast a process snapshot. External transports run independently
+	// of this JS thread. Roll back our checkpoint if the last admission check refuses.
+	let refusal: ReleaseRefusal["reason"] | undefined;
+	try { refusal = finalCheck?.(); } catch { refusal = "unverified"; }
+	if (refusal) {
+		if (discard && !discard()) throw new Error("Could not roll back the idle-release checkpoint.");
+		return refusal;
+	}
 	try {
 		shutdown();
 	} catch (error) {
@@ -165,6 +176,7 @@ export function finishReleaseArchive(
 
 /** Register only in the relay RPC worker. A release asks Pi to shut itself down, never sends EOF on a stale sample. */
 export function registerWorkerReleaseGuard(pi: ExtensionAPI, runtime: ReleaseRuntime = workerReleaseRuntime()): void {
+	const admitted = workerReleaseVerifier();
 	let committed: string | undefined;
 	pi.on("session_shutdown", (event, ctx) => {
 		if (committed && event.reason === "quit") ctx.ui.notify(`${RELEASE_PREFIX}${committed}:shutdown`, "info");
@@ -194,6 +206,7 @@ export function registerWorkerReleaseGuard(pi: ExtensionAPI, runtime: ReleaseRun
 			};
 			if (committed) return refuse("busy");
 			if (typeof sessionId !== "string" || typeof sessionFile !== "string" || typeof empty !== "boolean") return;
+			if (!admitted?.(nonce, { sessionId, sessionFile, empty }, request)) return refuse("admission");
 			const session = ctx.sessionManager;
 			let identity: ReleaseIdentity;
 			try {
@@ -205,17 +218,15 @@ export function registerWorkerReleaseGuard(pi: ExtensionAPI, runtime: ReleaseRun
 				return refuse("identity");
 			}
 			if (!ctx.isIdle() || ctx.hasPendingMessages()) return refuse("busy");
-			const children = childStatus(runtime.ownsMcpChild);
-			if (children !== "clear") return refuse(children);
-			// No await between the last checks and handing off to Pi's graceful
-			// shutdown. The manager has fenced RPC work and does not close stdin.
-			if (!ctx.isIdle() || ctx.hasPendingMessages()) return refuse("busy");
-			let pendingNextTurn: boolean | undefined;
-			try { pendingNextTurn = runtime.pendingNextTurn(ctx); } catch { /* No queue proof. */ }
-			if (pendingNextTurn !== false) return refuse(pendingNextTurn ? "next_turn" : "next_turn_unverified");
 			const failure = finishReleaseArchive(session, identity, () => {
 				committed = nonce;
 				ctx.shutdown();
+			}, () => {
+				if (!ctx.isIdle() || ctx.hasPendingMessages()) return "busy";
+				const pending = runtime.pendingNextTurn(ctx);
+				if (pending !== false) return pending ? "next_turn" : "next_turn_unverified";
+				const children = childStatus(runtime.ownsMcpChild);
+				return children === "clear" ? undefined : children;
 			});
 			if (failure) {
 				committed = undefined;

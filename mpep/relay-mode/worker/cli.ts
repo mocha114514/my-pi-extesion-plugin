@@ -3,13 +3,12 @@
  * symbiotic relay worker process.
  */
 
-import { VERSION as HOST_PI_VERSION } from "@earendil-works/pi-coding-agent";
-import * as fs from "node:fs";
+import * as piSdk from "@earendil-works/pi-coding-agent";
 import { homedir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isPluginEnabled } from "../../manager/preferences.ts";
-import { getPiInvocation } from "../rpc-client.ts";
+import { foregroundPiArgs, inspectPiRuntime } from "./pi-runtime.ts";
 import type { LaunchModelTarget } from "./launch-settings.ts";
 export { splitThinkingSuffix } from "./launch-settings.ts";
 import { isSamePath, normalizeWindowsShellPath } from "./types.ts";
@@ -22,77 +21,24 @@ export interface PiRuntimeCapabilities {
 	supportsOverlayHandleDone: boolean;
 }
 
-function findPiCoreFile(entryPath: string, fileName: string): string | undefined {
-	let dir = path.dirname(entryPath);
-	for (let depth = 0; depth < 5; depth++) {
-		const candidates = [
-			path.join(dir, "dist", "core", fileName),
-			path.join(dir, "core", fileName),
-		];
-		for (const candidate of candidates) {
-			if (fs.existsSync(candidate)) return candidate;
-		}
-		const parent = path.dirname(dir);
-		if (parent === dir) break;
-		dir = parent;
-	}
-	return undefined;
+function implementation(prototype: object | undefined, method: string): string {
+	const member = prototype && Object.getOwnPropertyDescriptor(prototype, method)?.value;
+	return typeof member === "function" ? Function.prototype.toString.call(member) : "";
 }
 
-function isModernPiVersion(version: unknown): boolean {
-	if (typeof version !== "string") return false;
-	const match = version.trim().match(/^(\d+)\.(\d+)/);
-	if (!match) return false;
-	const major = Number(match[1]);
-	const minor = Number(match[2]);
-	return major > 1 || (major === 1 && minor >= 5);
-}
-
-/**
- * Inspect the resolved Pi distribution (supporting both `dist/bundle/cli.js`
- * and `dist/cli.js` layouts) so relay-mode adapts cleanly to Pi 0.85.1 vs 1.5.2.
- * Falls back to the running host SDK's exported `VERSION` when bundled/standalone
- * distributions do not ship unpacked `core/agent-session*.js` files on disk.
- */
+/** Use the live SDK rather than stale sibling build files or a guessed version threshold. */
 export function detectPiRuntimeCapabilities(): PiRuntimeCapabilities {
-	const hostIsModern = isModernPiVersion(HOST_PI_VERSION);
-	const fallbackCaps: PiRuntimeCapabilities = {
-		hasSettleCredentialWrites: hostIsModern,
-		runsBeforeAgentStartOnCustomWakeup: hostIsModern,
-		supportsBuiltinResourcePrefix: hostIsModern,
-		supportsToolExposure: hostIsModern,
-		supportsOverlayHandleDone: hostIsModern,
+	const dispose = implementation(piSdk.AgentSessionRuntime?.prototype, "dispose");
+	const wakeup = implementation(piSdk.AgentSession?.prototype, "sendCustomMessage");
+	const resolveExtensions = implementation(piSdk.DefaultResourceLoader?.prototype, "loadExtensionPaths");
+	const showCustom = implementation(piSdk.InteractiveMode?.prototype, "showExtensionCustom");
+	return {
+		hasSettleCredentialWrites: /\.settleCredentialWrites\s*\(/.test(dispose),
+		runsBeforeAgentStartOnCustomWakeup: /messageType\s*:\s*["']custom["']/.test(wakeup),
+		supportsBuiltinResourcePrefix: resolveExtensions.includes("Unknown built-in extension:"),
+		supportsToolExposure: typeof Object.getOwnPropertyDescriptor(piSdk.AgentSession?.prototype ?? {}, "_getToolExposure")?.value === "function",
+		supportsOverlayHandleDone: showCustom.includes("extensionOverlays") && /\.hide\s*\(/.test(showCustom),
 	};
-	try {
-		const invocation = getPiInvocation([]);
-		const entry = invocation.args[0];
-		if (!entry || !fs.existsSync(entry)) {
-			return fallbackCaps;
-		}
-		const realEntry = fs.realpathSync.native?.(entry) ?? fs.realpathSync(entry);
-		const runtimePath = findPiCoreFile(realEntry, "agent-session-runtime.js");
-		const sessionPath = findPiCoreFile(realEntry, "agent-session.js");
-		const hasSettleCredentialWrites = runtimePath
-			? fs.readFileSync(runtimePath, "utf-8").includes("settleCredentialWrites")
-			: hostIsModern;
-		const sessionContent = sessionPath ? fs.readFileSync(sessionPath, "utf-8") : undefined;
-		const runsBeforeAgentStartOnCustomWakeup = sessionContent
-			? sessionContent.includes('messageType: "custom"')
-			: hostIsModern;
-		const supportsToolExposure = sessionContent
-			? sessionContent.includes("_getToolExposure")
-			: hostIsModern;
-		// Pi 1.5.2 introduced `builtin:` in `isLocalPath` and handle-owned custom overlay done().
-		return {
-			hasSettleCredentialWrites,
-			runsBeforeAgentStartOnCustomWakeup,
-			supportsBuiltinResourcePrefix: hasSettleCredentialWrites,
-			supportsToolExposure,
-			supportsOverlayHandleDone: hasSettleCredentialWrites,
-		};
-	} catch {
-		return fallbackCaps;
-	}
 }
 
 function isCliLocalResourcePath(value: string, supportsBuiltinPrefix: boolean): boolean {
@@ -115,7 +61,7 @@ function isCliLocalResourcePath(value: string, supportsBuiltinPrefix: boolean): 
 function resolveCliExtensionSource(
 	source: string,
 	launchCwd: string,
-	supportsBuiltinPrefix = detectPiRuntimeCapabilities().supportsBuiltinResourcePrefix,
+	supportsBuiltinPrefix: boolean,
 ): string {
 	// Mirror Pi's `resolveCliPaths` -> `resolvePath(value, cwd)` in `main.ts`
 	// (no Unicode-space normalization, case-sensitive `file://` and package
@@ -139,7 +85,7 @@ function resolveCliExtensionSource(
 
 /**
  * Forward relevant foreground CLI security, tool, extension, MCP, discovery,
- * extension-registered flags, and verified provider-bound inline auth flags
+ * and extension-registered flags from a verified Pi CLI, never from an SDK host,
  * while honoring `--` and skipping Pi startup-only flags cleanly.
  */
 export function buildInheritedCliArgs(
@@ -149,16 +95,14 @@ export function buildInheritedCliArgs(
 ): {
 	args: string[];
 	trailingFlags: string[];
-	apiKeyCandidate?: { provider: string; apiKey: string };
 } {
-	const argv = process.argv.slice(2);
+	const argv = foregroundPiArgs(inspectPiRuntime());
+	const supportsBuiltinPrefix = detectPiRuntimeCapabilities().supportsBuiltinResourcePrefix;
 	const args: string[] = [];
 	const trailingFlags: string[] = [];
 	let cliTrust: "--approve" | "--no-approve" | undefined;
 	let noExtensions = false;
 	const extensions: string[] = [];
-	let apiKey: string | undefined;
-	let cliProvider: string | undefined;
 
 	const BUILTIN_NO_ARG_FLAGS = new Set([
 		"--help",
@@ -249,26 +193,23 @@ export function buildInheritedCliArgs(
 			args.push("--exclude-tools", argv[++i]!);
 		} else if ((arg === "--extension" || arg === "-e") && i + 1 < argv.length) {
 			const value = argv[++i];
-			if (value) extensions.push(resolveCliExtensionSource(value, launchCwd));
+			if (value) extensions.push(resolveCliExtensionSource(value, launchCwd, supportsBuiltinPrefix));
 		} else if (arg === "--skill" && i + 1 < argv.length) {
 			const value = argv[++i];
-			if (value) args.push("--skill", resolveCliExtensionSource(value, launchCwd));
+			if (value) args.push("--skill", resolveCliExtensionSource(value, launchCwd, supportsBuiltinPrefix));
 		} else if (arg === "--prompt-template" && i + 1 < argv.length) {
 			const value = argv[++i];
-			if (value) args.push("--prompt-template", resolveCliExtensionSource(value, launchCwd));
-		} else if (arg === "--api-key") {
-			// Only Pi's built-in two-argument form can be verified as a runtime key.
-			if (i + 1 < argv.length) apiKey = argv[++i];
-		} else if (arg.startsWith("--api-key=")) {
-			// Do not let credential-looking values bypass verification as extension flags.
+			if (value) args.push("--prompt-template", resolveCliExtensionSource(value, launchCwd, supportsBuiltinPrefix));
+		} else if (arg === "--api-key" || arg.startsWith("--api-key=")) {
+			// Pi binds this generic key to its own startup selection. Even an exact
+			// foreground provider match cannot prove the child's catalog or fallback.
+			// Keep the worker on its own configured Pi credentials instead.
+			if (arg === "--api-key" && i + 1 < argv.length) i++;
+		} else if (arg === "--provider" || arg === "--model" || arg === "--models") {
+			// The slot owns the selection, and the foreground cycling list is UI-only.
+			if (i + 1 < argv.length) i++;
+		} else if (/^--(?:provider|model|models)=/.test(arg)) {
 			continue;
-		} else if (arg === "--provider" && i + 1 < argv.length) {
-			const value = argv[++i];
-			if (value) cliProvider = value;
-		} else if ((arg === "--model" || arg === "--models") && i + 1 < argv.length) {
-			// Foreground selection is already resolved in the slot snapshot. Its
-			// cycling allowlist belongs to the UI, not to independent workers.
-			i++;
 		} else if (arg === "--print" || arg === "-p" || arg === "--list-models") {
 			const next = argv[i + 1];
 			if (next !== undefined && !next.startsWith("@") && (!next.startsWith("-") || next.startsWith("---"))) {
@@ -339,20 +280,16 @@ export function buildInheritedCliArgs(
 		args.push("-e", rmEntry);
 	}
 
-	let apiKeyCandidate: { provider: string; apiKey: string } | undefined;
 	if (modelTarget?.kind === "structured") {
 		const { provider, modelId } = modelTarget;
 		// Both Pi resolvers accept a qualified ID with --provider, including
 		// IDs that themselves begin with that provider's prefix.
 		args.push("--provider", provider, "--model", `${provider}/${modelId}`);
-		if (apiKey && (!cliProvider || cliProvider.toLowerCase() === provider.toLowerCase())) {
-			apiKeyCandidate = { provider, apiKey };
-		}
 	} else if (modelTarget) {
 		// Pi resolves the original reference against the child's catalog and auth.
 		// No foreground-derived provider constraint or inline key is safe here.
 		args.push("--model", modelTarget.model);
 	}
 
-	return { args, trailingFlags, apiKeyCandidate };
+	return { args, trailingFlags };
 }

@@ -84,21 +84,36 @@ test("context_edit preserves provenance while hiding attachment bytes and Bash s
 	assert.doesNotMatch([revised, shell, toolBody, formatLatestTurns("w1", [bash, tool])].join("\n"), /CONTEXT_IMAGE_PAYLOAD|BASH_BASE64_PAYLOAD/);
 });
 test("tree and node render persisted system updates without adding them to latest conversation turns", () => {
-	const system = { role: "system", content: "base instructions", sections: { environment: "local environment" } };
+	const system = {
+		role: "system", content: `base instructions ${"x".repeat(100)}`, sections: { environment: "local environment" },
+		toolsAdded: [{ name: "initial_lookup", description: "HIDDEN_INITIAL_DESCRIPTION" }],
+	};
 	const user = { role: "user", content: "Please proceed" };
 	const update = {
 		role: "system", content: [], sections: { environment: null, workspace: "revised workspace" },
-		toolsAdded: [{ name: "inspect" }], toolsRemoved: [{ name: "old_tool" }],
+		toolsAdded: [{ name: "inspect", description: "Historical description", parameters: {
+			properties: {
+				pass: { type: "string", format: "password", default: "RAW_SCHEMA_PASSWORD" },
+				keep: { type: "number", default: 123 },
+				attachment: { type: "string", contentEncoding: "base64", default: "ENCODED_SCHEMA_EXAMPLE" },
+			},
+			examples: [{ input: { type: "image", data: "ATTACHMENT_SCHEMA_EXAMPLE" } }],
+		}, constrainedSampling: false }],
+		toolsRemoved: [{ name: "old_tool", parameters: { extra: "REMOVED_FIELDS" } }],
 	};
 	const assistant = { role: "assistant", content: "Done" };
 	const tree = [node("system", system, [node("user", user, [node("update", update, [node("done", assistant)])])])];
 	const outline = formatTreeIndex("w1", tree, "done");
-	assert.match(outline, /\[system\] system: base instructions/);
+	assert.match(outline, /\[system\] system: base instructions[^\n]*Tools added: initial_lookup/);
 	assert.match(outline, /\[update\] system: Removed system prompt section "environment"/);
 	assert.match(formatNodeDetail("w1", tree, "system"), /Role: system[\s\S]*base instructions[\s\S]*"environment":[\s\S]*local environment/);
 	const latest = formatLatestTurns("w1", [system, user, update, assistant], 1);
 	const detail = formatNodeDetail("w1", tree, "update");
 	assert.match(detail, /revised workspace[\s\S]*Tools added: inspect[\s\S]*Tools removed: old_tool/);
+	assert.match(detail, /Historical description[\s\S]*"default": "\[Sensitive value omitted\]"[\s\S]*"default": 123[\s\S]*"constrainedSampling": false/);
+	assert.match(detail, /\[Base64 data omitted\][\s\S]*\[Image omitted\]/);
+	assert.doesNotMatch(detail, /RAW_SCHEMA_PASSWORD|REMOVED_FIELDS|ENCODED_SCHEMA_EXAMPLE|ATTACHMENT_SCHEMA_EXAMPLE/);
+	assert.doesNotMatch(outline, /Historical description|RAW_SCHEMA_PASSWORD|constrainedSampling|HIDDEN_INITIAL_DESCRIPTION/);
 	assert.match(latest, /^\[USER\][\s\S]*\[WORKER\]/);
 	assert.doesNotMatch(latest, /\[SYSTEM\]|base instructions|revised workspace/);
 });

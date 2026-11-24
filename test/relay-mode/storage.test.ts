@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { RelayConfig } from "../../mpep/relay-mode/config.ts";
 import { legacyWorkerDir, mainSessionDir, rosterLockDir, workerDir } from "../../mpep/relay-mode/paths.ts";
 import { RelayRosterStore } from "../../mpep/relay-mode/roster-store.ts";
@@ -14,6 +15,7 @@ import { cleanupPreservedEphemeralWorkerDir } from "../../mpep/relay-mode/worker
 import { RelayLifecycleLock } from "../../mpep/relay-mode/worker/locks.ts";
 import { RelayWorkerManager } from "../../mpep/relay-mode/worker/manager.ts";
 import { RELEASE_CAPABILITY, RELEASE_COMMAND, RELEASE_PREFIX } from "../../mpep/relay-mode/worker/release-guard.ts";
+import { REBASE_COMPLETE_FILE } from "../../mpep/relay-mode/worker/session-files.ts";
 import { isSamePath, LEGACY_LOCK_FILE, LOCK_FILE, META_FILE, WORKER_LEASE_DIR } from "../../mpep/relay-mode/worker/types.ts";
 import { encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
 
@@ -52,10 +54,10 @@ function fixture(t: TestContext) {
 			stores.push(store);
 			return store;
 		},
-		manager(key: string, id: string, ephemeral = false) {
+		manager(key: string, id: string, ephemeral = false, model?: string) {
 			const config: RelayConfig = { relayPrompt: "", remindPrompt: "", filePath: "", remindIntervalPercent: 0, stallTimeoutSeconds: 0 };
 			const manager = new RelayWorkerManager(
-				"main", key, root, root, config, undefined, "off", false, ephemeral,
+				"main", key, root, root, config, model, "off", false, ephemeral,
 				{ onWakeup(message) { wakeups.push(message); }, onStateChange() {} },
 				undefined, undefined, [], undefined, undefined, ephemeral ? undefined : sessionFile, id,
 			);
@@ -208,6 +210,9 @@ test("retains a live old worker on the current key and safely cleans the entire 
 	assert.throws(() => f.open(key, undefined, true), /active writer/);
 	assert.equal(writer.releaseOwnership(), true);
 	assert.equal(cleanupPreservedEphemeralWorkerDir(key, f.root), true);
+	assert.ok(fs.existsSync(mainSessionDir(key, f.root)), "the obsolete cleanup must spare the reopened roster");
+	// A fresh request can now collect this closed generation.
+	assert.equal(cleanupPreservedEphemeralWorkerDir(key, f.root), true);
 	assert.equal(fs.existsSync(mainSessionDir(key, f.root)), false);
 });
 
@@ -349,6 +354,64 @@ test("legacy relocation uses the recorded cwd, never the requested launch cwd as
 	}
 });
 
+test("wake publishes an interrupted old fork, pins B, and opens its active history in real Pi", { timeout: 25_000 }, async (t) => {
+	const f = fixture(t);
+	const offline = process.env.PI_OFFLINE;
+	process.env.PI_OFFLINE = "1";
+	t.after(() => {
+		if (offline === undefined) delete process.env.PI_OFFLINE;
+		else process.env.PI_OFFLINE = offline;
+	});
+	const agent = path.join(f.root, "agent");
+	fs.mkdirSync(agent, { recursive: true });
+	fs.writeFileSync(path.join(agent, "models.json"), JSON.stringify({ providers: {
+		fixture: {
+			baseUrl: "http://127.0.0.1:1/v1", api: "openai-completions", apiKey: "relay-local-fixture",
+			models: [{ id: "offline", name: "Offline fixture", contextWindow: 8192, maxTokens: 1024 }],
+		},
+	} }));
+	const cli = path.join(repo, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js");
+	t.after(setRelayPiEntryForTest(cli));
+	process.argv = [process.execPath, cli, "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files"];
+	const key = "legacy-interrupted-fork";
+	const id = f.open(key).allocate();
+	const dir = workerDir(key, id, f.root);
+	fs.mkdirSync(dir, { recursive: true });
+	const saved = path.join(dir, "abc.jsonl");
+	const previousCwd = path.join(f.root, "previous");
+	const timestamp = new Date().toISOString();
+	const message = { role: "user", content: "offline history from A", timestamp: Date.parse(timestamp) };
+	const original = [
+		{ type: "session", version: 3, id: "abc", cwd: previousCwd, timestamp },
+		{ type: "message", id: "e1", parentId: null, timestamp, message },
+	].map(entry => JSON.stringify(entry)).join("\n") + "\n";
+	fs.writeFileSync(saved, original);
+	const stageDir = path.join(dir, ".rebase-" + process.pid + "-" + Date.now());
+	const staged = SessionManager.forkFrom(saved, f.root, stageDir, { id: "abc" }).getSessionFile()!;
+	const file = path.join(dir, path.basename(staged));
+	const backup = saved + ".rebased-" + Date.now() + ".bak";
+	fs.writeFileSync(path.join(stageDir, REBASE_COMPLETE_FILE), JSON.stringify({ target: path.basename(file), entries: 1 }));
+	const metaPath = path.join(dir, META_FILE);
+	const oldMeta = JSON.stringify({
+		sessionId: "abc", sessionFile: saved, cwd: previousCwd, mainSessionFile: f.sessionFile,
+		createdAt: Date.parse(timestamp), updatedAt: Date.parse(timestamp),
+	});
+	fs.writeFileSync(metaPath, oldMeta);
+	fs.renameSync(saved, backup);
+
+	const worker = f.manager(key, id, false, "fixture/offline");
+	assert.equal(fs.readFileSync(metaPath, "utf8"), oldMeta);
+	assert.equal(fs.existsSync(file), false);
+	await worker.startReady();
+	assert.deepEqual((await worker.fetchMessages())[0], message);
+	const pin = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+	assert.ok(isSamePath(pin.sessionFile, file));
+	assert.equal(pin.pinFormat, "exact-v1");
+	assert.equal(fs.existsSync(saved), false);
+	assert.equal(fs.existsSync(staged), false);
+	assert.equal(fs.readFileSync(backup, "utf8"), original);
+});
+
 test("wake warns, preserves a torn transcript, and pins the valid prefix before starting Pi", async (t) => {
 	const f = fixture(t);
 	fakePi(t, f.root);
@@ -359,6 +422,8 @@ test("wake warns, preserves a torn transcript, and pins the valid prefix before 
 	const saved = path.join(dir, "abc.jsonl");
 	const prefix = `${JSON.stringify({ type: "session", version: 3, id: "abc", cwd: f.root })}\n`;
 	const torn = prefix + '{"type":"message","id":';
+	const backup = saved + ".rebased-1.bak";
+	fs.writeFileSync(backup, prefix);
 	fs.writeFileSync(saved, torn);
 	fs.writeFileSync(path.join(dir, META_FILE), JSON.stringify({ sessionId: "abc", sessionFile: saved, cwd: f.root, mainSessionFile: f.sessionFile }));
 	const manager = f.manager(key, id);
@@ -368,6 +433,7 @@ test("wake warns, preserves a torn transcript, and pins the valid prefix before 
 	assert.equal(path.dirname(recovered), dir);
 	assert.equal(fs.readFileSync(saved, "utf8"), torn);
 	assert.equal(fs.readFileSync(recovered, "utf8"), prefix);
+	assert.equal(fs.readFileSync(backup, "utf8"), prefix);
 	assert.equal(JSON.parse(fs.readFileSync(path.join(dir, META_FILE), "utf8")).sessionFile, recovered);
 	assert.ok(f.wakeups.some((message) => message.includes(saved) && message.includes("preserved the original unchanged")));
 	await manager.control("restart");

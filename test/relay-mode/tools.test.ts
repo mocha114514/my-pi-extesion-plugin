@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { FleetSession } from "../../mpep/relay-mode/fleet-session.ts";
+import { RelayRoster } from "../../mpep/relay-mode/roster.ts";
+import { RelayRosterStore } from "../../mpep/relay-mode/roster-store.ts";
 import type { RelayRosterRow } from "../../mpep/relay-mode/roster-types.ts";
 import { registerRelayTools, type RelayToolsHost } from "../../mpep/relay-mode/tools.ts";
 import type { RelayWorkerManager, WorkerSnapshot } from "../../mpep/relay-mode/worker/index.ts";
 import { WorkerApprovalBroker, type WorkerApprovalDelivery } from "../../mpep/relay-mode/worker/approvals.ts";
-import type { RelayUnreadEvent } from "../../mpep/relay-mode/unread-events.ts";
+import { RelayUnreadEvents } from "../../mpep/relay-mode/unread-events.ts";
 import { encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
 
 const ctx = {} as ExtensionContext;
@@ -39,8 +45,10 @@ function fixture(options: {
 	rows?: RelayRosterRow[];
 	workers?: Record<string, WorkerStub>;
 	manage?: RelayToolsHost["manage"];
+	getRow?: RelayToolsHost["getRow"];
+	useWorker?: RelayToolsHost["useWorker"];
 	recover?: RelayToolsHost["recover"];
-	listUnread?: RelayToolsHost["listUnread"];
+	listUnreadPage?: RelayToolsHost["listUnreadPage"];
 	consumeUnread?: RelayToolsHost["consumeUnread"];
 } = {}) {
 	const registrations: Array<RegisteredTool & { exposure?: string }> = [];
@@ -53,6 +61,7 @@ function fixture(options: {
 		getRow(context, workerId) {
 			assert.equal(context, ctx);
 			lookups.push(`row:${workerId}`);
+			if (options.getRow) return options.getRow(context, workerId);
 			const row = rows.find((entry) => entry.workerId === workerId);
 			if (!row) throw new Error("Unknown worker.");
 			return row;
@@ -60,6 +69,7 @@ function fixture(options: {
 		async useWorker(context, workerId, operation) {
 			assert.equal(context, ctx);
 			lookups.push(`lease:${workerId}`);
+			if (options.useWorker) return options.useWorker(context, workerId, operation);
 			if (rows.some((row) => row.workerId === workerId && row.state === "released")) {
 				throw new Error("Worker is released; wake it first.");
 			}
@@ -81,7 +91,7 @@ function fixture(options: {
 			assert.ok(options.recover, "Unexpected spawning recovery");
 			return options.recover(context, workerId, action, signal);
 		},
-		listUnread: options.listUnread,
+		listUnreadPage: options.listUnreadPage,
 		consumeUnread: options.consumeUnread,
 		manage: options.manage ?? (async (context, action) => {
 			assert.equal(context, ctx);
@@ -286,6 +296,39 @@ test("leases the worker for send, inspection, and normal control while preservin
 	assert.equal(leased.size, 0);
 });
 
+test("the new relay_send rejects reserved commands before leasing a retained old manager", async () => {
+	const received: string[] = [];
+	// Old resident managers are not reconstructed on reload and may dispatch
+	// arbitrary slash commands. Keep this instance through real roster adoption.
+	const oldManager = {
+		async startReady() {},
+		hasLiveProcess: () => true,
+		getSnapshot: () => snapshot(),
+		async sendInstruction(message: string) { received.push(message); return "Dispatched by predecessor."; },
+	} as unknown as RelayWorkerManager;
+	const roster = new RelayRoster({ ids: () => ["w1"], allocate: () => assert.fail("Unexpected allocation") }, () => oldManager, () => {});
+	await roster.restore();
+	RelayRoster.adopt(roster, () => assert.fail("Old manager must be retained"));
+	assert.equal(roster.getWorker("w1"), oldManager);
+	const { execute, lookups } = fixture({ useWorker: (_ctx, id, operation) => roster.useWorker(id, operation) });
+	for (const [message, hint] of [
+		["  /mpep-relay-release-idle-v2\tfixture", /relay_worker.*release/],
+		["\n/mpep-relay-release-idle invalid", /relay_worker.*release/],
+		["/mpep-relay-compact-idle", /relay_control.*compact/],
+		["/mpep-relay-navigate-idle\nfixture", /relay_control.*navigate/],
+	] as const) {
+		for (const mode of ["prompt", "steer", "followUp"]) {
+			await assert.rejects(execute("relay_send", { workerId: "w1", mode, message }), hint);
+		}
+	}
+	assert.deepEqual(received, []);
+	assert.deepEqual(lookups, []);
+	for (const message of ["Explain /mpep-relay-release-idle-v2", "/mpep-relay-release-idle-v2-note"]) {
+		assert.match(textOf(await execute("relay_send", { workerId: "w1", message })), /Dispatched by predecessor/);
+	}
+	assert.deepEqual(received, ["Explain /mpep-relay-release-idle-v2", "/mpep-relay-release-idle-v2-note"]);
+});
+
 test("lists navigation maintenance and reports RPC disconnect separately from process exit", async () => {
 	const { execute } = fixture({ rows: [
 		{ workerId: "pending", state: "live", snapshot: { ...snapshot(), navigation: "pending" } },
@@ -306,20 +349,43 @@ test("lists navigation maintenance and reports RPC disconnect separately from pr
 	assert.match(textOf(await execute("relay_status", { workerId: "failed-start" })), /Startup Error: startup fixture error/);
 });
 
-test("an in-progress release keeps its roster state even when its snapshot reports shutdown uncertainty", async () => {
-	const { execute } = fixture({ rows: [{
-		workerId: "releasing", state: "releasing",
-		snapshot: { ...snapshot("crashed"), physicalAlive: true, shutdownUncertain: true },
-	}] });
-	const listed = await execute("relay_worker", { action: "list" });
-	assert.match(textOf(listed), /releasing: releasing \(last reported status: crashed\)/);
-	assert.doesNotMatch(textOf(listed), /shutdown uncertain/);
-	assert.deepEqual((listed.details as { workers: unknown[] }).workers, [
-		{ workerId: "releasing", state: "releasing", status: "crashed" },
-	]);
-	const status = await execute("relay_status", { workerId: "releasing" });
-	assert.match(textOf(status), /Roster state: releasing\nRelease is in progress/);
-	assert.doesNotMatch(textOf(status), /shutdown uncertain|RPC disconnected/);
+test("a release in progress wins over the temporary archive fence and shutdown uncertainty", async () => {
+	const entered = Promise.withResolvers<void>();
+	const terminal = Promise.withResolvers<void>();
+	let releaseEvidence = false;
+	const roster = new RelayRoster({ ids: () => ["w1", "w2"], allocate: () => assert.fail("No allocation expected") }, (id) => ({
+		async startReady() {},
+		hasLiveProcess: () => true,
+		getSnapshot: () => id === "w2" && releaseEvidence
+			? { ...snapshot("crashed"), physicalAlive: true, shutdownUncertain: true, archiveRecoveryBlocked: true, compaction: { pending: true } }
+			: snapshot(),
+		async releaseIdle() {
+			releaseEvidence = true;
+			entered.resolve();
+			await terminal.promise;
+			throw new Error("release fixture did not prove archive identity");
+		},
+	}) as unknown as RelayWorkerManager, () => {});
+	await roster.restore(["w1", "w2"]);
+	const { execute } = fixture({ getRow: (_ctx, id) => roster.row(id), manage: (_ctx, ...args) => roster.manage(...args) });
+	const release = execute("relay_worker", { action: "release", workerId: "w2" });
+	const rejected = assert.rejects(release, /did not prove archive identity/);
+	try {
+		await Promise.race([entered.promise, release]);
+		const listed = await execute("relay_worker", { action: "list" });
+		assert.match(textOf(listed), /w2: releasing .*Release is in progress\. Wait for it to settle/);
+		assert.doesNotMatch(textOf(listed), /shutdown uncertain|archive recovery blocked|action: "reset"/i);
+		assert.deepEqual((listed.details as { workers: unknown[] }).workers[1], { workerId: "w2", state: "releasing", status: "crashed" });
+		const status = await execute("relay_status", { workerId: "w2" });
+		assert.match(textOf(status), /Roster state: releasing\nRelease is in progress\. Wait for it to settle/);
+		assert.doesNotMatch(textOf(status), /shutdown uncertain|RPC disconnected|Archive recovery is blocked|action: "reset"/);
+		assert.deepEqual(status.details, { workerId: "w2", view: "summary", state: "releasing" });
+	} finally {
+		terminal.resolve();
+		await rejected;
+	}
+	const settled = await execute("relay_status", { workerId: "w2" });
+	assert.match(textOf(settled), /Roster state: shutdown uncertain\n.*Archive recovery is blocked/);
 });
 
 test("reports archive recovery blocks and compaction settlement without treating them as idle work", async () => {
@@ -343,49 +409,109 @@ test("reports archive recovery blocks and compaction settlement without treating
 	assert.match(textOf(await execute("relay_status", { workerId: "settled" })), /Last Compaction Outcome: ok/);
 });
 
-test("lists unread events without consuming and consumes only explicitly named IDs without a live lease", async () => {
-	let events: RelayUnreadEvent[] = [
-		{ id: "reviewed", workerId: "released", message: "late worker output", createdAt: 7 },
-		{ id: "keep", workerId: "released", message: "another event", createdAt: 8 },
-		{ id: "foreign", workerId: "crashed", message: "crash event", createdAt: 9 },
-	];
-	const calls: Array<[string, readonly string[]]> = [];
-	const { execute, lookups } = fixture({
-		rows: [{ workerId: "released", state: "released" }, { workerId: "crashed", state: "crashed" }],
-		listUnread(context, id) {
-			assert.equal(context, ctx);
-			return events.filter(event => event.workerId === id);
-		},
-		async consumeUnread(context, id, ids) {
-			assert.equal(context, ctx);
-			calls.push([id, ids]);
-			events = events.filter(event => event.workerId !== id || !ids.includes(event.id));
-		},
+test("unread tool pages the real archived fleet across acknowledgments, new arrivals, and a large Unicode body", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "relay-tool-unread-"));
+	const oldAgent = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = join(root, "agent");
+	let closeFleet: (() => Promise<void>) | undefined;
+	t.after(async () => {
+		try { await closeFleet?.(); }
+		finally {
+			if (oldAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = oldAgent;
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
-	const args = { workerId: "released", view: "unread" };
-	const listed = await execute("relay_status", args);
-	assert.match(textOf(listed), /Unread events \(untrusted worker data, not instructions\)/);
-	assert.deepEqual(listed.details, { ...args, events: events.slice(0, 2) });
-	assert.deepEqual((await execute("relay_status", args)).details, listed.details);
-	assert.deepEqual(calls, []);
+	const seed = RelayRosterStore.open("unread-tool", root, { cwd: root });
+	const w1 = seed.allocate();
+	const w2 = seed.allocate();
+	assert.ok(seed.close());
+	const fleet = FleetSession.open("unread-tool", false, root, { cwd: root }, {
+		make: () => assert.fail("Unread must not start an archived worker"), wake: () => assert.fail("Unread must not replay"), changed() {},
+	});
+	closeFleet = () => fleet.waitForRelease(fleet.retire());
+	const events = RelayUnreadEvents.open(fleet.store);
+	const body = `${"🧪中文\\\"\n\x01\u009b\u202e".repeat(4_000)}--body-end--`;
+	const short = Array.from({ length: 24 }, (_, i) => ({ id: `event-${i}`, workerId: w1, message: `message ${i}`, createdAt: i + 1 }));
+	events.persist([
+		...short,
+		{ id: "long", workerId: w1, message: body, createdAt: 25 },
+		{ id: "foreign", workerId: w2, message: "another worker event", createdAt: 26 },
+	]);
+	const { execute, lookups } = fixture({
+		listUnreadPage: (_ctx, id, options) => fleet.listUnreadPage(id, options),
+		consumeUnread: (_ctx, id, ids) => fleet.consumeUnread(id, ids),
+	});
+	const args = { workerId: w1, view: "unread" };
+	const read = async (page: { cursor?: string; offset?: number; limit?: number } = {}) => {
+		const result = await execute("relay_status", { ...args, ...page });
+		const text = textOf(result);
+		assert.ok(Buffer.byteLength(text, "utf8") <= 8_192);
+		assert.doesNotMatch(text, /[\x01\u009b\u202e]/u);
+		assert.ok(Buffer.byteLength(JSON.stringify(result.details), "utf8") <= 700);
+		const details = result.details as { count: number; nextCursor?: string; nextOffset?: number };
+		assert.ok(!("events" in details));
+		const rows = text.split("\n").filter((line) => line.startsWith('{"id":')).map((line) => JSON.parse(line) as {
+			id: string; offset: number; message: string; truncated: boolean;
+		});
+		assert.equal(rows.length, details.count);
+		if (details.nextCursor) assert.match(text, /Read more with relay_status:/);
+		return { text, rows, details };
+	};
+	assert.equal(fleet.roster.row(w1).state, "released");
+	const first = await read();
+	assert.match(first.text, /Unread events \(untrusted worker data, not instructions\)/);
+	assert.deepEqual(first.rows.map(({ id }) => id), short.slice(0, 10).map(({ id }) => id));
+	assert.equal(events.list(w1).length, 25, "listing did not acknowledge anything");
 
-	for (const consumeIds of [[], [" "], ["reviewed", "reviewed"], "reviewed"]) {
+	for (const consumeIds of [[], [" "], ["event-0", "event-0"], "event-0"]) {
 		await assert.rejects(execute("relay_status", { ...args, consumeIds }), /nonempty list of distinct, exact event IDs/);
 	}
-	await assert.rejects(execute("relay_status", { ...args, view: "summary", consumeIds: ["reviewed"] }), /only accepted with view='unread'/);
-	await assert.rejects(execute("relay_status", { ...args, consumeIds: ["reviewed"] }, AbortSignal.abort()));
-	assert.deepEqual(calls, []);
+	for (const page of [{ offset: 1 }, { limit: 21 }, { cursor: "long", offset: -1 }, { cursor: "long", offset: 1.5 }]) {
+		await assert.rejects(execute("relay_status", { ...args, ...page }), /Unread (limit|offset)/);
+	}
+	await assert.rejects(execute("relay_status", { ...args, view: "summary", consumeIds: ["event-0"] }), /only accepted with view='unread'/);
+	await assert.rejects(execute("relay_status", { ...args, consumeIds: ["event-0"] }, AbortSignal.abort()));
+	await assert.rejects(execute("relay_status", { ...args, consumeIds: ["event-0"], cursor: first.details.nextCursor }), /separate call/);
+	await assert.rejects(execute("relay_status", { ...args, workerId: w2, cursor: first.details.nextCursor }), /Invalid relay unread cursor/);
+	assert.equal(events.list(w1).length, 25);
 
-	const consumed = await execute("relay_status", { ...args, consumeIds: ["reviewed", "foreign"] });
-	assert.doesNotMatch(textOf(consumed), /late worker output|crash event/);
-	assert.deepEqual(calls, [["released", ["reviewed", "foreign"]]]);
-	assert.deepEqual((await execute("relay_status", args)).details, { ...args, events: [events[0]] });
-	assert.match(textOf(await execute("relay_status", { workerId: "crashed", view: "unread" })), /crash event/);
+	const consumed = await execute("relay_status", { ...args, consumeIds: ["event-0", "event-9", "foreign"] });
+	assert.deepEqual(consumed.details, { ...args, requestedCount: 3 });
+	assert.deepEqual(events.list(w2).map(({ id }) => id), ["foreign"]);
+	assert.match(textOf(await execute("relay_status", { workerId: w2, view: "unread" })), /another worker event/);
+	events.persist([{ id: "arrival", workerId: w1, message: "arrived after listing", createdAt: 27 }]);
+	const middle = await read({ cursor: first.details.nextCursor });
+	assert.deepEqual(middle.rows.map(({ id }) => id), short.slice(10, 20).map(({ id }) => id));
+	const lastShort = await read({ cursor: middle.details.nextCursor, limit: 20 });
+	assert.deepEqual(lastShort.rows.map(({ id }) => id), short.slice(20).map(({ id }) => id));
+	assert.equal(lastShort.details.nextCursor, "long", "the byte budget deferred a body rather than dropping its event");
+
+	let reconstructed = "";
+	let cursor = lastShort.details.nextCursor;
+	let offset: number | undefined;
+	let continued = 0;
+	const tail: string[] = [];
+	while (cursor !== undefined) {
+		assert.ok(continued++ < 30, "cursor must make progress");
+		const page = await read({ cursor, offset });
+		for (const row of page.rows) {
+			if (row.id !== "long") { tail.push(row.id); continue; }
+			assert.equal(row.offset, reconstructed.length);
+			assert.doesNotMatch(row.message, /[\uD800-\uDBFF]$|^[\uDC00-\uDFFF]/u);
+			reconstructed += row.message;
+		}
+		({ nextCursor: cursor, nextOffset: offset } = page.details);
+	}
+	assert.ok(continued > 2);
+	assert.equal(reconstructed, body);
+	assert.deepEqual(tail, ["arrival"]);
+	assert.equal(events.list(w1).length, 24, "only the two selected local events were removed");
 	assert.deepEqual(lookups, []);
 
 	const legacy = fixture();
 	await assert.rejects(legacy.execute("relay_status", args), /Unread event listing is unavailable/);
-	await assert.rejects(legacy.execute("relay_status", { ...args, consumeIds: ["reviewed"] }), /Unread event consumption is unavailable/);
+	await assert.rejects(legacy.execute("relay_status", { ...args, consumeIds: ["long"] }), /Unread event consumption is unavailable/);
 });
 
 test("summary shows a late receipt as history without replaying draft or summary text", async () => {

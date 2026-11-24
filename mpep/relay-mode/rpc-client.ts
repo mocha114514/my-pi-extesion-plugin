@@ -8,13 +8,11 @@
  */
 
 import type { ChildProcess } from "node:child_process";
-import * as fs from "node:fs";
 import { homedir } from "node:os";
-import { getPackageDir } from "@earendil-works/pi-coding-agent";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { launchRelayProcess, type RelayProcessContainment } from "./process-containment.ts";
+import { inspectPiRuntime } from "./worker/pi-runtime.ts";
 import { parseTreeChannel, readTreeChannel, TREE_CHANNEL_PREFIX, TreeInspectionError, type TreeChannel, type VerifiedTree } from "./worker/tree-protocol.ts";
 
 function anchorAgentDir(raw: string): string {
@@ -75,100 +73,21 @@ export type RpcUIResponse = { value: string } | { cancelled: true };
 export type RpcUIResponder = (response: RpcUIResponse) => Promise<boolean>;
 export type RpcUIRequestHandler = (request: Record<string, unknown>, respond: RpcUIResponder) => boolean;
 
-const PI_PACKAGE_NAME = "@earendil-works/pi-coding-agent";
 let testPiEntry: string | undefined;
 
-/** Explicit fixture injection; argv[1] remains available for tests of host flag forwarding. */
+/** Override only the subprocess executable entry, never foreground CLI identity. */
 export function setRelayPiEntryForTest(entry: string): () => void {
 	const previous = testPiEntry;
 	testPiEntry = path.resolve(entry);
 	return () => { testPiEntry = previous; };
 }
 
-function existingFile(file: string | undefined): string | undefined {
-	if (!file) return undefined;
-	try {
-		const resolved = fs.realpathSync.native(file);
-		return fs.statSync(resolved).isFile() ? resolved : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-function bundledBunEntry(): string | undefined {
-	if (!process.versions.bun) return;
-	// Bun.main is authoritative when present; argv can be changed by the host.
-	const bun = (globalThis as { Bun?: { main?: string; isStandaloneExecutable?: boolean } }).Bun;
-	const main = bun?.main ?? process.argv[1];
-	const entry = /^(?:\/\$bunfs\/|[a-z]:\/~BUN\/)(.*)$/i.exec(main?.replaceAll("\\", "/") ?? "")?.[1];
-	// Newer Bun versions can report standalone mode even if the path format
-	// changes. An unrecognizable compiled entry is never used as an interpreter.
-	return entry ?? (bun?.isStandaloneExecutable === true ? "" : undefined);
-}
-
-function isStandalonePi(entry: string, root: string): boolean {
-	// Pi's multi-entry Bun builds use its dedicated bun/cli entry and ship the
-	// coding-agent manifest alongside pi(.exe). A virtual entry alone is just
-	// evidence of a compiled executable, not evidence that it runs Pi's CLI.
-	return /^root\/(?:(?:dist|src)\/)?bun\/cli\.[jt]s$/.test(entry) &&
-		/^pi(?:\.exe)?$/i.test(path.basename(process.execPath)) &&
-		root === fs.realpathSync.native(path.dirname(process.execPath));
-}
-
-function hostPiPackage(): string {
-	// The host SDK uses PI_PACKAGE_DIR for assets, not executable selection.
-	const assets = process.env.PI_PACKAGE_DIR;
-	try {
-		if (assets !== undefined) delete process.env.PI_PACKAGE_DIR;
-		return fs.realpathSync.native(getPackageDir());
-	} finally {
-		if (assets !== undefined) process.env.PI_PACKAGE_DIR = assets;
-	}
-}
-
 /** Invoke the writer directly so containment publishes the Pi PID, never a shell/shim PID. */
 export function getPiInvocation(extraArgs: string[]): { command: string; args: string[] } {
-	const invocation = (entryArgs: string[]) => ({ command: process.execPath, args: [...entryArgs, ...extraArgs] });
-	if (testPiEntry) return invocation([testPiEntry]);
-	if (process.getBuiltinModule?.("node:sea")?.isSea() === true) {
-		throw new Error("Cannot launch a relay worker from an unverified Node single-executable host.");
-	}
-
-	// In an embedded SDK process argv[1] can be the unrelated host application.
-	// Only use layout files from the package that provided the loaded SDK.
-	const root = hostPiPackage();
-	const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-	if (manifest.name !== PI_PACKAGE_NAME) throw new Error("Cannot identify the host Pi SDK for a relay worker.");
-	const bundledEntry = bundledBunEntry();
-	if (bundledEntry !== undefined) {
-		if (isStandalonePi(bundledEntry, root)) return invocation([]);
-		// A compiled host is not a general script interpreter. Passing it the
-		// installed SDK's CLI path can still run the unrelated host again.
-		throw new Error("Cannot launch a relay worker from an unverified Bun standalone host.");
-	}
-	const packageFile = (relative: string) => {
-		const file = existingFile(path.resolve(root, relative));
-		if (!file) return undefined;
-		const fromRoot = path.relative(root, file);
-		return !path.isAbsolute(fromRoot) && fromRoot !== ".." && !fromRoot.startsWith(`..${path.sep}`) ? file : undefined;
-	};
-	const bin = typeof manifest.bin === "string" ? manifest.bin : manifest.bin?.pi;
-	const installed = (typeof bin === "string" ? packageFile(bin) : undefined) ?? packageFile("dist/cli.js");
-	const bun = Boolean(process.versions.bun);
-	const source = packageFile(bun ? "src/bun/cli.ts" : "src/cli.ts");
-	const sourceIndex = packageFile("src/index.ts");
-	let sdkEntry: string | undefined;
-	if (sourceIndex) {
-		try { sdkEntry = existingFile(fileURLToPath(import.meta.resolve(PI_PACKAGE_NAME))); }
-		catch { /* An embedded resolver need not expose a filesystem URL. */ }
-	}
-	if (source && (!installed || (sourceIndex && sourceIndex === sdkEntry) || source === existingFile(process.argv[1]))) {
-		if (bun) return invocation([source]);
-		const resolver = packageFile("src/experimental/source-resolver.ts");
-		if (resolver) return invocation(["--import", pathToFileURL(resolver).href, source]);
-	}
-	if (installed) return invocation([installed]);
-	throw new Error("Cannot locate the Pi CLI entrypoint for a relay worker.");
+	if (testPiEntry) return { command: process.execPath, args: [testPiEntry, ...extraArgs] };
+	const runtime = inspectPiRuntime();
+	if (!runtime.launch) throw new Error(runtime.diagnostic);
+	return { command: runtime.launch.command, args: [...runtime.launch.args, ...extraArgs] };
 }
 
 export class RelayRpcClient {

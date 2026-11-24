@@ -149,7 +149,9 @@ export class RelayLifecycleLock {
 					const obsolete = path.join(this.dir, entry);
 					if (!fs.lstatSync(obsolete).isDirectory()) continue;
 					const contents = fs.readdirSync(obsolete);
-					if (staging && contents.length === 0) {
+					if (contents.length === 0) {
+						// A previous prune may have unlinked owner.json before its
+						// rmdir failed. Only an obsolete path qualifies, never the head.
 						fs.rmdirSync(obsolete);
 						continue;
 					}

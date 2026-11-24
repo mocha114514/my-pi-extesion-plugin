@@ -9,15 +9,65 @@ function isBranchEntry(value: unknown): value is BranchEntry {
 		(entry.parentId === null || (typeof entry.parentId === "string" && entry.parentId.length > 0));
 }
 
-/** A legacy relocation must have a complete, unambiguous path back from its persisted tip. */
-export function recordedBranchProof(): { visit(entry: unknown): void; complete(): boolean } {
-	const parents = new Map<string, string | null>();
+function record(value: unknown): Record<string, unknown> | undefined {
+	return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function messageContent(content: unknown, kinds: readonly string[]): boolean {
+	return Array.isArray(content) && content.every((value) => {
+		const part = record(value);
+		if (!part || typeof part.type !== "string" || !kinds.includes(part.type)) return false;
+		switch (part.type) {
+			case "text": return typeof part.text === "string";
+			case "image": return typeof part.data === "string" && typeof part.mimeType === "string";
+			case "thinking": return typeof part.thinking === "string";
+			case "toolCall": return typeof part.id === "string" && typeof part.name === "string" && !!record(part.arguments);
+			default: return false;
+		}
+	});
+}
+
+function usableContextEntry(entry: Record<string, unknown>, version: number): boolean {
+	if (entry.type === "custom_message") {
+		return typeof entry.customType === "string" && (entry.content == null || typeof entry.content === "string" ||
+			messageContent(entry.content, ["text", "image"]));
+	}
+	if (entry.type === "compaction" || entry.type === "branch_summary") return typeof entry.summary === "string";
+	if (entry.type !== "message") return true;
+	const message = record(entry.message);
+	if (!message) return false;
+	const { role, content } = message;
+	// Pi's context builder normalizes nullish content for the three core roles,
+	// but cannot repair a missing message object or non-message-shaped content.
+	switch (role) {
+		case "user": return content == null || typeof content === "string" || messageContent(content, ["text", "image"]);
+		case "assistant": return typeof message.provider === "string" && typeof message.model === "string" &&
+			(content == null || messageContent(content, ["text", "thinking", "toolCall"]));
+		case "toolResult": return typeof message.toolCallId === "string" && typeof message.toolName === "string" &&
+			(content == null || messageContent(content, ["text", "image"]));
+		case "bashExecution": return typeof message.command === "string" && typeof message.output === "string";
+		case "compactionSummary": case "branchSummary": return typeof message.summary === "string";
+		case "hookMessage": if (version >= 3) return false; // Pi only renames this role during v1/v2 migration.
+			// fall through
+		case "custom": return typeof message.customType === "string" &&
+			(typeof content === "string" || messageContent(content, ["text", "image"]));
+		default: return false;
+	}
+}
+
+/** Prove the persisted tip can be loaded by Pi, including the payloads on its active path. */
+export function recordedBranchProof(version = 3): { visit(entry: unknown): void; complete(): boolean } {
+	const parents = new Map<string, { id: string | null; usable: boolean }>();
 	let leaf: string | null = null;
 	let valid = true;
 	return {
-		visit(entry) {
+		visit(value) {
+			const entry = record(value);
+			if (!entry || (entry.type === "message" && !record(entry.message))) { valid = false; return; }
+			// Pi v1 had no tree: migration puts every record on a linear path.
+			if (version === 1) { valid &&= usableContextEntry(entry, version); return; }
 			if (!isBranchEntry(entry) || parents.has(entry.id)) { valid = false; return; }
-			parents.set(entry.id, entry.parentId);
+			parents.set(entry.id, { id: entry.parentId, usable: usableContextEntry(entry, version) });
 			leaf = entry.id;
 		},
 		complete() {
@@ -25,9 +75,9 @@ export function recordedBranchProof(): { visit(entry: unknown): void; complete()
 			const seen = new Set<string>();
 			for (let id = leaf; id !== null;) {
 				const parent = parents.get(id);
-				if (parent === undefined || seen.has(id)) return false;
+				if (!parent?.usable || seen.has(id)) return false;
 				seen.add(id);
-				id = parent;
+				id = parent.id;
 			}
 			return true;
 		},

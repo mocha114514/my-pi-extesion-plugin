@@ -84,23 +84,32 @@ test("observer failures cannot interrupt the prompt or mask its rejection", asyn
 
 test("a reload observes a replacement prompt instead of subscribing to the detached wrapper", async () => {
 	const manager = {};
+	const stop = new Map<string, () => void>();
+	const deferred = (key: string) => new Promise<void>(resolve => stop.set(key, resolve));
 	const session = Object.create(AgentSession.prototype, {
 		sessionManager: { value: manager },
-		prompt: { value: async () => {}, configurable: true },
+		prompt: { value: () => deferred("old"), configurable: true },
 	});
 	const ctx = { sessionManager: manager, isIdle: () => session.isIdle } as ExtensionContext;
-	const unpin = observeLegacyPrompt(ctx, () => {}, () => {})?.(true);
-	assert.ok(unpin);
-	const replacement = async () => {};
+	const before = observeLegacyPrompt(ctx, () => {}, () => {})!;
+	const old = session.prompt("old");
+	const unpin = before(true)!;
+	const replacement = () => deferred("new");
 	session.prompt = replacement;
 	const events: string[] = [];
 	const detach = observeLegacyPrompt(ctx, () => events.push("enter"), () => events.push("leave"));
 	assert.ok(detach);
 	try {
 		unpin();
-		await session.prompt("sample");
+		assert.deepEqual(events, ["enter"], "replacement must inherit the detached wrapper's existing preflight");
+		const next = session.prompt("new");
+		stop.get("old")!();
+		await old;
+		assert.deepEqual(events, ["enter"], "settling the old wrapper cannot release the replacement's preflight");
+		stop.get("new")!();
+		await next;
 		assert.deepEqual(events, ["enter", "leave"]);
-	} finally { detach(); unpin(); }
+	} finally { detach(); unpin(); for (const resolve of stop.values()) resolve(); }
 	assert.equal(session.prompt, replacement);
 });
 

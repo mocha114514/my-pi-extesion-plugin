@@ -97,6 +97,38 @@ test("pruning retains unverified epoch contents but removes verified obsolete re
 	assert.ok(third.releaseOwnership());
 });
 
+test("a later prune resumes an interrupted lower epoch removal but never removes an empty head", (t) => {
+	const dir = fixture(t);
+	const first = new RelayLifecycleLock(dir);
+	assert.ok(first.acquireOwnership().ok);
+	assert.ok(first.releaseOwnership());
+	const lower = path.join(dir, "1");
+	const rmdir = fs.rmdirSync;
+	const deny = t.mock.method(fs, "rmdirSync", (...args: Parameters<typeof fs.rmdirSync>) => {
+		if (args[0] === lower) throw errorWithCode("EBUSY");
+		return rmdir(...args);
+	});
+	syncBuiltinESMExports();
+	const second = new RelayLifecycleLock(dir);
+	try {
+		assert.ok(second.acquireOwnership().ok);
+		assert.deepEqual(fs.readdirSync(lower), []);
+		assert.ok(second.releaseOwnership());
+	} finally {
+		deny.mock.restore();
+		syncBuiltinESMExports();
+	}
+
+	const third = new RelayLifecycleLock(dir);
+	assert.ok(third.acquireOwnership().ok);
+	assert.deepEqual(epochs(dir), ["3"]);
+	assert.ok(third.releaseOwnership());
+	fs.unlinkSync(path.join(dir, "3", "owner.json"));
+	assert.throws(() => new RelayLifecycleLock(dir).activePid(), /Unverified relay lease/);
+	assert.ok(!new RelayLifecycleLock(dir).acquireOwnership().ok);
+	assert.deepEqual(epochs(dir), ["3"]);
+});
+
 test("a lease remains bounded across claims and preserves its highest live or closed epoch", (t) => {
 	const dir = fixture(t);
 	for (let epoch = 1; epoch <= 32; epoch++) {

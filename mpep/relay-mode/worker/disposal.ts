@@ -12,7 +12,8 @@ const JOB_NAME = /^(?:\.retired-|\.lease-retired-|\.archive-|pending-)[0-9a-f]{8
 const DIRECT_RETRIES = Symbol.for("mpep.relay-mode.ephemeral-cleanup-retries.v2");
 const LEGACY_DIRECT_RETRIES = Symbol.for("mpep.relay-mode.ephemeral-cleanup-retries.v1");
 
-type PendingCleanup = { identity: string; detached?: true } & ({ activity: string | null } | { epoch: number });
+type CleanupPhase = { detached?: true; deleting?: never } | { detached: true; deleting: true };
+type PendingCleanup = { identity: string } & CleanupPhase & ({ activity: string | null } | { epoch: number });
 // Once the job is durable, retries must never fall back to a replacement root.
 type DirectRetries = Map<string, PendingCleanup | true>;
 
@@ -71,7 +72,8 @@ function readPending(file: string): PendingCleanup | undefined {
 		if (!fs.lstatSync(file).isFile()) throw new Error("Not a relay cleanup marker file");
 		const record = JSON.parse(fs.readFileSync(file, "utf8")) as PendingCleanup;
 		if (typeof record?.identity === "string" && /^\d+:\d+:-?\d+$/.test(record.identity) &&
-			(record.detached === undefined || record.detached === true)) {
+			(record.detached === undefined || record.detached === true) &&
+			(record.deleting === undefined || record.deleting === true && record.detached === true)) {
 			if ("activity" in record && !("epoch" in record) &&
 				(record.activity === null || typeof record.activity === "string" && record.activity)) return record;
 			if ("epoch" in record && !("activity" in record) && Number.isSafeInteger(record.epoch) && record.epoch > 0) return record;
@@ -140,15 +142,15 @@ function clearPending(file: string): void {
 	try { fs.unlinkSync(file); } catch (error) { if (!isMissing(error)) throw error; }
 }
 
+function verifyArchive(archive: string): void {
+	verifyNoRelayWriters(path.join(archive, "workers"));
+	verifyEphemeralRosterMetadata(archive);
+}
+
 function removeArchive(archive: string, expected: string): boolean {
 	const present = identity(archive);
 	if (present && present !== expected) return false;
-	if (present) {
-		verifyNoRelayWriters(path.join(archive, "workers"));
-		verifyEphemeralRosterMetadata(archive);
-		if (identity(archive) !== expected) return false;
-		fs.rmSync(archive, { recursive: true, force: true });
-	}
+	if (present) fs.rmSync(archive, { recursive: true, force: true });
 	return identity(archive) === undefined && fsyncDirectoryBestEffort(path.dirname(archive));
 }
 
@@ -177,22 +179,25 @@ function findArchive(scope: CleanupScope, file: string, current: PendingCleanup)
 function finishArchive(scope: CleanupScope, file: string, current: PendingCleanup, requireProof: boolean): boolean {
 	const archive = archivePath(file);
 	const present = findArchive(scope, file, current);
-	if (present && present !== archive) {
-		verifyNoRelayWriters(path.join(present, "workers"));
-		verifyEphemeralRosterMetadata(present);
+	if (!present && !current.detached) return !requireProof;
+	if (present && !current.deleting) {
+		// Detachment alone (including older detached markers) proves nothing
+		// about the contents. Record verification before recursive removal can
+		// partially destroy the very evidence that let us verify the archive.
+		verifyArchive(present);
 		if (identity(present) !== current.identity) return false;
-		fs.renameSync(present, archive);
-	}
-	if (!current.detached) {
-		if (!present) return !requireProof;
-		// Persist both sides of the rename before deletion so a later missing
-		// archive is proof that removal already completed.
-		if (!fsyncDirectoryBestEffort(scope.sessions)) return false;
-		writePending(file, { ...current, detached: true });
+		if (present !== archive) {
+			if (directory(archive)) return false;
+			fs.renameSync(present, archive);
+		}
+		if (identity(archive) !== current.identity || !fsyncDirectoryBestEffort(scope.sessions)) return false;
+		writePending(file, { ...current, detached: true, deleting: true });
 	} else if (!fsyncDirectoryBestEffort(scope.queue)) {
-		// A retry may be seeing the marker rename from a failed sync.
+		// A retry may see a deletion marker whose rename was not yet synced.
 		return false;
 	}
+	// A verified phase only applies to the same physical directory at the
+	// exact marker-derived path, never to a same-name successor.
 	return removeArchive(archive, current.identity);
 }
 
@@ -208,7 +213,7 @@ function processIntent(scope: CleanupScope, intent: CleanupIntent): boolean {
 		preflightArchive() {
 			const current = file && readPending(file);
 			const archive = file && current && findArchive(scope, file, current);
-			if (archive) verifyNoRelayWriters(path.join(archive, "workers"));
+			if (archive && !current.deleting) verifyNoRelayWriters(path.join(archive, "workers"));
 		},
 		inspect(root, heldGeneration) {
 			const current = file ? readPending(file) : pending;
@@ -222,7 +227,8 @@ function processIntent(scope: CleanupScope, intent: CleanupIntent): boolean {
 			if (file && "epoch" in current && (present === current.identity || current.detached || findArchive(scope, file, current))) {
 				// The numeric head advanced for maintenance, not for a reopen.
 				// Bind the proven legacy intent to activity before any further retry.
-				writePending(file, { identity: current.identity, activity: heldGeneration.activity, detached: current.detached });
+				const { epoch: _epoch, ...target } = current;
+				writePending(file, { ...target, activity: heldGeneration.activity });
 			}
 			return "ready";
 		},
@@ -233,8 +239,6 @@ function processIntent(scope: CleanupScope, intent: CleanupIntent): boolean {
 			}
 			const bound = { identity: current.identity, activity: heldGeneration.activity };
 			if (!file && "retries" in intent) {
-				// Do not arm a direct retry until both writer fences are held.
-				intent.retries.set(scope.queue, current);
 				file = path.join(scope.queue, publishIntent(scope, bound));
 				intent.retries.set(scope.queue, true);
 			}
@@ -273,6 +277,9 @@ function clean(scope: CleanupScope, retries?: DirectRetries): boolean {
 					// Do not pair a replaced directory with another generation's intent.
 					if (!original || lease.generation().activity !== activity) return true;
 					request = { identity: original, activity };
+					// Preflight can fail before either fence is held. Keep the first
+					// consistent sample so another generation cannot become the target.
+					retries.set(scope.queue, request);
 				}
 				complete = processIntent(scope, { candidate: request, retries });
 			}
@@ -299,7 +306,13 @@ function clean(scope: CleanupScope, retries?: DirectRetries): boolean {
 			try {
 				const file = path.join(scope.queue, name);
 				const present = identity(file);
-				if (present && (reserved.has(present) || !removeArchive(file, present))) complete = false;
+				if (!present) continue;
+				if (reserved.has(present)) {
+					complete = false;
+					continue;
+				}
+				verifyArchive(file);
+				if (!removeArchive(file, present)) complete = false;
 			} catch {
 				complete = false;
 			}

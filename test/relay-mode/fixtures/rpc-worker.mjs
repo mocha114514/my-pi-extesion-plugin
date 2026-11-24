@@ -27,7 +27,9 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		return;
 	}
 	const data = request.type === "get_state" ? state
-		: request.type === "get_commands" ? { commands: [{ name: releaseCommand, source: "extension", description: "Internal relay-mode command: verify quiescence and request clean shutdown (release proof v2)." }] }
+		: request.type === "get_commands" ? { commands: [{ name: releaseCommand, source: "extension", description: process.env.MPEP_RELAY_RELEASE_PUBLIC_KEY
+			? "Internal relay-mode command: verify quiescence and request clean shutdown (signed admission v1, release proof v2)."
+			: "Internal relay-mode command: verify quiescence and request clean shutdown (release proof v2)." }] }
 		: request.type === "prompt" ? { disposition: "started" } : {};
 	send({ type: "response", id: request.id, command: request.type, success: true, data });
 	if (request.type === "prompt") {

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerSigintCleanup } from "../shared/sigint.ts";
 import { FleetSession } from "./fleet-session.ts";
@@ -36,17 +37,19 @@ export interface SessionStateFallbackRecord {
 export interface ForegroundOwner {
 	readonly sessionManager: ExtensionContext["sessionManager"];
 	readonly sessionId: string;
+	// Optional only for an owner retained from an older extension generation.
+	storageKey?: string;
 	runtime?: symbol;
 	context?: ExtensionContext;
 	validityTimer?: ReturnType<typeof setInterval>;
-	onInvalidated?: () => void;
+	onInvalidated?: (reason: "pause" | "exit") => void;
 	reloadWatch?: ReloadWatch;
 	activation?: { persistEntry: boolean; key?: string };
 	releasePromptGate?: () => void;
 	legacyFallbackPending?: boolean;
 }
 
-interface ParkedFleet {
+export interface ParkedFleet {
 	key: string;
 	ids?: string[];
 	notices: string[];
@@ -56,15 +59,19 @@ interface ParkedFleet {
 	sessionManager?: ForegroundOwner["sessionManager"];
 	sessionId?: string;
 	activation?: ForegroundOwner["activation"];
+	legacyNoticeCount?: number;
+	noticeBatchId?: string;
 }
 
 interface SharedLifecycleState {
 	owner?: ForegroundOwner;
 	fleet?: FleetSession;
 	lateReload?: ParkedFleet;
+	otherParkedFleets: Set<ParkedFleet>;
+	managerTokens: WeakMap<ForegroundOwner["sessionManager"], { sessionId: string; token: string }>;
 	retiring: Set<RelayWorkerManager>;
 	retiringFleets: Map<string, Promise<void>>;
-	retiringForegrounds: Map<Promise<void>, Pick<ForegroundOwner, "sessionManager" | "sessionId">>;
+	retiringForegrounds: Map<Promise<void>, Pick<ForegroundOwner, "sessionManager" | "sessionId" | "storageKey">>;
 	preservedEphemeralKeys: Set<string>;
 	ephemeralTokens: Map<string, string>;
 	sessionStateFallback: Map<string, SessionStateFallbackRecord | boolean>;
@@ -88,6 +95,8 @@ export function getSharedLifecycle(): SharedLifecycleState {
 	if (!state) {
 		state = {
 			fleet: undefined,
+			otherParkedFleets: new Set(),
+			managerTokens: new WeakMap(),
 			retiring: new Set<RelayWorkerManager>(),
 			retiringFleets: new Map(),
 			retiringForegrounds: new Map(),
@@ -112,6 +121,8 @@ export function getSharedLifecycle(): SharedLifecycleState {
 			Reflect.deleteProperty(state, "active");
 			if (state.retiring.size || state.preservedEphemeralKeys?.size) attachGlobalSignalHandlers();
 		}
+		state.otherParkedFleets ??= new Set();
+		state.managerTokens ??= new WeakMap();
 		if (!state.retiringFleets) state.retiringFleets = new Map();
 		if (!state.retiringForegrounds) state.retiringForegrounds = new Map();
 		if (!state.preservedEphemeralKeys) state.preservedEphemeralKeys = new Set<string>();
@@ -137,33 +148,75 @@ export function getForegroundSessionId(manager: ForegroundOwner["sessionManager"
 	return manager.getSessionId() || `pid-${process.pid}`;
 }
 
-function foregroundIsObsolete(owner: ForegroundOwner): boolean {
-	const ctx = owner.context;
-	if (!owner.runtime || !ctx) return false;
+/** Compare the archive the owner actually claimed, not the mutable manager's ID alone. */
+export function matchesForeground(owner: ForegroundOwner, manager: ForegroundOwner["sessionManager"]): boolean {
+	return manager === owner.sessionManager && getForegroundSessionId(manager) === owner.sessionId &&
+		(!owner.storageKey || owner.storageKey === foregroundStorageKey(manager));
+}
+
+function ephemeralToken(manager: ForegroundOwner["sessionManager"], sessionId: string, legacyReload = false): string | undefined {
+	const shared = getSharedLifecycle();
+	const retained = shared.managerTokens.get(manager);
+	if (retained?.sessionId === sessionId) return retained.token;
+	// Predecessors kept only an ID-indexed token. Borrow it only with proof
+	// that this manager used it, never solely because the IDs match.
+	const legacy = shared.ephemeralTokens.get(sessionId);
+	if (!legacy) return undefined;
+	const owner = shared.owner;
+	if (owner?.sessionManager === manager && owner.sessionId === sessionId && !owner.storageKey) return legacy;
+	const key = buildWorkerSessionKey(sessionId, undefined, legacy);
+	if (parkedFleets().some(record => record.key === key && record.sessionManager === manager &&
+		(!record.sessionId || record.sessionId === sessionId))) return legacy;
+	// 5477dec did not record a manager and cannot authorize activation intent.
+	// Exact-key archive replay remains compatible on an actual reload only.
+	if (legacyReload && !owner && (shared.fleet?.key === key ||
+		parkedFleets().some(record => !record.sessionManager && record.key === key))) return legacy;
+}
+
+export function foregroundStorageKey(manager: ForegroundOwner["sessionManager"]): string {
+	const sessionId = getForegroundSessionId(manager);
+	const file = manager.getSessionFile?.();
+	return buildWorkerSessionKey(sessionId, file, file ? undefined : ephemeralToken(manager, sessionId));
+}
+
+function foregroundInvalidation(owner: ForegroundOwner, ctx: ExtensionContext): "pause" | "exit" | undefined {
 	try {
-		return ctx.mode !== "tui" || !ctx.hasUI || ctx.sessionManager !== owner.sessionManager ||
-			getForegroundSessionId(owner.sessionManager) !== owner.sessionId;
+		if (!matchesForeground(owner, ctx.sessionManager)) return "exit";
+		if (ctx.mode !== "tui" || !ctx.hasUI) return "pause";
 	} catch (error) {
 		// SDK dispose() invalidates the context without firing session_shutdown.
-		// An unrelated error from a custom context is not proof of invalidation.
-		return error instanceof Error && error.message.startsWith("This extension ctx is stale after session replacement or reload.");
+		if (error instanceof Error && error.message.startsWith("This extension ctx is stale after session replacement or reload.")) return "exit";
 	}
 }
 
 function reapObsoleteForeground(owner: ForegroundOwner): void {
 	const state = getSharedLifecycle();
-	if (state.owner !== owner || !foregroundIsObsolete(owner)) return;
-	owner.onInvalidated?.();
+	if (state.owner !== owner || !owner.runtime || !owner.context) return;
+	const reason = foregroundInvalidation(owner, owner.context);
+	if (!reason) return;
+	owner.onInvalidated?.(reason);
 	if (state.owner === owner) {
-		if (state.fleet) void retireFleet(state.fleet, false, false, owner);
+		if (state.fleet) {
+			if (reason === "pause") void parkFleet(state.fleet, owner);
+			else void retireFleet(state.fleet, false, false, owner);
+		}
 		releaseForeground(owner);
 	}
 }
 
+export function watchPausedForeground(owner: ForegroundOwner, ctx: ExtensionContext, onExit: () => void): () => void {
+	const timer = setInterval(() => {
+		if (foregroundInvalidation(owner, ctx) !== "exit") return;
+		clearInterval(timer);
+		onExit();
+	}, FOREGROUND_VALIDITY_CHECK_MS);
+	timer.unref?.();
+	return () => clearInterval(timer);
+}
+
 function observeForeground(owner: ForegroundOwner, ctx: ExtensionContext): void {
 	owner.context = ctx;
-	// SDK dispose() does not emit session_shutdown. Check the guarded context
-	// even if nothing else attempts to claim this foreground afterwards.
+	if (owner.validityTimer) return;
 	owner.validityTimer = setInterval(() => reapObsoleteForeground(owner), FOREGROUND_VALIDITY_CHECK_MS);
 	owner.validityTimer.unref?.();
 }
@@ -182,32 +235,63 @@ export function claimForeground(ctx: ExtensionContext, runtime: symbol, reload: 
 	const sessionId = getForegroundSessionId(sessionManager);
 	state.owner?.reloadWatch?.expireIfDue?.();
 	if (state.owner) reapObsoleteForeground(state.owner);
-	const owner = state.owner;
-	const parked = state.lateReload;
-	const parkedMatchesSession = parked?.sessionManager === sessionManager && parked.sessionId === sessionId;
-	const currentKey = () => buildWorkerSessionKey(sessionId, sessionManager.getSessionFile(), state.ephemeralTokens.get(sessionId));
-	if (!owner) {
-		const claimed: ForegroundOwner = { sessionManager, sessionId, runtime };
-		if (reload && parkedMatchesSession && parked.activation && parked.key === currentKey() &&
-			(parked.activation.key === undefined || parked.activation.key === parked.key)) {
-			claimed.activation = parked.activation;
-		}
-		state.owner = claimed;
-		observeForeground(claimed, ctx);
-		return claimed;
+	let owner = state.owner;
+	const file = sessionManager.getSessionFile?.();
+	const token = file ? undefined : ephemeralToken(sessionManager, sessionId, reload);
+	const currentKey = buildWorkerSessionKey(sessionId, file, token);
+	if (owner?.sessionManager === sessionManager && !owner.storageKey && owner.sessionId === sessionId) {
+		if (token) state.managerTokens.set(sessionManager, { sessionId, token });
+		owner.storageKey = state.fleet?.key ?? owner.activation?.key ?? currentKey;
+		migrateLegacySessionState(owner);
 	}
-	if (owner.sessionManager !== sessionManager || owner.sessionId !== sessionId) return undefined;
-	if (owner.runtime === runtime) return owner;
-	if (!reload || owner.runtime !== undefined) return undefined;
-	if (owner.activation) {
-		// A reused manager can now describe a different archive. Older live
-		// owners have no activation key, so fall back to their retained fleet.
-		const activationKey = owner.activation.key ?? state.fleet?.key ?? (parkedMatchesSession ? parked.key : undefined);
-		if (activationKey !== currentKey()) owner.activation = undefined;
+	if (owner && !matchesForeground(owner, sessionManager)) {
+		if (owner.runtime || owner.sessionManager !== sessionManager) return undefined;
+		// The same manager changed archives during reload. Release the old
+		// ownership, but leave its handoff available for a proven store import.
+		if (state.fleet) void parkFleet(state.fleet, owner);
+		releaseForeground(owner);
+		owner = undefined;
 	}
-	owner.runtime = runtime;
-	observeForeground(owner, ctx);
-	return owner;
+	if (owner) {
+		if (owner.runtime !== runtime && (!reload || owner.runtime !== undefined)) return undefined;
+		owner.runtime = runtime;
+		observeForeground(owner, ctx);
+		return owner;
+	}
+
+	const claimed: ForegroundOwner = { sessionManager, sessionId, runtime, storageKey: currentKey };
+	const parked = pendingFleetHandoff(currentKey, claimed);
+	if (parked?.sessionManager === sessionManager) {
+		// 3608556 recorded the manager, but not sessionId or activation.key.
+		// Both manager and exact key are required to revive an uncommitted toggle.
+		if (parked.activation && (!parked.activation.key || parked.activation.key === currentKey)) claimed.activation = parked.activation;
+		migrateLegacySessionState(claimed);
+	} else if (reload && (parked || state.fleet?.key === currentKey)) {
+		migrateLegacySessionState(claimed);
+	}
+	if (!file) {
+		const generation = token ?? randomUUID().slice(0, 8);
+		state.managerTokens.set(sessionManager, { sessionId, token: generation });
+		claimed.storageKey = buildWorkerSessionKey(sessionId, undefined, generation);
+	}
+	state.owner = claimed;
+	observeForeground(claimed, ctx);
+	return claimed;
+}
+
+function moveLegacyValue<T>(map: Map<string, T>, sessionId: string, key: string): void {
+	const value = map.get(sessionId);
+	if (value !== undefined && !map.has(key)) map.set(key, value);
+	map.delete(sessionId);
+}
+
+function migrateLegacySessionState(owner: ForegroundOwner): void {
+	const { sessionId, storageKey } = owner;
+	if (!storageKey || storageKey === sessionId) return;
+	const shared = getSharedLifecycle();
+	moveLegacyValue(shared.sessionStateFallback, sessionId, storageKey);
+	moveLegacyValue(shared.unsafeLegacyLeafIdsBySession, sessionId, storageKey);
+	moveLegacyValue(shared.preservedPendingToolsBySession, sessionId, storageKey);
 }
 
 export function releaseForeground(owner: ForegroundOwner): void {
@@ -217,9 +301,10 @@ export function releaseForeground(owner: ForegroundOwner): void {
 	clearForegroundObservation(owner);
 	owner.reloadWatch?.finish();
 	owner.reloadWatch = undefined;
-	owner.releasePromptGate?.();
+	const unpinPrompt = owner.releasePromptGate;
 	owner.releasePromptGate = undefined;
 	state.owner = undefined;
+	try { unpinPrompt?.(); } catch { /* A host descriptor cannot keep the owner registered. */ }
 }
 
 export function suspendForeground(owner: ForegroundOwner): void {
@@ -233,29 +318,68 @@ export function suspendForeground(owner: ForegroundOwner): void {
 		// Release the obsolete manager identity even when a disabled/parked
 		// runtime had no live fleet, or when async teardown cannot finish.
 		releaseForeground(owner);
-		const parked = shared.lateReload;
+		const parked = owner.storageKey ? pendingFleetHandoff(owner.storageKey, owner) : undefined;
 		if (fleet) void parkFleet(fleet, owner);
-		else if (owner.activation && parked && parked.key === owner.activation.key &&
-			parked.sessionManager === owner.sessionManager && parked.sessionId === owner.sessionId) {
+		else if (owner.activation && parked && parked.key === owner.activation.key) {
 			parked.activation = owner.activation;
 		}
 	});
 }
 
+function parkedFleets(): ParkedFleet[] {
+	const { lateReload, otherParkedFleets } = getSharedLifecycle();
+	return lateReload ? [lateReload, ...otherParkedFleets] : [...otherParkedFleets];
+}
+
+export function forgetHandoff(parked: ParkedFleet): void {
+	const state = getSharedLifecycle();
+	if (state.lateReload === parked) state.lateReload = undefined;
+	state.otherParkedFleets.delete(parked);
+}
+
+export function clearParkedFleets(): void {
+	const state = getSharedLifecycle();
+	state.lateReload = undefined;
+	state.otherParkedFleets.clear();
+}
+
+export function pendingLegacyNoticeCount(parked: ParkedFleet): number {
+	return parked.legacyNoticeCount ?? (parked.sessionId === undefined ? parked.notices.length : 0);
+}
+
 export function pendingFleetHandoff(key: string, owner: ForegroundOwner): ParkedFleet | undefined {
-	const parked = getSharedLifecycle().lateReload;
-	return parked?.key === key && (!parked.sessionManager || belongsToForeground(parked, owner)) ? parked : undefined;
+	return departingHandoffs(owner, new Set([key]))[0];
 }
 
-function belongsToForeground(record: Pick<ParkedFleet, "sessionManager" | "sessionId">, owner: ForegroundOwner): boolean {
-	return record.sessionManager === owner.sessionManager && (!record.sessionId || record.sessionId === owner.sessionId);
+export function parkedForeground(manager: ForegroundOwner["sessionManager"]): ForegroundOwner | undefined {
+	const storageKey = foregroundStorageKey(manager);
+	const owner = { sessionManager: manager, sessionId: getForegroundSessionId(manager), storageKey };
+	const parked = pendingFleetHandoff(storageKey, owner);
+	if (parked?.sessionManager === manager) return { ...owner, activation: parked.activation };
 }
 
-export function departingHandoff(owner: ForegroundOwner, keys: ReadonlySet<string>): ParkedFleet | undefined {
-	const parked = getSharedLifecycle().lateReload;
-	if (!parked) return undefined;
-	// The oldest handoff shape only identifies the store, never the foreground.
-	return (parked.sessionManager ? belongsToForeground(parked, owner) : keys.has(parked.key)) ? parked : undefined;
+export function departingHandoffs(owner: ForegroundOwner, keys: ReadonlySet<string>): ParkedFleet[] {
+	return parkedFleets().filter(parked => keys.has(parked.key) && (parked.sessionManager
+		? parked.sessionManager === owner.sessionManager && (!parked.sessionId || parked.sessionId === owner.sessionId)
+		: parked.key === owner.storageKey));
+}
+
+/** Drop only the departing foreground's state. Other archives can have the
+ * same transcript ID (or their own paused SDK runner). */
+export function forgetForegroundArchive(owner: ForegroundOwner): void {
+	const state = getSharedLifecycle();
+	const key = owner.storageKey;
+	if (!key) return;
+	for (const parked of departingHandoffs(owner, new Set([key]))) forgetHandoff(parked);
+	if (state.activeEphemeralKey === key) state.activeEphemeralKey = undefined;
+	if (state.preservedEphemeralKeys.has(key)) recordEphemeralRosterCleanupOnExit(key, LAUNCH_CWD);
+	const token = state.managerTokens.get(owner.sessionManager);
+	if (token && buildWorkerSessionKey(token.sessionId, undefined, token.token) === key) state.managerTokens.delete(owner.sessionManager);
+	state.sessionStateFallback.delete(key);
+	state.unsafeLegacyLeafIdsBySession.delete(key);
+	state.preservedPendingToolsBySession.delete(key);
+	purgePreservedEphemeralKeys(state.activeEphemeralKey);
+	maybeDetachGlobalSignalHandlers();
 }
 
 /** A path/key migration must not open a new store while this foreground's
@@ -268,10 +392,10 @@ export function pendingForegroundStop(owner: ForegroundOwner, keys: ReadonlySet<
 		if (stop) stops.add(stop);
 	}
 	for (const [stop, departing] of shared.retiringForegrounds) {
-		if (departing.sessionManager === owner.sessionManager && departing.sessionId === owner.sessionId) stops.add(stop);
+		if (departing.sessionManager === owner.sessionManager && departing.sessionId === owner.sessionId &&
+			(!departing.storageKey || keys.has(departing.storageKey))) stops.add(stop);
 	}
-	const parked = departingHandoff(owner, keys);
-	if (parked) stops.add(parked.stopped);
+	for (const parked of departingHandoffs(owner, keys)) stops.add(parked.stopped);
 	return stops.size ? Promise.all(stops).then(() => undefined) : undefined;
 }
 
@@ -288,7 +412,7 @@ export async function waitForForegroundStop(stopped: Promise<void>, timeout = 1_
 }
 
 export function adoptRetainedFleet(fleet: FleetSession): FleetSession {
-	if (typeof fleet.listUnread === "function") return fleet;
+	if (typeof fleet.listUnread === "function") return FleetSession.adopt(fleet, LAUNCH_CWD);
 	const state = getSharedLifecycle();
 	if (state.exitListener) process.off("exit", state.exitListener);
 	state.unregisterSigint?.();
@@ -300,7 +424,6 @@ export function adoptRetainedFleet(fleet: FleetSession): FleetSession {
 }
 
 function forgetEphemeralKey(state: SharedLifecycleState, key: string): void {
-	if (state.lateReload?.key === key) state.lateReload = undefined;
 	for (const [sessionId, token] of state.ephemeralTokens) {
 		if (buildWorkerSessionKey(sessionId, undefined, token) === key) state.ephemeralTokens.delete(sessionId);
 	}
@@ -309,7 +432,7 @@ function forgetEphemeralKey(state: SharedLifecycleState, key: string): void {
 export function purgePreservedEphemeralKeys(keepKey?: string): void {
 	const state = getSharedLifecycle();
 	for (const key of [...state.preservedEphemeralKeys]) {
-		if (keepKey && key === keepKey) continue;
+		if (key === keepKey || parkedFleets().some(parked => parked.key === key)) continue;
 		if (cleanupPreservedEphemeralWorkerDir(key, LAUNCH_CWD)) {
 			state.preservedEphemeralKeys.delete(key);
 			forgetEphemeralKey(state, key);
@@ -363,7 +486,7 @@ export function retireFleet(fleet: FleetSession, sync: boolean, keepArchive = fa
 		owner ??= state.owner;
 		state.fleet = undefined;
 	}
-	const managers = adoptRetainedFleet(fleet).retire();
+	const managers = (typeof fleet.listUnread === "function" ? fleet : adoptRetainedFleet(fleet)).retire();
 	if (fleet.ephemeral) {
 		// Record the exact archive generation before giving up ownership.
 		if (!keepArchive) recordEphemeralRosterCleanupOnExit(fleet.key, LAUNCH_CWD);
@@ -373,7 +496,9 @@ export function retireFleet(fleet: FleetSession, sync: boolean, keepArchive = fa
 	}
 	const stopped = fleet.waitForRelease(managers);
 	state.retiringFleets.set(fleet.key, stopped);
-	if (owner) state.retiringForegrounds.set(stopped, { sessionManager: owner.sessionManager, sessionId: owner.sessionId });
+	if (owner) state.retiringForegrounds.set(stopped, {
+		sessionManager: owner.sessionManager, sessionId: owner.sessionId, storageKey: owner.storageKey,
+	});
 	void stopped.then(() => {
 		if (state.retiringFleets.get(fleet.key) === stopped) state.retiringFleets.delete(fleet.key);
 		state.retiringForegrounds.delete(stopped);
@@ -402,8 +527,13 @@ export function parkFleet(fleet: FleetSession, owner: ForegroundOwner): Promise<
 	const notices = [...(previous?.notices ?? []), ...fleet.takeNotices()];
 	const activation = owner.activation;
 	const { disposal, stopped } = retireFleet(fleet, false, true, owner);
-	getSharedLifecycle().lateReload = {
+	const state = getSharedLifecycle();
+	if (previous) forgetHandoff(previous);
+	if (state.lateReload) state.otherParkedFleets.add(state.lateReload);
+	state.lateReload = {
 		key: fleet.key, ids, notices, stopped,
+		legacyNoticeCount: previous ? pendingLegacyNoticeCount(previous) : 0,
+		noticeBatchId: previous?.noticeBatchId,
 		sessionManager: owner.sessionManager, sessionId: owner.sessionId,
 		activation: !activation?.key || activation.key === fleet.key ? activation : undefined,
 	};
@@ -416,6 +546,7 @@ function disposeAllGlobalWorkersSync(): void {
 	for (const key of state.preservedEphemeralKeys) recordEphemeralRosterCleanupOnExit(key, LAUNCH_CWD);
 	for (const manager of [...state.retiring]) manager.dispose(true);
 	state.activeEphemeralKey = undefined;
+	clearParkedFleets();
 	state.ephemeralTokens.clear();
 	state.sessionStateFallback.clear();
 	purgePreservedEphemeralKeys();

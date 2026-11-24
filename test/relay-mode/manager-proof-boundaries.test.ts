@@ -6,8 +6,8 @@ import test, { type TestContext } from "node:test";
 import { RelayWorkerManager } from "../../mpep/relay-mode/worker/manager.ts";
 import { COMPACT_COMMAND } from "../../mpep/relay-mode/worker/manager-compact.ts";
 import { RELEASE_COMMAND, RELEASE_CAPABILITY } from "../../mpep/relay-mode/worker/release-guard.ts";
-import { META_FILE, type WorkerMeta } from "../../mpep/relay-mode/worker/types.ts";
-import { RelayRpcClient, RpcDeliveryUnknownError } from "../../mpep/relay-mode/rpc-client.ts";
+import { META_FILE, RELAY_COMPACT_PREFIX, type WorkerMeta } from "../../mpep/relay-mode/worker/types.ts";
+import { RelayRpcClient, RpcDeliveryUnknownError, type RpcUIResponder } from "../../mpep/relay-mode/rpc-client.ts";
 
 /** Exercise the manager's commit boundaries without starting, signalling or probing an OS process. */
 function fixture(t: TestContext) {
@@ -31,8 +31,7 @@ function fixture(t: TestContext) {
 			verifyCurrentOwnership(): { ok: boolean };
 			updateLockWorkerPid(pid: number | undefined): boolean;
 		};
-		refreshStateFromRpc(): Promise<void>;
-		compaction: { dispatch(client: RelayRpcClient, unknown: () => Error, signal: AbortSignal): Promise<string> };
+		handleUIRequest(client: RelayRpcClient, event: Record<string, unknown>, respond: RpcUIResponder): boolean;
 	};
 	core.status = "idle";
 	return { worker, core };
@@ -69,19 +68,24 @@ test("release cannot turn a disappeared verified file into a lazy session", asyn
 test("cancelling a stats wait cannot change a confirmed successful compaction", async t => {
 	const { worker, core } = fixture(t);
 	const cancellation = new AbortController();
-	const refresh = Promise.withResolvers<void>();
+	const refresh = Promise.withResolvers<Record<string, unknown>>();
 	const sampling = Promise.withResolvers<void>();
-	core.client = {
-		alive: true, hasExited: () => false, hasOutstandingRemoteCommands: () => false,
-		getCommands: async () => ({ commands: [{ name: COMPACT_COMMAND, source: "extension" }] }),
-	} as unknown as RelayRpcClient;
-	core.compaction.dispatch = async () => "ok";
-	core.refreshStateFromRpc = () => { sampling.resolve(); return refresh.promise; };
+	const client = core.client = new RelayRpcClient(worker.dir, []);
+	client.alive = true;
+	client.hasExited = () => false;
+	client.getCommands = async () => ({ commands: [{ name: COMPACT_COMMAND, source: "extension" }] });
+	client.prompt = async command => {
+		const nonce = command.split(" ")[1];
+		core.handleUIRequest(client, { method: "notify", message: `${RELAY_COMPACT_PREFIX}${nonce}:ok` }, async () => false);
+		return { disposition: "handled" };
+	};
+	client.getState = () => { sampling.resolve(); return refresh.promise; };
+	client.getSessionStats = async () => ({});
 	const result = worker.control("compact", cancellation.signal);
 	await sampling.promise;
 	cancellation.abort();
 	try { assert.match(await result, /compaction completed/); }
-	finally { refresh.resolve(); }
+	finally { refresh.resolve({}); }
 });
 
 test("a delayed stop confirmation retires only the old client's pending compaction", async t => {

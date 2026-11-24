@@ -10,6 +10,9 @@
  *   3. `formatLatestTurns`: bounded view of the latest N conversation turns.
  */
 
+import { pageHistoryText } from "./history-text-page.ts";
+import { formatHistoricalToolDeclaration } from "./history-tool-declarations.ts";
+
 export interface TreeEntryLike {
 	type?: unknown;
 	id?: unknown;
@@ -144,7 +147,7 @@ function outlineContent(content: unknown, extra: Iterable<string> = []): string 
 }
 
 /** Pi's persisted system messages can declare sections and tools or update them later. */
-function* systemDetails(msg: Record<string, unknown>): Generator<string> {
+function* systemSections(msg: Record<string, unknown>): Generator<string> {
 	if (msg.sections && typeof msg.sections === "object" && !Array.isArray(msg.sections)) {
 		for (const [name, text] of Object.entries(msg.sections)) {
 			if (text === null) yield `Removed system prompt section ${JSON.stringify(name)}.`;
@@ -154,11 +157,20 @@ function* systemDetails(msg: Record<string, unknown>): Generator<string> {
 			}
 		}
 	}
+}
+
+function* systemToolDetails(msg: Record<string, unknown>, includeDeclarations = false): Generator<string> {
 	for (const [field, heading] of [["toolsAdded", "Tools added"], ["toolsRemoved", "Tools removed"]] as const) {
 		const tools = msg[field];
 		if (!Array.isArray(tools)) continue;
-		const names = tools.flatMap((tool) => tool && typeof tool.name === "string" ? [tool.name] : []);
-		if (names.length > 0) yield `${heading}: ${names.join(", ")}`;
+		const declarations = tools.filter((tool): tool is { name: string } & Record<string, unknown> =>
+			tool !== null && typeof tool === "object" && typeof tool.name === "string",
+		);
+		if (declarations.length === 0) continue;
+		yield `${heading}: ${declarations.map(({ name }) => name).join(", ")}`;
+		if (includeDeclarations && field === "toolsAdded") {
+			for (const tool of declarations) yield formatHistoricalToolDeclaration(tool);
+		}
 	}
 }
 
@@ -317,8 +329,11 @@ function summarizeEntryLine(node: TreeNodeLike, leafId: string | null): string {
 	const role = typeof msg.role === "string" ? msg.role : "message";
 
 	if (role === "system") {
-		const preview = outlineContent(msg.content, systemDetails(msg));
-		return `[${id}] system${label}: ${preview || "(empty)"}${leafMark}`;
+		const preview = outlineContent(msg.content, systemSections(msg));
+		// Keep declaration names discoverable even if the instruction preview
+		// already filled its budget. Declarations themselves belong in node view.
+		const names = singleLineParts(systemToolDetails(msg));
+		return `[${id}] system${label}: ${[preview, names].filter(Boolean).join(" ") || "(empty)"}${leafMark}`;
 	}
 	if (role === "user") {
 		const preview = outlineContent(msg.content);
@@ -545,7 +560,7 @@ function readBashField(msg: Record<string, unknown>, field: "command" | "output"
 function formatMessageBody(msg: Record<string, unknown>): string {
 	if (msg.role === "system") {
 		const content = formatMessageContent(msg.content);
-		return [content, ...systemDetails(msg)].filter(Boolean).join("\n\n") || "(empty)";
+		return [content, ...systemSections(msg), ...systemToolDetails(msg, true)].filter(Boolean).join("\n\n") || "(empty)";
 	}
 	if (msg.role === "bashExecution") {
 		const command = readBashField(msg, "command");
@@ -566,29 +581,25 @@ function formatMessageBody(msg: Record<string, unknown>): string {
 	return formatMessageContent(msg.content) || "(empty)";
 }
 
-export function formatNodeDetail(workerId: string, tree: unknown[], entryId: string, offset = 0, maxChars = 8_000): string {
+export function formatNodePage(workerId: string, tree: unknown[], entryId: string, requestedOffset = 0, maxBytes = 8_000): {
+	text: string;
+	nextOffset?: number;
+} {
 	const node = Array.isArray(tree) ? findNode(tree as TreeNodeLike[], entryId.trim()) : undefined;
 	if (!node) {
-		return `Entry ${JSON.stringify(entryId)} not found in worker session tree. Call relay_status({ workerId: ${JSON.stringify(workerId)}, view: "tree" }) to list valid entry IDs.`;
+		return { text: `Entry ${JSON.stringify(entryId)} not found in worker session tree. Call relay_status({ workerId: ${JSON.stringify(workerId)}, view: "tree" }) to list valid entry IDs.` };
 	}
 
 	const fullText = renderEntryBody(node);
-	const safeOffset = Math.max(0, Math.min(fullText.length, Math.floor(offset)));
-	const safeLimit = Math.max(500, Math.min(20_000, Math.floor(maxChars)));
-	const slice = fullText.slice(safeOffset, safeOffset + safeLimit);
-	const nextOffset = safeOffset + slice.length;
+	const { offset, end, nextOffset, text } = pageHistoryText(fullText, requestedOffset, Math.max(500, Math.min(20_000, Math.floor(maxBytes))));
+	if (offset === 0 && nextOffset === undefined) return { text };
+	const hint = nextOffset === undefined ? "; end of entry]" :
+		`; call relay_status({ workerId: ${JSON.stringify(workerId)}, view: "node", entryId: ${JSON.stringify(entryId)}, offset: ${nextOffset} }) for more]`;
+	return { text: `${text}\n\n--- [Showing UTF-16 offsets ${offset}..${end} of ${fullText.length}${hint}`, nextOffset };
+}
 
-	if (safeOffset === 0 && nextOffset >= fullText.length) {
-		return slice;
-	}
-	return [
-		slice,
-		"",
-		`--- [Showing chars ${safeOffset}..${nextOffset} of ${fullText.length}` +
-			(nextOffset < fullText.length
-				? `; call relay_status({ workerId: ${JSON.stringify(workerId)}, view: "node", entryId: ${JSON.stringify(entryId)}, offset: ${nextOffset} }) for more]`
-				: "; end of entry]"),
-	].join("\n");
+export function formatNodeDetail(workerId: string, tree: unknown[], entryId: string, offset = 0, maxBytes = 8_000): string {
+	return formatNodePage(workerId, tree, entryId, offset, maxBytes).text;
 }
 
 function formatMessageForLatest(msg: Record<string, unknown>): string {

@@ -1,5 +1,22 @@
-import type { RelayRpcClient } from "../rpc-client.ts";
-import type { ReleaseRefusal } from "./release-guard.ts";
+import { RelayRpcClient } from "../rpc-client.ts";
+import { newReleaseAuthority, RELEASE_PUBLIC_KEY_ENV } from "./release-authority.ts";
+import { releaseCommand, type ReleaseIdentity, type ReleaseRefusal } from "./release-guard.ts";
+
+const admissions = new WeakMap<RelayRpcClient, ReturnType<typeof newReleaseAuthority>["authorize"]>();
+
+/** Pair the signing authority with the actual client, never with a mutable slot ID. */
+export function createManagedRpcClient(cwd: string, args: string[], env: Record<string, string>): RelayRpcClient {
+	const { publicKey, authorize } = newReleaseAuthority();
+	const client = new RelayRpcClient(cwd, args, { ...env, [RELEASE_PUBLIC_KEY_ENV]: publicKey });
+	admissions.set(client, authorize);
+	return client;
+}
+
+export function authorizeReleaseCommand(client: RelayRpcClient, nonce: string, identity: ReleaseIdentity): string {
+	const authorize = admissions.get(client);
+	if (!authorize) throw new Error("This worker has no matching release authority; use an explicit restart to upgrade it.");
+	return releaseCommand(nonce, identity, authorize(nonce, identity));
+}
 
 export type ReleaseOutcome = "closed" | "unknown" | ReleaseRefusal;
 

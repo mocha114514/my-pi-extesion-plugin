@@ -5,12 +5,13 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test, { type TestContext } from "node:test";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { buildWorkerSessionKey } from "../../mpep/relay-mode/paths.ts";
 import { linkPrivateArchive } from "../../mpep/relay-mode/storage-fs.ts";
 import { loadWorkerMeta } from "../../mpep/relay-mode/worker/manager-meta.ts";
 import { validateReleaseIdentity } from "../../mpep/relay-mode/worker/release-guard.ts";
 import {
-	createWorkerSessionFile, discoverOrphanSession, ensureSessionMatchesCwd, findExistingSessionFile,
+	createWorkerSessionFile, discoverOrphanSession, ensureSessionMatchesCwd, findExistingSessionFile, inspectLegacyForkRecovery,
 	REBASE_COMPLETE_FILE, verifyReopenableWorkerArchive, workerArchiveMatchesActiveBranch,
 } from "../../mpep/relay-mode/worker/session-files.ts";
 import { canonicalizeFsPath, META_FILE } from "../../mpep/relay-mode/worker/types.ts";
@@ -276,6 +277,69 @@ test("a valid but shortened live file cannot outrank a complete rebase backup", 
 	assert.equal(fs.readFileSync(backup, "utf8"), original);
 });
 
+test("a torn tail is recovered only after the complete prefix covers every competing generation", (t) => {
+	const dir = slot(t);
+	const saved = path.join(dir, "abc.jsonl");
+	const backup = `${saved}.rebased-1.bak`;
+	const staged = stage(dir, path.basename(saved), "abc");
+	const original = header("abc", dir) + row;
+	const tip = JSON.stringify({ type: "session_info", id: "tip", parentId: "row-1", name: "latest" });
+	const torn = original + tip.slice(0, -1);
+	fs.writeFileSync(saved, torn);
+	fs.writeFileSync(backup, original);
+	fs.writeFileSync(staged, original + tip + "\n");
+	const marker = path.join(path.dirname(staged), REBASE_COMPLETE_FILE);
+	fs.writeFileSync(marker, JSON.stringify({ target: path.basename(saved), entries: 2 }));
+	assert.match(findExistingSessionFile(dir, "abc", true, saved).reason ?? "", /conflicts with a complete rebase generation/);
+	assert.equal(fs.readFileSync(saved, "utf8"), torn);
+	assert.equal(fs.readFileSync(staged, "utf8"), original + tip + "\n");
+	assert.equal(fs.readFileSync(backup, "utf8"), original);
+	assert.deepEqual(fs.readdirSync(dir).filter(name => name.startsWith("recovered-")), []);
+
+	fs.unlinkSync(staged);
+	fs.unlinkSync(marker);
+	fs.writeFileSync(backup, original.replace("keep", "competitor"));
+	assert.match(findExistingSessionFile(dir, "abc", true, saved).reason ?? "", /conflicts with a complete rebase generation/);
+	fs.writeFileSync(backup, original);
+	const found = findExistingSessionFile(dir, "abc", true, saved);
+	assert.ok(found.file && found.file !== saved);
+	assert.equal(fs.readFileSync(found.file, "utf8"), original);
+	assert.equal(fs.readFileSync(saved, "utf8"), torn);
+	assert.equal(fs.readFileSync(backup, "utf8"), original);
+});
+
+for (const version of [1, 2]) {
+	test(`Pi's first v${version} rewrite preserves the verified backup generation`, (t) => {
+		const dir = slot(t);
+		const file = path.join(dir, "abc.jsonl");
+		const backup = `${file}.rebased-1.bak`;
+		const timestamp = "2026-01-01T00:00:00.000Z";
+		const entries = [
+			{ type: "message", timestamp, message: { role: "user", content: "keep the payload", timestamp: 1 } },
+			{ type: "compaction", timestamp, summary: "summary", tokensBefore: 7,
+				...(version === 1 ? { firstKeptEntryIndex: 1 } : { firstKeptEntryId: "e0" }) },
+			{ type: "message", timestamp, message: { role: "hookMessage", customType: "fixture", content: "keep the hook", display: false, timestamp: 2 } },
+		].map((entry, i) => version === 1 ? entry : { ...entry, id: `e${i}`, parentId: i ? `e${i - 1}` : null });
+		const body = entries.map(entry => ` ${JSON.stringify(entry)} \r\n`).join("");
+		const original = JSON.stringify({ type: "session", version, id: "abc", cwd: path.join(dir, "old"), timestamp }) + "\n" + body;
+		fs.writeFileSync(backup, original);
+		fs.writeFileSync(file, original.replace(JSON.stringify(path.join(dir, "old")), JSON.stringify(dir)));
+		assert.deepEqual(findExistingSessionFile(dir, "abc", true, file), { file });
+
+		const pi = SessionManager.open(file, dir);
+		assert.deepEqual(pi.buildSessionContext().messages.map(message => message.role), ["compactionSummary", "user", "custom"]);
+		const migrated = fs.readFileSync(file, "utf8");
+		assert.equal(JSON.parse(migrated.split("\n")[0]!).version, 3);
+		assert.deepEqual(findExistingSessionFile(dir, "abc", true, file), { file });
+		assert.equal(verifyReopenableWorkerArchive(dir, file, "abc"), true);
+
+		fs.writeFileSync(file, migrated.replace("keep the payload", "different payload"));
+		assert.match(findExistingSessionFile(dir, "abc", true, file).reason ?? "", /conflicts with a complete rebase generation/);
+		assert.equal(verifyReopenableWorkerArchive(dir, file, "abc"), false);
+		assert.equal(fs.readFileSync(backup, "utf8"), original);
+	});
+}
+
 test("wake and release only read receipts that can compete with the exact archive", (t) => {
 	const dir = slot(t);
 	const file = path.join(dir, "abc.jsonl");
@@ -437,6 +501,63 @@ test("a missing pin adopts only a unique verified old forkFrom cwd relocation", 
 		assert.deepEqual(findExistingSessionFile(dir, "abc", true, saved, dir), { file: saved });
 		assert.equal(fs.readFileSync(saved, "utf8"), differingHistory);
 	} finally { unreadable.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test("a legacy fork can publish B after A's first rename and still recover before metadata is pinned", (t) => {
+	const dir = slot(t);
+	const saved = path.join(dir, "abc.jsonl");
+	const sourceCwd = path.join(dir, "source");
+	const stageDir = path.join(dir, ".rebase-7-1767225600000");
+	const original = header("abc", sourceCwd) + row;
+	const backup = `${saved}.rebased-1767225600000.bak`;
+	fs.writeFileSync(saved, original);
+	const staged = SessionManager.forkFrom(saved, dir, stageDir, { id: "abc" }).getSessionFile()!;
+	const file = path.join(dir, path.basename(staged));
+	const marker = path.join(stageDir, REBASE_COMPLETE_FILE);
+	fs.writeFileSync(marker, JSON.stringify({ target: path.basename(staged), entries: 1 }));
+	fs.renameSync(saved, backup);
+
+	const stageBytes = fs.readFileSync(staged, "utf8");
+	assert.deepEqual(inspectLegacyForkRecovery(dir, saved, "abc", sourceCwd), { file, stagedFile: staged, sourceBackups: [backup] });
+	assert.deepEqual(findExistingSessionFile(dir, "abc", false, saved, sourceCwd), { pendingRecovery: true });
+	assert.equal(fs.existsSync(file), false, "inspection cannot publish the stage");
+	assert.equal(fs.readFileSync(backup, "utf8"), original);
+	assert.deepEqual(findExistingSessionFile(dir, "abc", true, saved), { file: saved }, "an exact pin cannot follow a cross-name stage");
+	assert.equal(fs.readFileSync(staged, "utf8"), stageBytes);
+	fs.renameSync(saved, backup);
+
+	fs.writeFileSync(file, header("foreign", dir));
+	assert.match(findExistingSessionFile(dir, "abc", true, saved, sourceCwd).reason ?? "", /would overwrite/);
+	assert.equal(fs.readFileSync(file, "utf8"), header("foreign", dir));
+	assert.equal(fs.readFileSync(staged, "utf8"), stageBytes);
+	fs.unlinkSync(file);
+
+	assert.equal(findExistingSessionFile(dir, "abc", true, saved, sourceCwd).file, file);
+	assert.equal(fs.readFileSync(file, "utf8"), stageBytes);
+	assert.equal(fs.existsSync(staged), false);
+	assert.equal(fs.existsSync(saved), false);
+	assert.equal(fs.readFileSync(backup, "utf8"), original);
+	assert.ok(fs.existsSync(marker));
+	assert.equal(findExistingSessionFile(dir, "abc", true, saved, sourceCwd).file, file, "retry before the metadata pin follows the published B");
+});
+
+test("legacy fork and fallback backup must carry a Pi-loadable active message", (t) => {
+	const dir = slot(t);
+	const saved = path.join(dir, "abc.jsonl");
+	const backup = `${saved}.rebased-1.bak`;
+	const timestamp = "2026-01-01T00:00:01.000Z";
+	const fork = path.join(dir, `${timestamp.replace(/[:.]/g, "-")}_abc.jsonl`);
+	const corrupt = `${JSON.stringify({ type: "message", id: "active", parentId: null, timestamp })}\n`;
+	const forkBytes = `${JSON.stringify({ type: "session", version: 3, id: "abc", cwd: dir, timestamp, parentSession: saved })}\n${corrupt}`;
+	fs.writeFileSync(fork, forkBytes);
+	assert.throws(() => SessionManager.open(fork, dir).buildSessionContext(), TypeError);
+	assert.equal(findExistingSessionFile(dir, "abc", true, saved, dir).recoveryBlocked, true);
+	const backupBytes = header("abc", path.join(dir, "source")) + corrupt;
+	fs.writeFileSync(backup, backupBytes);
+	assert.equal(findExistingSessionFile(dir, "abc", true, saved, dir).recoveryBlocked, true);
+	assert.equal(fs.existsSync(saved), false);
+	assert.equal(fs.readFileSync(backup, "utf8"), backupBytes);
+	assert.equal(fs.readFileSync(fork, "utf8"), forkBytes);
 });
 
 test("a torn new header write never exposes the reset transcript path", (t) => {

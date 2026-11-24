@@ -5,13 +5,14 @@ import test from "node:test";
 import {
 	choosePosixRelayInterpreter,
 	encodePosixRelayBootstrap,
+	encodePosixRelayHandshake,
 	matchesPosixRelayDrain,
 	posixRelayTempPrefix,
 	readPosixRelayWriter,
 	requirePosixRelayPipes,
-} from "../../mpep/relay-mode/process-posix-control.ts";
+} from "../../mpep/relay-mode/process-posix-control-v3.ts";
 import { FORCE, STOP, stopPinnedPosixRelayWriter } from "../../mpep/relay-mode/process-posix-guardian-pin.mjs";
-import { POSIX_RELAY_TERM_GRACE_MS, posixRelayGroupDrained, posixRelayStopAction } from "../../mpep/relay-mode/process-posix-proof.mjs";
+import { POSIX_RELAY_TERM_GRACE_MS, POSIX_RELAY_UNKNOWN_GRACE_MS, inspectPosixRelayGroup, posixRelayStopAction } from "../../mpep/relay-mode/process-posix-proof.mjs";
 import {
 	confirmPosixRelayTopology,
 	parseLinuxPosixStat,
@@ -24,9 +25,12 @@ test("POSIX bootstrap isolates writer arguments and preloads from the supervisor
 	const spec = { cwd: "/relay/workdir", command: "/pi", args: ["--fixture", "embedded\nnewline"], env };
 	const dir = resolve("relative", "receipt");
 	const receiptKey = "a".repeat(64);
-	const data = encodePosixRelayBootstrap(spec, dir, receiptKey);
+	const header = encodePosixRelayHandshake(dir, receiptKey).toString();
+	const data = encodePosixRelayBootstrap(spec);
+	assert.equal(header.split("\n").length, 2);
+	assert.deepEqual(JSON.parse(header), { dir, receiptKey });
 	assert.equal(data.split("\n").length, 2, "only the final newline can frame a control message");
-	assert.deepEqual(JSON.parse(data), { dir, receiptKey, command: spec.command, args: spec.args, env: { NODE_OPTIONS: env.NODE_OPTIONS } });
+	assert.deepEqual(JSON.parse(data), { command: spec.command, args: spec.args, env: { NODE_OPTIONS: env.NODE_OPTIONS } });
 	assert.equal(env.MPEP_RELAY_PROCESS_SCOPE, "forged", "encoding cannot alter the host or writer's source environment");
 
 	const prefix = posixRelayTempPrefix("relative-tmp");
@@ -52,7 +56,7 @@ test("POSIX supervision rejects missing/aliased pipes and never interprets a Bun
 });
 
 test("POSIX supervision uses the host Node or a verified install, never the compiled Pi or a relative runtime", () => {
-	const runnable = (path: string, host: boolean) => host ? path : path === "/usr/bin/node" ? "/bin/canonical-node" : undefined;
+	const runnable = (path: string) => path === "/opt/runtime/node" ? path : path === "/usr/bin/node" ? "/bin/canonical-node" : undefined;
 	assert.equal(choosePosixRelayInterpreter("linux", "/opt/runtime/node", runnable), "/opt/runtime/node");
 	assert.equal(choosePosixRelayInterpreter("linux", "/opt/compiled/pi", runnable), "/bin/canonical-node");
 	assert.equal(choosePosixRelayInterpreter("linux", "./node", runnable), "/bin/canonical-node");
@@ -84,7 +88,7 @@ test("POSIX escalation waits from the actual TERM attempt and never signals an u
 	const calls: Array<[number, string, number]> = [];
 	stopPinnedPosixRelayWriter({
 		pid: 91, released: true, control, now: () => now, observationMs: 100,
-		observeExit: () => { now += 400; return true; },
+		observeExit: () => { now += 400; return "exited"; },
 		closeGate: () => assert.fail("already authorized"),
 		signal: (pid: number, signal: string) => {
 			if (signal === "SIGTERM") now += 200;
@@ -108,7 +112,7 @@ test("POSIX cancellation never opens the gate and bounds escalation to the pinne
 		const calls: Array<[number, string, number]> = [];
 		stopPinnedPosixRelayWriter({
 			pid: 91, released: false, control, now: () => now, observationMs: 100,
-			observeExit: () => exits && now >= 100,
+			observeExit: () => exits && now >= 100 ? "exited" : "live",
 			closeGate: () => calls.push([0, "close", now]),
 			signal: (pid: number, signal: string) => calls.push([pid, signal, now]),
 			pause: () => { now += 25; },
@@ -117,17 +121,32 @@ test("POSIX cancellation never opens the gate and bounds escalation to the pinne
 	}
 });
 
+test("POSIX supervision tolerates a transient unknown but bounds a persistent one while pinned", () => {
+	let now = 0;
+	const calls: Array<[number, string, number]> = [];
+	stopPinnedPosixRelayWriter({
+		pid: 91, released: true, control: new Int32Array(new SharedArrayBuffer(4)),
+		observeExit: () => now === 200 ? "live" : "unknown",
+		observationMs: 100, now: () => now,
+		closeGate: () => assert.fail("already authorized"),
+		signal: (pid: number, signal: string) => calls.push([pid, signal, now]),
+		pause: () => { now += 25; },
+	});
+	const stopping = 300 + POSIX_RELAY_UNKNOWN_GRACE_MS;
+	assert.deepEqual(calls, [[-91, "SIGTERM", stopping], [-91, "SIGKILL", stopping + POSIX_RELAY_TERM_GRACE_MS]]);
+});
+
 test("POSIX drain proof distinguishes group absence from incomplete platform information", () => {
 	const error = (code: string) => () => { throw Object.assign(new Error(), { code }); };
-	assert.equal(posixRelayGroupDrained(91, (pgid: number, signal: number) => {
+	assert.equal(inspectPosixRelayGroup(91, (pgid: number, signal: number) => {
 		assert.deepEqual([pgid, signal], [-91, 0]);
 		return error("ESRCH")();
-	}), true);
-	assert.equal(posixRelayGroupDrained(91, error("EPERM")), false);
-	assert.equal(posixRelayGroupDrained(91, error("ENOSYS")), false);
-	assert.equal(posixRelayGroupDrained(91, () => true), false);
-	assert.equal(posixRelayGroupDrained(91, () => false), false);
-	assert.equal(posixRelayGroupDrained(1, () => assert.fail("unsafe process group")), false);
+	}), "absent");
+	assert.equal(inspectPosixRelayGroup(91, error("EPERM")), "unknown");
+	assert.equal(inspectPosixRelayGroup(91, error("ENOSYS")), "unknown");
+	assert.equal(inspectPosixRelayGroup(91, () => true), "present");
+	assert.equal(inspectPosixRelayGroup(91, () => false), "unknown");
+	assert.equal(inspectPosixRelayGroup(1, () => assert.fail("unsafe process group")), "unknown");
 });
 
 test("Linux process inspection rejects hidden or masked procfs", () => {

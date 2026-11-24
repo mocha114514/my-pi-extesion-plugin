@@ -26,10 +26,11 @@ import { t } from "../shared/i18n/index.ts";
 import { buildReminderMilestones, loadRelayConfig, type RelayConfig } from "./config.ts";
 import { FleetSession, refreshFleetWorker } from "./fleet-session.ts";
 import {
-	LAUNCH_CWD, adoptRetainedFleet, attachGlobalSignalHandlers, claimForeground, departingHandoff,
-	getForegroundSessionId, getSharedLifecycle, maybeDetachGlobalSignalHandlers, parkFleet,
-	pendingFleetHandoff, pendingForegroundStop, purgePreservedEphemeralKeys,
-	releaseForeground, retireFleet, suspendForeground, waitForForegroundStop, type ForegroundOwner,
+	LAUNCH_CWD, adoptRetainedFleet, attachGlobalSignalHandlers, claimForeground, clearParkedFleets, departingHandoffs,
+	forgetForegroundArchive, forgetHandoff, foregroundStorageKey, getSharedLifecycle, matchesForeground,
+	maybeDetachGlobalSignalHandlers, parkedForeground, parkFleet, pendingFleetHandoff, pendingForegroundStop, pendingLegacyNoticeCount,
+	purgePreservedEphemeralKeys, releaseForeground, retireFleet, suspendForeground, waitForForegroundStop,
+	watchPausedForeground, type ForegroundOwner, type ParkedFleet,
 } from "./foreground-lifecycle.ts";
 import {
 	getNormalizedSessionFallback, isCurrentBranchUnsafeLegacy, readSessionLeaf, readSessionRelayState,
@@ -37,7 +38,7 @@ import {
 } from "./foreground-session-state.ts";
 import { observeLegacyPrompt } from "./legacy-prompt-gate.ts";
 import { RelayModePanel, type RelayModePanelOptions } from "./panel.ts";
-import { buildLegacyWindowsWorkerSessionKey, buildWorkerSessionKey, legacyWorkerSessionKeys } from "./paths.ts";
+import { buildLegacyWindowsWorkerSessionKey, legacyWorkerSessionKeys } from "./paths.ts";
 import { loadRelayPreferences, saveRelayPreferences } from "./preferences.ts";
 import { TREE_INSTANCE_PROTOCOL } from "./roster.ts";
 import { registerRelayTools, type RelayToolsHost } from "./tools.ts";
@@ -70,6 +71,37 @@ const RELAY_TOOL_NAMES = new Set(["relay_worker", "relay_send", "relay_status", 
 
 function relatedStorageKeys(key: string, file: string | undefined, legacyWindowsKey: string | undefined): ReadonlySet<string> {
 	return new Set([key, ...legacyWorkerSessionKeys(key, file, legacyWindowsKey)]);
+}
+
+/** An alias is a stop fence, not proof that its w1 is our w1. Replay only
+ * when every source slot has a verified public destination in the store. */
+function mapParkedFleet(current: FleetSession, parked: ParkedFleet): Pick<ParkedFleet, "ids" | "notices"> | undefined {
+	if (current.key === parked.key) return parked;
+	const store = current.store as typeof current.store & {
+		importedWorkerId?(sourceKey: string, sourceWorkerId: string): string | undefined;
+	};
+	const mapped = new Map<string, string>();
+	const find = (id: string) => {
+		if (!mapped.has(id)) {
+			const target = store.importedWorkerId?.(parked.key, id);
+			if (target) mapped.set(id, target);
+		}
+		return mapped.get(id);
+	};
+	const ids: string[] | undefined = parked.ids && [];
+	for (const id of parked.ids ?? []) {
+		const target = find(id);
+		if (!target) return undefined;
+		ids!.push(target);
+	}
+	const notices: string[] = [];
+	for (const notice of parked.notices) {
+		const tag = /^\[Relay (w[1-9]\d*)\] ([\s\S]*)$/.exec(notice);
+		const target = tag && find(tag[1]);
+		if (!target) return undefined;
+		notices.push(`[Relay ${target}] ${tag[2]}`);
+	}
+	return { ids, notices };
 }
 
 /**
@@ -294,24 +326,24 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 				return { messages: filtered };
 			}
 		});
-		const cleanupDisabledState = async (incomingSessionId?: string) => {
+		const cleanupDisabledState = async (incomingKey?: string) => {
 			const shared = getSharedLifecycle();
 			const retiring = shared.fleet ? retireFleet(shared.fleet, false) : undefined;
 			// Disabled runtimes cannot restore a parked roster. Forget both the
 			// handoff and its ephemeral token before deleting any archives.
 			if (shared.activeEphemeralKey) recordEphemeralRosterCleanupOnExit(shared.activeEphemeralKey, LAUNCH_CWD);
 			shared.activeEphemeralKey = undefined;
-			shared.lateReload = undefined;
+			clearParkedFleets();
 			shared.preservedPendingToolsBySession.clear();
 			shared.ephemeralTokens.clear();
 			if (owner) owner.activation = undefined;
 			for (const sid of [...shared.sessionStateFallback.keys()]) {
-				if (!incomingSessionId || sid !== incomingSessionId) {
+				if (!incomingKey || sid !== incomingKey) {
 					shared.sessionStateFallback.delete(sid);
 				}
 			}
 			for (const sid of [...shared.unsafeLegacyLeafIdsBySession.keys()]) {
-				if (!incomingSessionId || sid !== incomingSessionId) {
+				if (!incomingKey || sid !== incomingKey) {
 					shared.unsafeLegacyLeafIdsBySession.delete(sid);
 				}
 			}
@@ -340,7 +372,7 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 			owner.releasePromptGate = undefined;
 			owner.legacyFallbackPending = undefined;
 			recoverEphemeralRosterCleanup(LAUNCH_CWD);
-			await cleanupDisabledState(owner.sessionId);
+			await cleanupDisabledState(owner.storageKey);
 		});
 		pi.on("session_shutdown", async (event, ctx) => {
 			const departing = owner;
@@ -355,7 +387,9 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 
 	let activeInSession = false;
 	let currentCtx: ExtensionContext | undefined;
-	let deferredStart: { ctx: ExtensionContext; sessionId: string; reload: boolean } | undefined;
+	let deferredStart: { ctx: ExtensionContext; key: string; reload: boolean } | undefined;
+	let paused: { owner: ForegroundOwner; cancel: () => void } | undefined;
+	let mountedUi: ExtensionContext["ui"] | undefined;
 	let currentConfig: RelayConfig | undefined;
 	let fleet: FleetSession | undefined;
 	let borderBadge: RelayBorderBadgeHandle | undefined;
@@ -368,8 +402,7 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 	let toggleSeq = 0;
 	let transcriptLoadoutRestored = false;
 	const preservedPendingTools = new Set<string>();
-	let currentSessionId: string | undefined;
-	let currentEphemeralToken: string | undefined;
+	let currentStateKey: string | undefined;
 	let milestones: number[] = [];
 	const firedMilestones = new Set<number>();
 	let pendingResumeNotice: string | undefined;
@@ -506,8 +539,7 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 		if (!claimed || claimed.runtime !== runtime || getSharedLifecycle().owner !== claimed) return false;
 		try {
 			const manager = ctx.sessionManager;
-			return ctx.hasUI && ctx.mode === "tui" && manager === claimed.sessionManager &&
-				getForegroundSessionId(manager) === claimed.sessionId;
+			return ctx.hasUI && ctx.mode === "tui" && matchesForeground(claimed, manager);
 		} catch {
 			return false; // A retired Pi runner invalidates its context getters.
 		}
@@ -526,7 +558,7 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 		recover: (ctx, id, action, signal) => sessionFleet(ctx).roster.recover(id, action, signal),
 		getRow: (ctx, id) => sessionFleet(ctx).roster.row(id),
 		manage: (ctx, action, id, signal) => sessionFleet(ctx).roster.manage(action, id, signal),
-		listUnread: (ctx, id) => sessionFleet(ctx).listUnread(id),
+		listUnreadPage: (ctx, id, options) => sessionFleet(ctx).listUnreadPage(id, options),
 		consumeUnread: (ctx, id, ids) => sessionFleet(ctx).consumeUnread(id, ids),
 	};
 	const relayTools = registerRelayTools(pi, relayHost, { supportsToolExposure: runtimeCaps.supportsToolExposure });
@@ -569,8 +601,8 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 		// `_pendingToolNames.clear()` at run start (`agent-session.js:1511`).
 		preservedPendingTools.clear();
 		transcriptLoadoutRestored = false;
-		if (currentSessionId) {
-			getSharedLifecycle().preservedPendingToolsBySession.delete(currentSessionId);
+		if (currentStateKey) {
+			getSharedLifecycle().preservedPendingToolsBySession.delete(currentStateKey);
 		}
 		if (candidates.length > 0) {
 			// Additive-only activation: Pi activates candidates that are now
@@ -616,13 +648,13 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 		// current branch contains any unsaved failed entry on Pi 0.85.1 (including
 		// IDs remembered from earlier failures even after a retry succeeded elsewhere).
 		const existingFallback = getNormalizedSessionFallback(
-			currentSessionId,
+			currentStateKey,
 			runtimeCaps.hasSettleCredentialWrites,
 		);
-		if (isCurrentBranchUnsafeLegacy(currentSessionId, existingFallback, ctx)) {
-			if (currentSessionId) {
-				const trackedIds = shared.unsafeLegacyLeafIdsBySession.get(currentSessionId);
-				shared.sessionStateFallback.set(currentSessionId, {
+		if (isCurrentBranchUnsafeLegacy(currentStateKey, existingFallback, ctx)) {
+			if (currentStateKey) {
+				const trackedIds = shared.unsafeLegacyLeafIdsBySession.get(currentStateKey);
+				shared.sessionStateFallback.set(currentStateKey, {
 					enabled,
 					unsafeLegacyLeaf: true,
 					failedEntryIds: trackedIds && trackedIds.size > 0
@@ -637,10 +669,10 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 		const leafBeforeAppend = legacyHost ? readSessionLeaf(ctx) : undefined;
 		try {
 			pi.appendEntry(SESSION_STATE_ENTRY, { enabled } satisfies SessionRelayStateEntry);
-			if (currentSessionId) {
+			if (currentStateKey) {
 				// Clear only the pending fallback value; keep `unsafeLegacyLeafIdsBySession`
 				// intact so navigating back to an earlier failed node via `/tree` stays guarded.
-				shared.sessionStateFallback.delete(currentSessionId);
+				shared.sessionStateFallback.delete(currentStateKey);
 			}
 			return true;
 		} catch (error) {
@@ -649,18 +681,18 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 			// On Pi 0.85.1, record the exact unsaved leaf ID (when advanced) both in
 			// the fallback record and in `unsafeLegacyLeafIdsBySession` so writes
 			// stay blocked on that node even if another branch later writes safely.
-			if (currentSessionId) {
+			if (currentStateKey) {
 				const leafAfterAppend = legacyHost ? readSessionLeaf(ctx) : undefined;
 				const unknownLeaf = leafBeforeAppend === undefined || leafAfterAppend === undefined;
 				if (legacyHost && !unknownLeaf && typeof leafAfterAppend === "string" && leafAfterAppend !== leafBeforeAppend) {
-					recordUnsafeLegacyLeafId(currentSessionId, leafAfterAppend);
+					recordUnsafeLegacyLeafId(currentStateKey, leafAfterAppend);
 				}
-				const trackedIds = shared.unsafeLegacyLeafIdsBySession.get(currentSessionId);
+				const trackedIds = shared.unsafeLegacyLeafIdsBySession.get(currentStateKey);
 				const nextFailedIds = trackedIds && trackedIds.size > 0
 					? [...trackedIds]
 					: [...(existingFallback?.failedEntryIds ?? [])];
 				const unsafeSessionWide = legacyHost && (Boolean(existingFallback?.unsafeSessionWide) || unknownLeaf);
-				shared.sessionStateFallback.set(currentSessionId, {
+				shared.sessionStateFallback.set(currentStateKey, {
 					enabled,
 					unsafeLegacyLeaf: legacyHost && (unsafeSessionWide || nextFailedIds.length > 0),
 					failedEntryIds: nextFailedIds.length > 0 ? nextFailedIds : undefined,
@@ -684,21 +716,26 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 		const badge = borderBadge;
 		closeActivePanel = undefined;
 		borderBadge = undefined;
+		mountedUi = undefined;
 		try { closePanel?.(); }
 		finally { badge?.dispose(); }
 	};
 
-	const detachSession = (reload: boolean): Promise<void> | undefined => {
-		const current = fleet ?? getSharedLifecycle().fleet;
-		fleet = undefined;
-		if (current && reload) {
-			adoptRetainedFleet(current).detach();
-			current.hold(heldNotices);
-		}
-		clearPendingUiAndTimers();
+	const attachForegroundUi = (ctx: ExtensionContext) => {
+		const ui = ctx.ui;
+		if (mountedUi === ui) return;
 		try { disposeBorderBadge(); }
-		catch { /* A disposed SDK UI must not interfere with roster retirement. */ }
-		if (current && !reload) return retireFleet(current, false).disposal;
+		catch { /* The old host may already have disposed its UI. */ }
+		// Pin the UI facade: the SDK's ctx.ui getter follows later bindings.
+		borderBadge = createRelayBorderBadge({ ui, hasUI: true, mode: "tui" } as ExtensionContext, {
+			isActive: () => activeInSession,
+			isPanelOpen: () => panelOpen,
+			readRoster: () => fleet?.roster.rows() ?? [],
+			onClick: () => {
+				if (currentCtx) void toggleRelayModePanel(currentCtx);
+			},
+		});
+		mountedUi = ui;
 	};
 
 	const activateSessionRelay = async (
@@ -718,21 +755,18 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 		claimed.activation = activation;
 		let retained = shared.fleet;
 		let current: FleetSession | undefined;
-		let handoff: ReturnType<typeof pendingFleetHandoff>;
+		let handoff: ParkedFleet | undefined;
 		let stopTimedOut = false;
 
 		try {
 			const sessionId = claimed.sessionId;
 			const sessionFile = ctx.sessionManager.getSessionFile();
 			const ephemeral = !sessionFile;
-			const ephemeralToken = ephemeral
-				? currentEphemeralToken ?? shared.ephemeralTokens.get(sessionId) ?? randomUUID().slice(0, 8)
-				: undefined;
-			const storageKey = buildWorkerSessionKey(sessionId, sessionFile, ephemeralToken);
+			const storageKey = claimed.storageKey!;
 			activation.key = storageKey;
 			const legacyWindowsKey = !ephemeral ? buildLegacyWindowsWorkerSessionKey(sessionId, sessionFile) : undefined;
 			const stopKeys = relatedStorageKeys(storageKey, sessionFile, legacyWindowsKey);
-			const departing = departingHandoff(claimed, stopKeys);
+			const departing = departingHandoffs(claimed, stopKeys);
 			handoff = pendingFleetHandoff(storageKey, claimed);
 			if (retained && retained.key !== storageKey) {
 				retained = undefined;
@@ -752,28 +786,26 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 				);
 				return false;
 			}
-			if (ephemeralToken) {
-				currentEphemeralToken = ephemeralToken;
-				shared.ephemeralTokens.set(sessionId, ephemeralToken);
-			}
 
 			const config = loadRelayConfig();
+			const liveContext = () => currentCtx ?? ctx;
 			const verifyApiKeyForProvider = (provider: string, apiKey: string) =>
-				verifyForegroundApiKey(ctx.modelRegistry, provider, apiKey);
+				verifyForegroundApiKey(liveContext().modelRegistry, provider, apiKey);
 			const binding = {
 				make: (id: string, hooks: RelayWorkerHooks) => {
-					const launch = sampleForegroundLaunch(ctx, pi);
+					const live = liveContext();
+					const launch = sampleForegroundLaunch(live, pi);
 					return Object.assign(new RelayWorkerManager(
-						sessionId, storageKey, ctx.cwd, LAUNCH_CWD, config, launch.model,
-						launch.thinking, getProjectTrusted(ctx), ephemeral, hooks, launch.provider,
+						sessionId, storageKey, live.cwd, LAUNCH_CWD, config, launch.model,
+						launch.thinking, getProjectTrusted(live), ephemeral, hooks, launch.provider,
 						launch.modelId, launch.catalog, verifyApiKeyForProvider, legacyWindowsKey, sessionFile, id,
 					), { [TREE_INSTANCE_PROTOCOL]: true });
 				},
 				refresh: (manager: RelayWorkerManager) => refreshFleetWorker(
-					manager, config, sampleForegroundLaunch(ctx, pi).catalog, getProjectTrusted(ctx), verifyApiKeyForProvider,
+					manager, config, sampleForegroundLaunch(liveContext(), pi).catalog, getProjectTrusted(liveContext()), verifyApiKeyForProvider,
 				),
 				wake: sendWakeup,
-				reportUnreadError: (message: string) => ctx.ui.notify(message, "error"),
+				reportUnreadError: (message: string) => liveContext().ui.notify(message, "error"),
 				changed: () => borderBadge?.sync(),
 			};
 			const stopped = pendingForegroundStop(claimed, stopKeys);
@@ -790,12 +822,17 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 			current = retained ? adoptRetainedFleet(retained) : FleetSession.open(storageKey, ephemeral, LAUNCH_CWD,
 				{ cwd: ctx.cwd, mainSessionFile: sessionFile, legacyWindowsKey }, binding);
 			fleet = shared.fleet = current;
-			if (handoff && handoff.sessionId === undefined) {
-				// Legacy parking recorded no sessionId and did not persist its buffer.
-				// Import under the acquired lease before a failed restore can re-park
-				// these notices in the modern format. Replay itself never records them.
-				current.importLegacyNotices(handoff.notices);
-				handoff.sessionId = sessionId;
+			const replay: Array<{ parked: ParkedFleet; notices: string[] }> = [];
+			const importedIds: string[] = [];
+			let hasHotIds = false;
+			for (const parked of departing) {
+				const mapped = mapParkedFleet(current, parked);
+				if (!mapped) continue; // An unproven alias stays parked for a later import.
+				if (mapped.ids) {
+					hasHotIds = true;
+					importedIds.push(...mapped.ids);
+				}
+				replay.push({ parked, notices: mapped.notices });
 			}
 			if (ephemeral) {
 				shared.activeEphemeralKey = storageKey;
@@ -806,7 +843,7 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 			current.bind(binding);
 			// A retained roster may be live, restoring, or settled and empty.
 			// Only a newly opened roster should begin a new restoration.
-			const restoration = retained ? current.restoration : current.restore(handoff?.ids);
+			const restoration = retained ? current.restoration : current.restore(hasHotIds ? importedIds : undefined);
 			const failures = restoration ? await restoration : [];
 			if (!stillCurrent() || fleet !== current) return false;
 			if (failures.length) {
@@ -829,14 +866,24 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 			activeInSession = true;
 			claimed.activation = undefined;
 			current.acknowledgeRestoration();
-			// A failed or superseded binding leaves the parked record intact.
-			if (handoff && handoff === shared.lateReload) {
-				for (const notice of handoff.notices) sendWakeup(notice);
-				shared.lateReload = undefined;
-			} else if (departing && departing === shared.lateReload) {
-				shared.lateReload = undefined;
-			}
 			current.commitBinding();
+			for (const { parked, notices } of replay) {
+				const importCount = parked.key === current.key ? pendingLegacyNoticeCount(parked) : parked.notices.length;
+				if (importCount) {
+					// A predecessor's old buffer was never durable; a cross-key
+					// buffer was not durable in this store. Reusing the batch ID
+					// makes partial persistence and subsequent imports idempotent.
+					try {
+						const imported = current.importLegacyNoticesFrom(
+							parked.key, parked.notices.slice(0, importCount), parked.noticeBatchId ??= randomUUID(),
+						);
+						parked.noticeBatchId = imported.batchId;
+						if (imported.entries.some(({ status }) => status === "pending" || status === "unmapped")) continue;
+					} catch { continue; }
+				}
+				for (const notice of notices) sendWakeup(notice);
+				forgetHandoff(parked);
+			}
 		} catch (error) {
 			if (!stillCurrent()) return false;
 			const failed = current ?? retained;
@@ -1063,7 +1110,7 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 				let matching = false;
 				try {
 					matching = deferred.ctx.sessionManager === ctx.sessionManager &&
-						getForegroundSessionId(ctx.sessionManager) === deferred.sessionId;
+						foregroundStorageKey(ctx.sessionManager) === deferred.key;
 				} catch { /* The deferred runner was itself replaced. */ }
 				// Retry a start fenced by the reload watch only on explicit input;
 				// expiry by itself must not start work in a possibly inactive TUI.
@@ -1079,14 +1126,8 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 	const startForegroundSession = async (ctx: ExtensionContext, claimed: ForegroundOwner, isReloadStart: boolean, seq: number) => {
 		const shared = getSharedLifecycle();
 		recoverEphemeralRosterCleanup(LAUNCH_CWD);
-		if (fleet) {
-			activeInSession = false;
-			const disposing = detachSession(isReloadStart);
-			if (disposing) await waitForForegroundStop(disposing);
-		}
 		if (seq !== sessionStartSeq || !ownsContext(ctx)) return;
 		clearPendingUiAndTimers();
-		disposeBorderBadge();
 		if (!runtimeCaps.runsBeforeAgentStartOnCustomWakeup) {
 			stopObservingLegacy ??= observeLegacyPrompt(ctx,
 				() => { observedPreflight = true; },
@@ -1098,21 +1139,9 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 		claimed.releasePromptGate = undefined;
 		claimed.legacyFallbackPending = undefined;
 
-		const incomingSessionId = claimed.sessionId;
-		const incomingSessionFile = ctx.sessionManager.getSessionFile();
-		const incomingEphemeral = !incomingSessionFile;
-		const parked = shared.lateReload;
-		const foreignPark = parked?.sessionManager && (parked.sessionManager !== claimed.sessionManager ||
-			(parked.sessionId !== undefined && parked.sessionId !== incomingSessionId));
-		const retainedEphemeralToken = incomingEphemeral && !foreignPark
-			? shared.ephemeralTokens.get(incomingSessionId)
-			: undefined;
-		const retainedEphemeralKey = retainedEphemeralToken
-			? buildWorkerSessionKey(incomingSessionId, undefined, retainedEphemeralToken)
-			: undefined;
-
+		const incomingKey = claimed.storageKey!;
 		currentCtx = ctx;
-		currentSessionId = incomingSessionId;
+		currentStateKey = incomingKey;
 		activeInSession = false;
 		currentConfig = undefined;
 		milestones = [];
@@ -1123,8 +1152,8 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 		promptHookActiveForRun = false;
 		sessionToggleInFlight = false;
 		preservedPendingTools.clear();
-		if (isReloadStart) {
-			const carried = shared.preservedPendingToolsBySession.get(incomingSessionId);
+		if (isReloadStart || pendingFleetHandoff(incomingKey, claimed)) {
+			const carried = shared.preservedPendingToolsBySession.get(incomingKey);
 			if (carried && carried.size > 0) {
 				for (const name of carried) preservedPendingTools.add(name);
 				transcriptLoadoutRestored = true;
@@ -1133,55 +1162,17 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 			}
 		} else {
 			transcriptLoadoutRestored = false;
-			shared.preservedPendingToolsBySession.clear();
 		}
-		currentEphemeralToken = retainedEphemeralToken;
-		shared.activeEphemeralKey = retainedEphemeralKey;
-		// Remove stale ephemeral tokens from earlier sessions while keeping the
-		// current session's token across same-session `/reload`.
-		for (const sid of [...shared.ephemeralTokens.keys()]) {
-			if (sid !== incomingSessionId || !incomingEphemeral || foreignPark) {
-				shared.ephemeralTokens.delete(sid);
-			}
-		}
-		for (const sid of [...shared.sessionStateFallback.keys()]) {
-			if (sid !== incomingSessionId) {
-				shared.sessionStateFallback.delete(sid);
-			}
-		}
-		for (const sid of [...shared.unsafeLegacyLeafIdsBySession.keys()]) {
-			if (sid !== incomingSessionId) {
-				shared.unsafeLegacyLeafIdsBySession.delete(sid);
-			}
-		}
-
-		const incomingKey = buildWorkerSessionKey(incomingSessionId, incomingSessionFile, retainedEphemeralToken);
-		const incomingKeys = relatedStorageKeys(incomingKey, incomingSessionFile,
-			buildLegacyWindowsWorkerSessionKey(incomingSessionId, incomingSessionFile));
-		if (!isReloadStart || !departingHandoff(claimed, incomingKeys)) shared.lateReload = undefined;
-		if (shared.fleet && (!isReloadStart || shared.fleet.key !== incomingKey)) {
-			// Retirement is fenced by storage key. A different session can start
-			// immediately while the old worker is still being reaped.
+		if (shared.fleet && shared.fleet.key !== incomingKey) {
 			void retireFleet(shared.fleet, false).disposal;
 		}
-		purgePreservedEphemeralKeys(retainedEphemeralKey);
+		purgePreservedEphemeralKeys(shared.activeEphemeralKey);
 		maybeDetachGlobalSignalHandlers();
-
-		// Remove the widget from the UI it was installed on, including after an
-		// SDK dispose invalidates this runner's context getters or changes mode.
-		const widgetContext = { ui: ctx.ui, hasUI: true, mode: "tui" } as ExtensionContext;
-		borderBadge = createRelayBorderBadge(widgetContext, {
-			isActive: () => activeInSession,
-			isPanelOpen: () => panelOpen,
-			readRoster: () => fleet?.roster.rows() ?? [],
-			onClick: () => {
-				if (currentCtx) void toggleRelayModePanel(currentCtx);
-			},
-		});
+		attachForegroundUi(ctx);
 
 		const sessionLookup = readSessionRelayState(
 			ctx,
-			incomingSessionId,
+			incomingKey,
 			runtimeCaps.hasSettleCredentialWrites,
 		);
 		const defaultEnabled = loadRelayPreferences().defaultEnabled;
@@ -1214,37 +1205,68 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 	};
 
 	const beginForegroundSession = async (ctx: ExtensionContext, isReload: boolean) => {
+		const manager = ctx.sessionManager;
 		const tui = ctx.hasUI && ctx.mode === "tui";
+		if (paused && !matchesForeground(paused.owner, manager)) finishPausedForeground();
 		const previous = owner;
+		if (previous?.runtime === runtime && !matchesForeground(previous, manager)) {
+			// SDK can reuse one SessionManager (and the same ID) for a different file.
+			void stopForegroundSession(previous, "exit");
+		}
 		if (!tui) {
 			deferredStart = undefined;
 			watchAtLoad?.identify(runtime, false);
-			const stopping = previous?.runtime === runtime && ctx.sessionManager === previous.sessionManager
-				? stopForegroundSession(previous, false) : undefined;
-			if (!owner) hideRelayTools();
+			const stopping = owner?.runtime === runtime && matchesForeground(owner, manager)
+				? stopForegroundSession(owner, "pause", ctx) : undefined;
+			if (!owner) {
+				// A fresh print runner after /reload inherits cleanup responsibility,
+				// but must not claim the TUI slot or reopen the archive.
+				const parked = paused ? undefined : parkedForeground(manager);
+				if (parked) paused = { owner: parked, cancel: watchPausedForeground(parked, ctx, finishPausedForeground) };
+				hideRelayTools();
+			}
 			await stopping;
 			return;
 		}
 		const waitingForWatch = Boolean(getSharedLifecycle().owner?.reloadWatch);
 		const claimed = identify(ctx, isReload);
 		if (!claimed) {
-			if (waitingForWatch) deferredStart = { ctx, sessionId: getForegroundSessionId(ctx.sessionManager), reload: isReload };
+			if (waitingForWatch) deferredStart = { ctx, key: foregroundStorageKey(manager), reload: isReload };
 			if (!owner) hideRelayTools();
 			return;
 		}
+		const resumed = paused?.owner;
+		paused?.cancel();
+		paused = undefined;
 		deferredStart = undefined;
-		if (owner === claimed) return; // Duplicate start on this runner must not supersede activation.
+		const duplicate = owner === claimed;
 		owner = claimed;
-		claimed.onInvalidated = () => { void stopForegroundSession(claimed, false); };
-		const seq = ++sessionStartSeq;
-		sessionStarting = true;
+		claimed.onInvalidated = reason => { void stopForegroundSession(claimed, reason, claimed.context); };
+		const seq = duplicate ? sessionStartSeq : ++sessionStartSeq;
 		try {
-			await startForegroundSession(ctx, claimed, isReload, seq);
-		} finally {
-			if (seq === sessionStartSeq && ownsContext(ctx)) {
-				sessionStarting = false;
+			if (duplicate) {
+				// setUIContext replaces the facade even on a repeated SDK bind.
+				// Do not supersede an activation or touch the running RPC writers.
+				currentCtx = ctx;
+				attachForegroundUi(ctx);
 				borderBadge?.sync();
+				return;
 			}
+			sessionStarting = true;
+			claimed.activation ??= resumed?.activation;
+			await startForegroundSession(ctx, claimed, isReload || Boolean(resumed), seq);
+			if (seq === sessionStartSeq && ownsContext(ctx)) borderBadge?.sync();
+		} catch (error) {
+			if (seq === sessionStartSeq && owner === claimed) {
+				// Roll back ownership even if initialization failed before a fleet
+				// was bound. The same SDK hook or Alt+R may try again.
+				void stopForegroundSession(claimed, "pause", ctx);
+				deferredStart = { ctx, key: claimed.storageKey!, reload: isReload };
+				try { hideRelayTools(); } catch { /* Keep the initialization error. */ }
+			}
+			throw error;
+		} finally {
+			if (!duplicate && seq === sessionStartSeq) sessionStarting = false;
 		}
 	};
 	pi.on("session_start", (event, ctx) => beginForegroundSession(ctx, event.reason === "reload"));
@@ -1410,8 +1432,8 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 		// Pi's `navigateTree()` calls `_restoreToolsFromTranscript()`, replacing
 		// any prior branch's pending loadout with the newly selected branch.
 		preservedPendingTools.clear();
-		if (currentSessionId) {
-			getSharedLifecycle().preservedPendingToolsBySession.delete(currentSessionId);
+		if (currentStateKey) {
+			getSharedLifecycle().preservedPendingToolsBySession.delete(currentStateKey);
 		}
 		transcriptLoadoutRestored = true;
 		// Re-align `relay_*` tools immediately with this session's current relay state.
@@ -1431,54 +1453,84 @@ export default function relayModeExtension(pi: ExtensionAPI): void {
 		}
 	});
 
-	function stopForegroundSession(claimed: ForegroundOwner, isReload: boolean): Promise<boolean> | undefined {
+	function finishPausedForeground(): void {
+		const departing = paused;
+		paused = undefined;
+		if (!departing) return;
+		departing.cancel();
+		forgetForegroundArchive(departing.owner);
+	}
+
+	function stopForegroundSession(claimed: ForegroundOwner, reason: "reload" | "pause" | "exit", pausedContext?: ExtensionContext): Promise<boolean> | undefined {
+		if (owner !== claimed || getSharedLifecycle().owner !== claimed) return;
 		deferredStart = undefined;
-		const sharedForShutdown = getSharedLifecycle();
-		if (isReload && currentSessionId && preservedPendingTools.size > 0) {
-			sharedForShutdown.preservedPendingToolsBySession.set(
-				currentSessionId,
-				new Set(preservedPendingTools),
-			);
-		} else if (!isReload) {
-			sharedForShutdown.preservedPendingToolsBySession.clear();
+		const shared = getSharedLifecycle();
+		const key = claimed.storageKey;
+		if (reason !== "exit" && key && preservedPendingTools.size) {
+			shared.preservedPendingToolsBySession.set(key, new Set(preservedPendingTools));
 		}
 		preservedPendingTools.clear();
 		transcriptLoadoutRestored = false;
+		const wasActive = activeInSession;
 		activeInSession = false;
 		sessionStarting = false;
 		sessionToggleInFlight = false;
 		++sessionStartSeq;
 		++toggleSeq;
-		if (isReload) {
-			claimed.legacyFallbackPending = !stopObservingLegacy && Boolean(promptPreflightTimer || flushPassively);
-			claimed.releasePromptGate = stopObservingLegacy?.(true);
-		} else stopObservingLegacy?.();
+		try {
+			if (reason === "reload") {
+				claimed.legacyFallbackPending = !stopObservingLegacy && Boolean(promptPreflightTimer || flushPassively);
+				claimed.releasePromptGate = stopObservingLegacy?.(true);
+			} else stopObservingLegacy?.();
+		} catch { /* Host prompt restoration must not retain foreground ownership. */ }
 		stopObservingLegacy = undefined;
 		observedPreflight = false;
-		const detached = detachSession(isReload);
+		const current = fleet ?? shared.fleet;
+		fleet = undefined;
+		if (current && reason !== "exit") {
+			current.detach();
+			current.hold(heldNotices);
+		}
+		clearPendingUiAndTimers();
+		try { disposeBorderBadge(); }
+		catch { /* A disposed SDK UI must not interfere with roster retirement. */ }
 		owner = undefined;
 		currentCtx = undefined;
-		currentSessionId = undefined;
-		if (isReload) suspendForeground(claimed);
-		else {
-			releaseForeground(claimed);
-			if (sharedForShutdown.activeEphemeralKey) {
-				recordEphemeralRosterCleanupOnExit(sharedForShutdown.activeEphemeralKey, LAUNCH_CWD);
-			}
-			sharedForShutdown.activeEphemeralKey = undefined;
-			sharedForShutdown.lateReload = undefined;
-			sharedForShutdown.ephemeralTokens.delete(claimed.sessionId);
-			sharedForShutdown.sessionStateFallback.delete(claimed.sessionId);
-			sharedForShutdown.unsafeLegacyLeafIdsBySession.delete(claimed.sessionId);
-			purgePreservedEphemeralKeys();
+		currentStateKey = undefined;
+		if (reason === "reload") {
+			suspendForeground(claimed);
+			return;
 		}
-		return detached ? waitForForegroundStop(detached) : undefined;
+		let stopping: Promise<void> | undefined;
+		try {
+			if (reason === "pause") {
+				if (wasActive) claimed.activation ??= { key, persistEntry: false };
+				if (current) stopping = parkFleet(current, claimed);
+				if (pausedContext) {
+					paused?.cancel();
+					paused = { owner: claimed, cancel: watchPausedForeground(claimed, pausedContext, finishPausedForeground) };
+				}
+			} else {
+				if (current) stopping = retireFleet(current, false, false, claimed).disposal;
+				forgetForegroundArchive(claimed);
+			}
+		} finally { releaseForeground(claimed); }
+		return stopping ? waitForForegroundStop(stopping) : undefined;
 	}
 
 	pi.on("session_shutdown", async (event, ctx) => {
 		deferredStart = undefined;
 		const claimed = owner;
-		if (!claimed || claimed.runtime !== runtime || claimed.sessionManager !== ctx.sessionManager) return;
-		await stopForegroundSession(claimed, event.reason === "reload");
+		if (claimed?.runtime === runtime && claimed.sessionManager === ctx.sessionManager) {
+			await stopForegroundSession(claimed, event.reason === "reload" ? "reload" : "exit");
+		} else if (paused?.owner.sessionManager === ctx.sessionManager) {
+			if (event.reason !== "reload") finishPausedForeground();
+			else {
+				// The old print runner becomes stale on reload, not on quit. The
+				// parked handoff belongs to the session, not that runner's context.
+				paused.cancel();
+				paused = undefined;
+			}
+		}
 	});
 }

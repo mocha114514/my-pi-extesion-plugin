@@ -1,11 +1,12 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { parseLinuxPosixStat } from "./process-posix-table.mjs";
-import { posixRelayStopAction } from "./process-posix-proof.mjs";
+import { POSIX_RELAY_UNKNOWN_GRACE_MS, posixRelayStopAction } from "./process-posix-proof.mjs";
 
 export const AUTHORIZE = 1;
 export const STOP = 2;
 export const FORCE = 4;
+export const OWNER_GONE = 8;
 
 export function inspectPosixRelaySession(pid, parentPid) {
 	// Verify the detached session before opening the gate; for an unreaped
@@ -13,20 +14,21 @@ export function inspectPosixRelaySession(pid, parentPid) {
 	try {
 		if (process.platform === "linux") {
 			const row = parseLinuxPosixStat(readFileSync(`/proc/${pid}/stat`, "utf8"), pid);
-			if (row && row.ppid === parentPid && row.pgid === pid && row.sid === pid) return row.zombie;
+			if (row && row.ppid === parentPid && row.pgid === pid && row.sid === pid) return row.zombie ? "exited" : "live";
 		}
 		if (process.platform === "darwin") {
 			const scan = spawnSync("/bin/ps", ["-p", String(pid), "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat="], {
 				encoding: "utf8", env: { LC_ALL: "C" }, timeout: 150, killSignal: "SIGKILL", maxBuffer: 4096,
 			});
-			if (scan.error || scan.status !== 0 || scan.stderr) return;
+			if (scan.error || scan.status !== 0 || scan.stderr) return "unknown";
 			const [child, parent, group, state, extra] = scan.stdout.trim().split(/\s+/);
 			if (child === String(pid) && parent === String(parentPid) && group === child && extra === undefined && state) {
-				if (state.startsWith("Z")) return true;
-				if (state.includes("s")) return false;
+				if (state.startsWith("Z")) return "exited";
+				if (state.includes("s")) return "live";
 			}
 		}
 	} catch { /* Do not infer topology or exit from an unavailable observation. */ }
+	return "unknown";
 }
 
 // Call synchronously on the writer's spawning thread, in the same turn as
@@ -36,15 +38,23 @@ export function inspectPosixRelaySession(pid, parentPid) {
 export function stopPinnedPosixRelayWriter({ pid, released, control, closeGate, observeExit, signal, now, pause, observationMs }) {
 	let stopping = !released;
 	let writerExited = false;
+	let unknownSince;
 	let nextObservation = -Infinity;
 	let termAt;
 	for (;;) {
 		if ((!stopping || !released) && now() >= nextObservation) {
-			writerExited = observeExit(pid);
-			nextObservation = now() + observationMs;
+			const observation = observeExit(pid);
+			const observedAt = now();
+			writerExited = observation === "exited";
+			unknownSince = observation === "unknown" ? unknownSince ?? observedAt : undefined;
+			nextObservation = observedAt + observationMs;
 		}
 		const flags = Atomics.load(control, 0);
-		stopping ||= writerExited || (flags & (STOP | FORCE)) !== 0;
+		// An unknown row is not evidence of exit. But staying pinned without
+		// reliable observations indefinitely could conceal a dead writer and
+		// leave its descendants running. Stop while the child is still pinned.
+		stopping ||= writerExited || (flags & (STOP | FORCE)) !== 0 ||
+			(unknownSince !== undefined && now() - unknownSince >= POSIX_RELAY_UNKNOWN_GRACE_MS);
 		if (stopping) {
 			const action = posixRelayStopAction({ pinned: true, released, writerExited, force: !!(flags & FORCE), termAt, now: now() });
 			switch (action) {

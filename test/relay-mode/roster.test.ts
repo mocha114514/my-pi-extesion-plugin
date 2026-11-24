@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { RelayRoster } from "../../mpep/relay-mode/roster.ts";
+import { RelayRoster, TREE_INSTANCE_PROTOCOL } from "../../mpep/relay-mode/roster.ts";
 import type { RelayWorkerManager } from "../../mpep/relay-mode/worker/manager.ts";
 import type { WorkerSnapshot } from "../../mpep/relay-mode/worker/types.ts";
 
@@ -118,6 +118,30 @@ function setup(initialIds: string[] = [], configure?: (manager: FakeManager) => 
 	}, () => observed.push(roster.rows().map(({ state }) => state)));
 	return { roster, created, observed, ids, get storeReads() { return storeReads; } };
 }
+
+test("each takeover checks the actual manager stamp and recovery replaces only the predecessor", async () => {
+	const { roster, created } = setup(["w1", "w2"]);
+	await roster.restore(["w1", "w2"]);
+	const [current, legacy] = created;
+	Object.assign(current, { [TREE_INSTANCE_PROTOCOL]: true });
+	Object.assign(legacy, { [TREE_INSTANCE_PROTOCOL]: false });
+	const replacements: FakeManager[] = [];
+	const factory = (id: string) => {
+		const manager = Object.assign(new FakeManager(id), { [TREE_INSTANCE_PROTOCOL]: true });
+		replacements.push(manager);
+		return manager as unknown as RelayWorkerManager;
+	};
+	RelayRoster.adopt(roster, factory);
+	assert.equal(await roster.useWorker("w1", manager => manager, "tree identity"), current);
+	await assert.rejects(roster.useWorker("w2", () => {}, "tree identity"), /previous relay runtime/i);
+	await assert.rejects(roster.manage("release", "w2"), /cannot prove managed release/i);
+	assert.equal(await roster.recover("w2", "restart"), "w2: restart");
+	assert.deepEqual(legacy.disposals, [{ preserveEphemeralDir: true }]);
+	assert.deepEqual(legacy.recoveryActions, []);
+	RelayRoster.adopt(roster, factory);
+	assert.equal(await roster.useWorker("w2", manager => manager, "tree identity"), replacements[0]);
+	assert.equal(await roster.useWorker("w1", manager => manager, "tree identity"), current);
+});
 
 test("cold restore starts just w1 or the first archive; hot restore starts only its exact IDs", async () => {
 	const cold = setup(["w3", "w1", "w2"]);

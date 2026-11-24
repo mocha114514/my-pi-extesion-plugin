@@ -131,6 +131,8 @@ export interface OwnerLock {
 export interface RelayWorkerHooks {
 	onWakeup(message: string): void;
 	onStateChange(): void;
+	/** Record one terminal run synchronously. The returned callback notifies only; it must not record again. */
+	onRunCompletion?(message: string): (() => void) | void;
 }
 
 export function canonicalizeFsPath(targetPath: string): string {

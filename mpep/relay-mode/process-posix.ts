@@ -9,32 +9,30 @@ import type { RelayProcessContainment, RelayProcessSpec } from "./process-contai
 import {
 	choosePosixRelayInterpreter,
 	encodePosixRelayBootstrap,
+	encodePosixRelayHandshake,
 	matchesPosixRelayDrain,
+	POSIX_RELAY_RESULT_RETRY,
 	POSIX_RELAY_STATE_FILES,
+	posixRelayControlFd,
 	posixRelayTempPrefix,
+	readPosixRelayResult,
 	readPosixRelayWriter,
 	requirePosixRelayPipes,
-} from "./process-posix-control.ts";
+} from "./process-posix-control-v3.ts";
 
-const guardian = fileURLToPath(new URL("./process-posix-guardian.mjs", import.meta.url));
+const guardian = fileURLToPath(new URL("./process-posix-guardian-v3.mjs", import.meta.url));
 const syncWait = new Int32Array(new SharedArrayBuffer(4));
 const pollMs = 25;
 const stopMs = 4_000;
 
-function usableLocalNode(path: string, runningHost: boolean): string | undefined {
+function usableLocalNode(path: string): string | undefined {
 	try {
 		const executable = fs.realpathSync(path);
 		if (!fs.statSync(executable).isFile()) return;
 		fs.accessSync(executable, fs.constants.X_OK);
-		if (runningHost) {
-			// A Node SEA still reports Node versions and cannot run a script argument.
-			const sea = process.getBuiltinModule?.("node:sea");
-			if (typeof process.execve === "function" && sea?.isSea?.() === false) return executable;
-			return;
-		}
-
-		// Probe only built-in install locations, after resolving symlinks and
-		// rejecting files or parent directories modifiable by another account.
+		// Resolve and probe the executable on disk, even for process.execPath.
+		// The foreground's running image may differ after an in-place upgrade.
+		// Never execute files or traverse directories writable by another account.
 		const uid = process.geteuid?.();
 		for (let entry = executable; ; entry = dirname(entry)) {
 			const stat = fs.statSync(entry);
@@ -42,7 +40,7 @@ function usableLocalNode(path: string, runningHost: boolean): string | undefined
 			if (dirname(entry) === entry) break;
 		}
 		const probe = spawnSync(executable, ["-e", [
-			'if (process.release.name === "node" && !process.versions.bun && !process.versions.electron &&',
+			'if (process.release.name === "node" && !process.versions.bun && !process.versions.electron && !process.versions.deno &&',
 			'    !require("node:sea").isSea() && typeof process.execve === "function") process.stdout.write("relay-node");',
 		].join("\n")], {
 			cwd: dirname(executable), env: {}, encoding: "utf8", timeout: 1_000, killSignal: "SIGKILL", maxBuffer: 4096,
@@ -68,15 +66,23 @@ export function launchPosixRelayProcess(spec: RelayProcessSpec): RelayProcessCon
 	let control: ReturnType<typeof requirePosixRelayPipes>;
 	let bootstrap: string;
 	try {
-		bootstrap = encodePosixRelayBootstrap(spec, dir, receiptKey);
+		bootstrap = encodePosixRelayBootstrap(spec);
+		const handshake = encodePosixRelayHandshake(dir, receiptKey);
 		// Neither the helper's argv nor its startup environment contains any
-		// writer input. The bootstrap and receipt key travel over the owner FD.
+		// writer input. The small receipt handshake is sent before returning a
+		// handle, independently of how long the writer bootstrap takes to send.
 		proc = spawn(interpreter, [guardian], {
 			cwd: spec.cwd, env: {}, detached: true, stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"],
 		});
 		control = requirePosixRelayPipes(proc.stdin, proc.stdout, proc.stderr, proc.stdio?.[3], proc.stdio?.[4]);
+		if (proc.pid !== undefined) {
+			posixRelayControlFd(control.force);
+			if (fs.writeSync(posixRelayControlFd(control.owner), handshake) !== handshake.length) {
+				throw new Error("POSIX relay supervisor handshake was not sent.");
+			}
+		}
 	} catch (error) {
-		// No bootstrap was sent, so even partially exposed pipes cannot start a writer.
+		// No writer bootstrap was sent, so partially exposed pipes cannot start a writer.
 		proc?.on("error", () => {});
 		for (const pipe of new Set([proc?.stdin, proc?.stdout, proc?.stderr, ...(proc?.stdio ?? [])])) {
 			pipe?.on("error", () => {});
@@ -91,33 +97,47 @@ export function launchPosixRelayProcess(spec: RelayProcessSpec): RelayProcessCon
 	let authorized = false;
 	let stopping = false;
 	let finished = false;
+	let forced = false;
 	let drained = false;
+	let settled = false;
 
-	function readResult(name: "writer" | "drained"): string | undefined {
+	function readResult(name: "writer" | "drained") {
+		return readPosixRelayResult(file(name), name);
+	}
+
+	function confirmReceipt(): boolean | typeof POSIX_RELAY_RESULT_RETRY {
+		const result = readResult("drained");
+		if (result === POSIX_RELAY_RESULT_RETRY) return result;
+		if (typeof result !== "string") return false;
+		const announced = writerPid ?? readResult("writer");
+		if (announced === POSIX_RELAY_RESULT_RETRY) return announced;
+		if (announced === null) return false;
 		try {
-			return fs.readFileSync(file(name), "utf8");
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-		}
+			const pid = typeof announced === "string" ? readPosixRelayWriter(announced, supervisor.pid) : announced;
+			return matchesPosixRelayDrain(result, supervisor.pid, pid, receiptKey);
+		} catch { return false; }
 	}
 
 	function confirmed(): boolean {
-		if (drained || (finished && supervisor.pid === undefined)) return true;
-		if (finished) return false;
-		const result = readResult("drained");
-		if (result === undefined) return false;
-		const announced = writerPid ?? readResult("writer");
-		const pid = typeof announced === "string" ? readPosixRelayWriter(announced, supervisor.pid) : announced;
-		return drained = matchesPosixRelayDrain(result, supervisor.pid, pid, receiptKey);
+		if (settled) return drained;
+		const result = drained || (finished && supervisor.pid === undefined) || confirmReceipt();
+		if (result === POSIX_RELAY_RESULT_RETRY) return false;
+		drained = result;
+		if (finished) {
+			// On EMFILE (including reading the writer announcement), retain both
+			// files even after exit so a later caller can still authenticate them.
+			settled = true;
+			cleanup();
+		}
+		return drained;
 	}
 
 	function finish(): void {
 		if (finished) return;
-		try { confirmed(); } catch { /* Missing/corrupt receipts do not prove drain. */ }
 		finished = true;
+		confirmed();
 		owner.destroy();
 		force.destroy();
-		cleanup();
 	}
 
 	function closeAuthorization(): void {
@@ -125,34 +145,35 @@ export function launchPosixRelayProcess(spec: RelayProcessSpec): RelayProcessCon
 		owner.destroy();
 	}
 	owner.on("error", closeAuthorization);
-	force.on("error", closeAuthorization);
+	force.on("error", () => {
+		stopping = true;
+		force.destroy(); // Preserve the owner channel for a graceful-stop receipt.
+	});
 	owner.unref?.();
 	force.unref?.();
 	supervisor.once("exit", finish);
 	supervisor.on("error", () => { if (supervisor.pid === undefined) finish(); });
-	try {
-		owner.write(bootstrap, error => { if (error) closeAuthorization(); });
-	} catch (error) {
-		closeAuthorization();
-		force.destroy();
-		throw error;
-	}
+	setImmediate(() => {
+		if (stopping || finished || supervisor.pid === undefined) return;
+		try { owner.write(bootstrap, error => { if (error) closeAuthorization(); }); }
+		catch { closeAuthorization(); }
+	});
 
 	function requestStop(immediate: boolean): void {
 		if (finished || drained) return;
 		const first = !stopping;
 		stopping = true; // Close the authorization path before touching either pipe.
-		if (immediate) {
-			// Closing a separate descriptor is visible to the supervisor even
-			// while the foreground event loop is blocked polling the receipt.
-			force.destroy();
-		} else if (first) {
-			try {
-				owner.write("S", error => { if (error) closeAuthorization(); });
-			} catch {
-				closeAuthorization();
+		if (immediate ? forced : !first) return;
+		try {
+			// A distinct byte on the otherwise idle channel outruns a large
+			// bootstrap and does not need the foreground JS loop to flush it.
+			const sent = fs.writeSync(posixRelayControlFd(force), immediate ? "F" : "S") === 1;
+			if (sent) {
+				forced ||= immediate;
+				return;
 			}
-		}
+		} catch { /* A broken control socket is not a forced stop. */ }
+		force.destroy(); // Channel loss asks only for graceful stop.
 	}
 
 	function requireDrain(): void {
@@ -165,7 +186,8 @@ export function launchPosixRelayProcess(spec: RelayProcessSpec): RelayProcessCon
 			const deadline = performance.now() + 5_000;
 			while (!stopping && !finished && performance.now() < deadline) {
 				const announcement = readResult("writer");
-				if (announcement !== undefined) return writerPid = readPosixRelayWriter(announcement, supervisor.pid);
+				if (typeof announcement === "string") return writerPid = readPosixRelayWriter(announcement, supervisor.pid);
+				if (announcement === null) throw new Error("Invalid POSIX relay writer PID announcement.");
 				await delay(pollMs);
 			}
 			throw new Error("POSIX relay supervisor stopped before registering a writer.");
@@ -185,13 +207,13 @@ export function launchPosixRelayProcess(spec: RelayProcessSpec): RelayProcessCon
 		async stop() {
 			requestStop(false);
 			const deadline = performance.now() + stopMs;
-			while (!finished && !confirmed() && performance.now() < deadline) await delay(pollMs);
+			while (!confirmed() && !settled && performance.now() < deadline) await delay(pollMs);
 			requireDrain();
 		},
 		force() {
 			requestStop(true);
 			const deadline = performance.now() + stopMs;
-			while (!finished && !confirmed() && performance.now() < deadline) Atomics.wait(syncWait, 0, 0, pollMs);
+			while (!confirmed() && !settled && performance.now() < deadline) Atomics.wait(syncWait, 0, 0, pollMs);
 			requireDrain();
 		},
 		confirmed,

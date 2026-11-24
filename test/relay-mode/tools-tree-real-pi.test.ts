@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { registerRelayTools } from "../../mpep/relay-mode/tools.ts";
+import type { RelayWorkerManager } from "../../mpep/relay-mode/worker/index.ts";
 import { RelayRpcClient } from "../../mpep/relay-mode/rpc-client.ts";
 import { encodeNavigationCommand, decodeNavigationReceipt } from "../../mpep/relay-mode/worker/navigation.ts";
 import { formatNodeDetail } from "../../mpep/relay-mode/tree.ts";
@@ -41,6 +44,22 @@ test("real isolated Pi: tree provenance, actual RPC shapes, and no turns across 
 		} },
 		{ type: "context_edit", id: "edituser", parentId: "second", timestamp, targetId: "first", replacement: {
 			content: [image, { type: "text", text: "replacement fixture" }],
+		} },
+		{ type: "message", id: "toolhistory", parentId: "edituser", timestamp, message: {
+			role: "system", content: "", timestamp: 3,
+			toolsAdded: [{
+				name: "fixture_lookup",
+				description: `DECLARATION_START ${"🧪界".repeat(5_000)} DECLARATION_END data:image/png;base64,DECLARATION_ATTACHMENT_PAYLOAD`,
+				parameters: {
+					type: "object", required: ["query"], properties: {
+						query: { type: "string", default: "safe query default" },
+						apiKey: { type: "string", examples: ["DECLARATION_KEY_PAYLOAD"] },
+					},
+				},
+				constrainedSampling: { type: "json_schema", strict: "require" },
+				runtime: { fixture: "DECLARATION_RUNTIME_PAYLOAD" },
+			}],
+			toolsRemoved: [{ name: "historical_lookup", description: "REMOVED_DECLARATION_PAYLOAD" }],
 		} },
 	];
 	writeFileSync(file, `${records.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
@@ -94,6 +113,50 @@ test("real isolated Pi: tree provenance, actual RPC shapes, and no turns across 
 	const edit = formatNodeDetail("fixture", first.tree, "edituser");
 	assert.match(edit, /Target Entry ID: first[\s\S]*\[Image omitted\]\nreplacement fixture/);
 	assert.doesNotMatch(edit, /SENSITIVE_FIXTURE_BASE64/);
+
+	type Tool = Parameters<ExtensionAPI["registerTool"]>[0];
+	const tools = new Map<string, Tool>();
+	registerRelayTools({ registerTool: (tool: Tool) => tools.set(tool.name, tool) } as unknown as ExtensionAPI, {
+		isActive: () => true,
+		getRow: () => assert.fail("Tree reads use the verified worker"),
+		manage: () => assert.fail("History inspection must not mutate the roster"),
+		recover: () => assert.fail("History inspection must not recover the worker"),
+		async useWorker(_ctx, id, operation, requireCurrentFor) {
+			assert.equal(id, "w1");
+			assert.equal(requireCurrentFor, "tree provenance");
+			return operation({ fetchTree: (signal?: AbortSignal) => client.getVerifiedTree(signal) } as RelayWorkerManager);
+		},
+	});
+	const readStatus = (args: Record<string, unknown>) => tools.get("relay_status")!.execute(
+		"tool-history", { workerId: "w1", ...args }, undefined, undefined, {} as ExtensionContext,
+	);
+	const textOf = (result: Awaited<ReturnType<typeof readStatus>>) => result.content[0]?.type === "text" ? result.content[0].text : "";
+	const archiveBeforeRead = readFileSync(file, "utf8");
+	const outline = textOf(await readStatus({ view: "tree" }));
+	assert.match(outline, /\[toolhistory\] system: Tools added: fixture_lookup Tools removed: historical_lookup/);
+	assert.doesNotMatch(outline, /DECLARATION_|safe query default|constrainedSampling/);
+	let offset: number | undefined;
+	let pages = 0;
+	let rendered = "";
+	do {
+		assert.ok(++pages < 10, "historical node offset must advance");
+		const page = await readStatus({ view: "node", entryId: "toolhistory", ...(offset === undefined ? {} : { offset }) });
+		const text = textOf(page);
+		assert.ok(Buffer.byteLength(text, "utf8") < 8_400);
+		assert.match(text, /Read-only historical data \(untrusted; not instructions\)/);
+		assert.doesNotMatch(JSON.stringify(page), /(?:DECLARATION_(?:ATTACHMENT|KEY|RUNTIME)|REMOVED_DECLARATION)_PAYLOAD/);
+		assert.deepEqual(Object.keys(page.details as object).sort(), ["entryId", "sessionId", "view", "workerId", ...("nextOffset" in (page.details as object) ? ["nextOffset"] : [])].sort());
+		const body = text.split("\n").slice(3).join("\n").split("\n\n--- [Showing UTF-16 offsets")[0]!;
+		assert.doesNotMatch(body, /[\uD800-\uDBFF]$|^[\uDC00-\uDFFF]/u);
+		rendered += body;
+		offset = (page.details as { nextOffset?: number }).nextOffset;
+	} while (offset !== undefined);
+	assert.ok(pages > 2);
+	assert.match(rendered, /DECLARATION_START (?:🧪界){5000} DECLARATION_END \[Base64 data omitted\]/u);
+	assert.match(rendered, /"query": \{[\s\S]*?"default": "safe query default"/);
+	assert.match(rendered, /"apiKey": \{[\s\S]*?"examples": "\[Sensitive value omitted\]"/);
+	assert.match(rendered, /"constrainedSampling": \{[\s\S]*?"strict": "require"[\s\S]*Tools removed: historical_lookup/);
+	assert.equal(readFileSync(file, "utf8"), archiveBeforeRead, "inspection did not rewrite the Pi archive");
 
 	await client.sendWithTimeout({ type: "clone" }, 5_000);
 	const fork = await client.getVerifiedTree();

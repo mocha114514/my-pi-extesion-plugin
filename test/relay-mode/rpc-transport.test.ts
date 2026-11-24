@@ -17,10 +17,11 @@ import {
 	type RpcUIResponder,
 } from "../../mpep/relay-mode/rpc-client.ts";
 import type { RelayProcessContainment } from "../../mpep/relay-mode/process-containment.ts";
+import { foregroundPiArgs, inspectPiRuntime } from "../../mpep/relay-mode/worker/pi-runtime.ts";
 import { WorkerApprovalBroker } from "../../mpep/relay-mode/worker/approvals.ts";
 import { requestGuardedRelease } from "../../mpep/relay-mode/worker/manager-release.ts";
 import { WorkerPrompt } from "../../mpep/relay-mode/worker/manager-prompt.ts";
-import { NAVIGATION_COMMAND, NAVIGATION_PREFIX, type NavigationResult } from "../../mpep/relay-mode/worker/navigation.ts";
+import { NAVIGATION_CAPABILITY, NAVIGATION_COMMAND, NAVIGATION_PREFIX, type NavigationResult } from "../../mpep/relay-mode/worker/navigation.ts";
 import type { WorkerStatus } from "../../mpep/relay-mode/worker/types.ts";
 import { DELETE_CANCEL_PREFIX, encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
 
@@ -112,6 +113,10 @@ test("the writer uses the loaded Pi, not an embedded host script or asset overri
 	process.argv = [process.execPath, entry];
 	process.env.PI_PACKAGE_DIR = dirname(entry);
 	try {
+		const runtime = inspectPiRuntime();
+		assert.equal(runtime.kind, "embedded-sdk");
+		assert.match(runtime.diagnostic, /^embedded-sdk: worker via node-dist/);
+		assert.deepEqual(foregroundPiArgs(runtime), []);
 		const installed = getPiInvocation(args);
 		assert.equal(installed.command, process.execPath);
 		assert.match(installed.args[0]!, /[\\/]cli\.js$/);
@@ -133,27 +138,35 @@ test("a compiled Bun host cannot relaunch itself unless it is the standalone Pi 
 	const argv = process.argv;
 	const execPath = process.execPath;
 	const assets = process.env.PI_PACKAGE_DIR;
+	const cliMarker = process.env.PI_CODING_AGENT;
 	const bun = Object.getOwnPropertyDescriptor(process.versions, "bun");
 	const bunGlobal = Object.getOwnPropertyDescriptor(globalThis, "Bun");
 	const args = ["--mode", "rpc"];
 	try {
 		delete process.env.PI_PACKAGE_DIR;
 		Object.defineProperty(process.versions, "bun", { value: "fixture", configurable: true });
+		const runtime = { main: "/$bunfs/root/host.js", isStandaloneExecutable: true };
+		Object.defineProperty(globalThis, "Bun", { value: runtime, configurable: true });
 		process.argv = [execPath, "/$bunfs/root/host.js"];
 		assert.throws(() => getPiInvocation(args), /unverified Bun standalone host/);
 
 		process.execPath = join(getPackageDir(), process.platform === "win32" ? "pi.exe" : "pi");
 		assert.throws(() => getPiInvocation(args), /unverified Bun standalone host/);
 		process.argv = [process.execPath, "/$bunfs/root/dist/bun/cli.js"];
-		const runtime = { main: join(dirname(execPath), "host.js"), isStandaloneExecutable: true };
-		Object.defineProperty(globalThis, "Bun", { value: runtime, configurable: true });
+		runtime.main = join(dirname(execPath), "host.js");
 		assert.throws(() => getPiInvocation(args), /unverified Bun standalone host/, "the runtime entry overrides argv");
+		process.env.PI_CODING_AGENT = "true";
+		runtime.main = `B:\\~BUN\\root\\${process.platform === "win32" ? "pi.exe" : "pi"}`;
+		assert.throws(() => getPiInvocation(args), /unverified Bun standalone host/, "a renamed app can inherit Pi's environment");
+		assert.deepEqual(foregroundPiArgs(inspectPiRuntime()), []);
 		runtime.main = "B:\\~BUN\\root\\dist\\bun\\cli.js";
 		assert.deepEqual(getPiInvocation(args), { command: process.execPath, args });
 	} finally {
 		process.argv = argv;
 		process.execPath = execPath;
 		if (assets !== undefined) process.env.PI_PACKAGE_DIR = assets;
+		if (cliMarker === undefined) delete process.env.PI_CODING_AGENT;
+		else process.env.PI_CODING_AGENT = cliMarker;
 		if (bun) Object.defineProperty(process.versions, "bun", bun);
 		else Reflect.deleteProperty(process.versions, "bun");
 		if (bunGlobal) Object.defineProperty(globalThis, "Bun", bunGlobal);
@@ -511,7 +524,7 @@ test("a correlated late navigation receipt retains the actual draft and wakes th
 	}, controller.signal);
 	await tick();
 	reply(writes.find(({ message }) => message.type === "get_commands")!, {
-		commands: [{ name: NAVIGATION_COMMAND, source: "extension" }],
+		commands: [{ name: NAVIGATION_COMMAND, source: "extension", description: NAVIGATION_CAPABILITY }],
 	});
 	reply(writes.find(({ message }) => message.type === "get_state")!, { sessionId, pendingMessageCount: 0 });
 	await tick();

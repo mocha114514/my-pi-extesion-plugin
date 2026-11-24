@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
@@ -12,7 +12,7 @@ import { ReloadWatch } from "../../mpep/relay-mode/reload-watch.ts";
 import type { RelayUnreadEvent } from "../../mpep/relay-mode/unread-events.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { AgentSession, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { AgentSession, InteractiveMode, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 // Load the actual predecessor modules alongside the current ones, with their
 // original working-copy paths for shared imports and import.meta.url.
@@ -188,7 +188,11 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 				assert.ok(session && pid, text);
 				return { session, pid };
 			};
-			const unread = async (workerId: string) => (await call("relay_status", { workerId, view: "unread" })).details.events as RelayUnreadEvent[];
+			const unread = async (workerId: string): Promise<RelayUnreadEvent[]> => {
+				const { content } = await call("relay_status", { workerId, view: "unread" });
+				return content[0].text.split("\n").filter(line => line.startsWith("{"))
+					.map(line => ({ ...JSON.parse(line), workerId }));
+			};
 			return {
 				call, manage, summary, close, identity, start, emit, enableFromPanel, unread, pressShortcut, usePanel,
 				activeTools: () => active,
@@ -322,9 +326,10 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 		const ephemeralW2 = await host.identity("w2");
 		const oldPrompt = promptSession.prompt("old preflight");
 		await host.close("reload");
-		const newPrompt = promptSession.prompt("new preflight");
+		promptSession.prompt = (text: string) => new Promise<void>(resolve => { settlePrompt.set(text, resolve); });
 		try {
 			host = await open("reload", true, false, { promptSession });
+			const newPrompt = promptSession.prompt("new preflight");
 			settlePrompt.get("old preflight")!();
 			await oldPrompt;
 			await host.emit("agent_start");
@@ -540,19 +545,20 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 			deferred.usePanel();
 		} finally { await deferred.close("quit"); }
 
-		// Force the handle-owned custom overlay branch without invoking a CLI.
-		const modernDist = join(dir, "modern-host", "dist");
-		mkdirSync(join(modernDist, "core"), { recursive: true });
-		writeFileSync(join(modernDist, "core", "agent-session-runtime.js"), "// settleCredentialWrites\n");
-		const modernLauncher = join(modernDist, "cli.js");
-		writeFileSync(modernLauncher, "throw new Error('must not launch this feature probe');\n");
-		const restoreFixtureEntry = setRelayPiEntryForTest(modernLauncher);
+		// Model the newer live SDK's handle-owned overlay capability (not a CLI file probe).
+		const prototype = InteractiveMode.prototype;
+		const original = Object.getOwnPropertyDescriptor(prototype, "showExtensionCustom")!;
+		// This capability inspects the installed implementation. A mock wrapper
+		// exposes its trampoline source, not the replacement method body.
+		Object.defineProperty(prototype, "showExtensionCustom", { ...original, value() {
+			const extensionOverlays = { hide() {} }; extensionOverlays.hide();
+		} });
 		try {
 			host = await open("startup", false, false, { expectInactive: true, customOverlay: true });
 			const opening = host.pressShortcut();
 			host.usePanel("\x03");
 			await opening;
-		} finally { restoreFixtureEntry(); }
+		} finally { Object.defineProperty(prototype, "showExtensionCustom", original); }
 	} finally {
 		try {
 			await shutdown?.();

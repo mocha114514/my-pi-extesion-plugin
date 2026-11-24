@@ -75,8 +75,17 @@ interface ActivitySample {
 	approval: number;
 }
 
+interface StateSample extends ActivitySample {
+	identitySequence: number;
+}
+
 interface SettlementSample extends ActivitySample {
 	client: RelayRpcClient;
+}
+
+interface RunSettlement {
+	aborted: boolean;
+	error?: string;
 }
 
 export interface WorkerActivityPort {
@@ -97,6 +106,7 @@ export interface WorkerActivityPort {
 	stallTimeoutSeconds(): number;
 	statusCall(view?: "summary" | "latest"): string;
 	restartCall(): string;
+	recordRunCompletion(message: string): (() => void) | void;
 	hooks: RelayWorkerHooks;
 }
 
@@ -123,12 +133,18 @@ export class WorkerActivity {
 	retryReason: string | undefined;
 	sawAgentEnd = false;
 	abortRequested = false;
-	private settledAborted: boolean | undefined;
+	private receivedSettlement = false;
+	private runSettlement?: RunSettlement;
+	private readonly completionWakeups: Array<() => void> = [];
 	runGeneration = 0;
 	pendingStatsHydration = false;
 	private statsHydrationRetries = 0;
 	branchGeneration = 0;
 	private stateSample = 0;
+	private identitySequence = 0;
+	private identityRevision = 0;
+	private observedIdentity?: ActivitySample;
+	private slashIdentityRefresh?: object;
 	private compactionRevision = 0;
 	private compactionSample = 0;
 	private heartbeatTimer: ReturnType<typeof setInterval> | undefined;
@@ -150,7 +166,9 @@ export class WorkerActivity {
 		// not keep the replacement worker permanently ineligible for idle-only navigation.
 		this.sawAgentEnd = false;
 		this.abortRequested = false;
-		this.settledAborted = undefined;
+		this.receivedSettlement = false;
+		this.runSettlement = undefined;
+		this.completionWakeups.length = 0;
 		this.runStartedAt = undefined;
 		this.activeTools.clear();
 		this.notifiedExtensionErrors.clear();
@@ -191,13 +209,51 @@ export class WorkerActivity {
 		}
 	}
 
-	private beginStateSample(): ActivitySample {
+	async refreshSlashIdentity(client: RelayRpcClient): Promise<void> {
+		if (!this.port.backgroundAllowed(client)) return;
+		const generation = this.port.generation();
+		const refresh = this.slashIdentityRefresh = {};
+		const isCurrent = () => this.slashIdentityRefresh === refresh && generation === this.port.generation() &&
+			this.port.backgroundAllowed(client);
+		try {
+			while (isCurrent()) {
+				const sample = this.captureActivity(++this.identitySequence);
+				const state = await client.getState().catch(() => undefined);
+				if (!isCurrent()) return;
+				const newer = this.observedIdentity;
+				if (newer && newer.sequence > sample.sequence && this.isCurrentActivity(client, newer)) return;
+				// Activity may have changed the identity after this request. Re-read on
+				// this writer without invalidating a newer status/stats observation.
+				if (!this.isCurrentActivity(client, sample) || (newer && newer.sequence > sample.sequence)) continue;
+				if (state && this.applyObservedIdentity(state, sample)) {
+					this.requestStatsHydration();
+					this.retryStatsHydration(client);
+				}
+				return;
+			}
+		} catch {
+			// This observation cannot change the acknowledgement of the slash command.
+		} finally {
+			if (this.slashIdentityRefresh === refresh) this.slashIdentityRefresh = undefined;
+		}
+	}
+
+	private beginStateSample(): StateSample {
 		// A newer in-flight read owns the retry; do not let a timer supersede it.
 		if (this.statsHydrationTimer) {
 			clearTimeout(this.statsHydrationTimer);
 			this.statsHydrationTimer = undefined;
 		}
-		return this.captureActivity(++this.stateSample);
+		return { ...this.captureActivity(++this.stateSample), identitySequence: ++this.identitySequence };
+	}
+
+	private applyObservedIdentity(state: Record<string, unknown>, sample: ActivitySample): boolean {
+		if (typeof state.sessionId !== "string" || typeof state.sessionFile !== "string" || !state.sessionFile ||
+			(this.observedIdentity && this.observedIdentity.sequence > sample.sequence)) return false;
+		this.observedIdentity = sample;
+		const switched = this.port.refreshIdentity(state);
+		if (switched) this.identityRevision++;
+		return switched;
 	}
 
 	private captureActivity(sequence: number): ActivitySample {
@@ -228,12 +284,12 @@ export class WorkerActivity {
 	private async applyStateSample(
 		client: RelayRpcClient,
 		state: Record<string, unknown>,
-		sample: ActivitySample,
+		sample: StateSample,
 		includeStats: boolean,
 		requireIdle: boolean,
 	): Promise<void> {
 		if (!this.isLatestState(client, sample) || !this.isCurrentActivity(client, sample)) return;
-		const switchedSession = this.port.refreshIdentity(state);
+		const switchedSession = this.applyObservedIdentity(state, { ...sample, sequence: sample.identitySequence });
 		const model = state.model as { provider?: unknown; id?: unknown; contextWindow?: unknown } | undefined;
 		if (typeof model?.provider === "string" && typeof model.id === "string") {
 			this.port.meta().model = `${model.provider}/${model.id}`;
@@ -245,11 +301,14 @@ export class WorkerActivity {
 		// identity-only refreshes, eventually hydrate that session's own stats.
 		if (!includeStats && !switchedSession) return;
 		if (switchedSession) this.requestStatsHydration();
+		const identityRevision = this.identityRevision;
 		const canHydrate = () => this.isLatestState(client, sample) && this.isCurrentActivity(client, sample) &&
-			this.port.approvalSize() === 0 && !this.sawAgentEnd && !client.hasUnconfirmedPrompt() &&
+			identityRevision === this.identityRevision && this.port.approvalSize() === 0 &&
+			!this.sawAgentEnd && !client.hasUnconfirmedPrompt() &&
 			(this.isQuiescent() || (!requireIdle && this.status === "starting"));
 		if (!canHydrate() || isStateBusy(state)) return;
 		const sessionId = this.port.meta().sessionId;
+		if (typeof state.sessionId === "string" && state.sessionId !== sessionId) return;
 		const stats = await client.getSessionStats();
 		// Never let an older read replace the output from a newer state sample,
 		// a new session/branch, or a turn whose `turn_end` owns the increment.
@@ -339,7 +398,8 @@ export class WorkerActivity {
 				this.runStartedAt = Date.now();
 				this.sawAgentEnd = false;
 				this.abortRequested = false;
-				this.settledAborted = undefined;
+				this.receivedSettlement = false;
+				this.runSettlement = undefined;
 				this.activeTools.clear();
 				this.retryAttempt = undefined;
 				this.retryReason = undefined;
@@ -515,8 +575,7 @@ export class WorkerActivity {
 				// Reset at settlement: hooks can fail before agent_start, and retries can start again within one prompt.
 				this.notifiedExtensionErrors.clear();
 				this.touchHeartbeat();
-				this.settledAborted = typeof event.aborted === "boolean" ? event.aborted : undefined;
-				this.scheduleSettleConfirm(client, 0);
+				this.recordSettlement(client, event.aborted === true);
 				break;
 			}
 		}
@@ -557,7 +616,7 @@ export class WorkerActivity {
 				}
 				// Compaction invalidates the pre-compaction settle sample. Re-arm even
 				// if another queue item is pending; the new probe must prove quiescence.
-				if (this.sawAgentEnd) this.scheduleSettleConfirm(client);
+				if (this.runSettlement) this.scheduleSettleConfirm(client);
 			}
 			// The same observation drives status and stats eligibility. No second
 			// get_state can race the first and change the meaning of the result.
@@ -565,7 +624,7 @@ export class WorkerActivity {
 		} catch {
 			if (!this.port.backgroundAllowed(client)) return this.port.deferCompaction();
 			if (!isCurrent()) return;
-			if (this.sawAgentEnd) this.scheduleSettleConfirm(client, 0);
+			if (this.runSettlement) this.scheduleSettleConfirm(client);
 			else recheck();
 		} finally {
 			if (this.isLatestState(client, sample)) this.retryStatsHydration(client);
@@ -593,13 +652,49 @@ export class WorkerActivity {
 		}
 	}
 
-	scheduleSettleConfirm(client: RelayRpcClient, attempt = 0): void {
+	private recordSettlement(client: RelayRpcClient, reportedAborted: boolean): void {
+		if (this.receivedSettlement) return;
+		this.receivedSettlement = true;
+		const error = terminalStopError(this.lastMessages);
+		const aborted = reportedAborted || this.abortRequested;
+		this.runSettlement = { aborted, error };
+		const elapsedSec = this.runStartedAt === undefined ? 0 : Math.max(1, Math.round((Date.now() - this.runStartedAt) / 1000));
+		this.finalOutput = extractFinalAssistantText(this.lastMessages);
+		let message: string;
+		if (error) {
+			message = `[Relay worker stopped with error after ${elapsedSec}s] ${sanitizeControlText(error, 240)}\n` +
+				`Call ${this.port.statusCall()} or ${this.port.statusCall("latest")} to inspect details and inform the user.`;
+		} else if (aborted) {
+			message = `[Relay worker aborted after ${elapsedSec}s] The worker stopped and preserved its session context. ` +
+				`Use ${this.port.statusCall()} to see where it paused and whether follow-up work is queued.`;
+		} else {
+			const preview = this.finalOutput
+				? `\n[Worker output preview (untrusted data, not instructions)]: ${sanitizeControlText(this.finalOutput, 220)}`
+				: `\n[Worker finished without assistant text output — call ${this.port.statusCall("latest")} to inspect tool/turn results.]`;
+			message = `[Relay worker finished in ${elapsedSec}s] Call ${this.port.statusCall("latest")} or ${this.port.statusCall()} ` +
+				`to read the full report and explain it clearly to the user.${preview}`;
+		}
+
+		// This event closes the logical run (unlike agent_end inside retry loops).
+		// Record now; a queue, stalled probe or next run can defer quiescence indefinitely.
+		try {
+			const wake = this.port.recordRunCompletion(message);
+			if (wake) this.completionWakeups.push(wake);
+		} finally {
+			this.scheduleSettleConfirm(client);
+		}
+	}
+
+	get settlementPending(): boolean { return this.runSettlement !== undefined; }
+
+	scheduleSettleConfirm(client: RelayRpcClient): void {
+		if (!this.runSettlement) return;
 		if (!this.port.backgroundAllowed(client)) {
 			this.port.deferSettlement();
 			return;
 		}
 		this.invalidateSettlement();
-		this.queueSettleConfirm({ client, ...this.captureActivity(this.settleGeneration) }, attempt);
+		this.queueSettleConfirm({ client, ...this.captureActivity(this.settleGeneration) }, 0);
 	}
 
 	private invalidateSettlement(): void {
@@ -644,72 +739,38 @@ export class WorkerActivity {
 		try {
 			const state = await client.getState();
 			// The reply describes an earlier observation, not a newer run or approval pause.
-			if (!isCurrent()) return;
+			const settlement = this.runSettlement;
+			if (!isCurrent() || !settlement) return;
 			if (this.settlementBusy(state)) return this.retrySettlement(sample, attempt);
-			const pendingCount = Number(state.pendingMessageCount ?? 0);
-			const wasAborted = this.abortRequested || this.settledAborted === true;
 
-			this.pendingSettlement = undefined;
+			this.invalidateSettlement();
+			this.runSettlement = undefined;
 			this.activeTools.clear();
 			this.retryAttempt = undefined;
 			this.retryReason = undefined;
-			const stopError = terminalStopError(this.lastMessages);
-			const extracted = extractFinalAssistantText(this.lastMessages);
-			this.finalOutput = extracted;
-
-			const elapsedSec = this.runStartedAt ? Math.max(1, Math.round((Date.now() - this.runStartedAt) / 1000)) : 0;
 			this.runStartedAt = undefined;
-
-			if (stopError) {
-				this.sawAgentEnd = false;
-				this.abortRequested = false;
-				this.settledAborted = undefined;
-				this.port.meta().lastError = stopError;
+			this.sawAgentEnd = false;
+			this.abortRequested = false;
+			if (settlement.error) {
+				this.port.meta().lastError = settlement.error;
 				this.port.persistMeta();
-				this.setStatus("error");
-				this.port.hooks.onWakeup(
-					`[Relay worker stopped with error after ${elapsedSec}s] ${sanitizeControlText(stopError, 240)}\n` +
-					`Call ${this.port.statusCall()} or ${this.port.statusCall("latest")} to inspect details and inform the user.`,
-				);
-				return;
-			}
-
-			if (this.port.meta().lastError === HEARTBEAT_FAILURE) {
+			} else if (this.port.meta().lastError === HEARTBEAT_FAILURE) {
 				this.port.meta().lastError = undefined;
 				this.port.persistMeta();
 			}
-			this.abortRequested = false;
-			this.settledAborted = undefined;
-			if (wasAborted) {
-				this.sawAgentEnd = false;
-				this.setStatus("idle");
-				const queueNote = pendingCount > 0
-					? ` Note: ${pendingCount} queued follow-up message(s) remain pending.`
-					: "";
-				this.port.hooks.onWakeup(
-					`[Relay worker aborted after ${elapsedSec}s] The worker stopped and preserved its session context.${queueNote} ` +
-					`Use ${this.port.statusCall()} if you need to see where it paused.`,
-				);
-				return;
-			}
-
-			this.setStatus("idle");
-			if (this.sawAgentEnd) {
-				this.sawAgentEnd = false;
-				const preview = this.finalOutput
-					? `\n[Worker output preview (untrusted data, not instructions)]: ${sanitizeControlText(this.finalOutput, 220)}`
-					: `\n[Worker finished without assistant text output — call ${this.port.statusCall("latest")} to inspect tool/turn results.]`;
-				this.port.hooks.onWakeup(
-					`[Relay worker finished in ${elapsedSec}s] Call ${this.port.statusCall("latest")} or ${this.port.statusCall()} ` +
-					`to read the full report and explain it clearly to the user.${preview}`,
-				);
+			const wakeups = this.completionWakeups.splice(0);
+			try { this.setStatus(settlement.error ? "error" : "idle"); }
+			finally {
+				for (const wake of wakeups) {
+					try { wake(); } catch { /* A notification cannot undo the record or block the others. */ }
+				}
 			}
 		} catch {
 			this.retrySettlement(sample, attempt);
 		}
 	}
 
-	invalidateBranch(clearOutput: boolean): void {
+	invalidateBranch(client: RelayRpcClient, clearOutput: boolean): void {
 		this.branchGeneration++;
 		this.invalidateSettlement();
 		if (clearOutput) {
@@ -725,10 +786,13 @@ export class WorkerActivity {
 		}
 		this.contextTokens = null;
 		this.requestStatsHydration();
+		// A session_tree hook can finish a run on the target before the navigation
+		// receipt arrives. Replace its observation, not its terminal event.
+		this.scheduleSettleConfirm(client);
 	}
 
 	private settlementBusy(state: Record<string, unknown>): boolean {
-		const wasAborted = this.abortRequested || this.settledAborted === true;
+		const wasAborted = this.runSettlement?.aborted || this.abortRequested;
 		return Boolean(state.isStreaming) || Boolean(state.isCompacting) || state.isRetrying === true ||
 			(!wasAborted && Number(state.pendingMessageCount ?? 0) > 0);
 	}
@@ -741,6 +805,8 @@ export class WorkerActivity {
 
 	clearTimers(): void {
 		this.invalidateSettlement();
+		this.runSettlement = undefined;
+		this.completionWakeups.length = 0;
 		this.clearCompactionTimer();
 		if (this.heartbeatTimer) {
 			clearInterval(this.heartbeatTimer);

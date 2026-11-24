@@ -1,18 +1,18 @@
 import assert from "node:assert/strict";
 import { ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import * as fs from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { posixRelayGroupDrained } from "../../mpep/relay-mode/process-posix-proof.mjs";
+import { inspectPosixRelayGroup } from "../../mpep/relay-mode/process-posix-proof.mjs";
 import { parseDarwinProcessTable, parseLinuxPosixStat, posixProcMountIdentity } from "../../mpep/relay-mode/process-posix-table.mjs";
 import { launchWindowsRelayProcess } from "../../mpep/relay-mode/process-windows.ts";
 import {
-	classifyReleaseProcesses, probePosixReleaseProcesses, probeWindowsReleaseProcesses,
+	childStatus, classifyReleaseProcesses, probePosixReleaseProcesses, probeWindowsReleaseProcesses,
 } from "../../mpep/relay-mode/worker/release-children.ts";
 import { installMcpOwnership } from "../../mpep/relay-mode/worker/release-mcp.ts";
-import { workerReleaseRuntime } from "../../mpep/relay-mode/worker/release-runtime.ts";
 
 function snapshot(...entries: [pid: number, parent: number, group: number, zombie?: boolean, session?: number][]) {
 	return {
@@ -43,8 +43,8 @@ test("POSIX release exempts only the MCP transport, including when its group out
 	assert.equal(classifyReleaseProcesses(inspect([20, 11, 20], [21, 20, 20, true]), ownsTransport), "clear");
 	assert.equal(classifyReleaseProcesses(inspect([20, 11, 20], [21, 20, 20]), ownsTransport), "children");
 	assert.equal(classifyReleaseProcesses(inspect([20, 11, 11], [21, 20, 11]), ownsTransport), "children");
-	const orphaned = probePosixReleaseProcesses(snapshot(...worker, [21, 1, 20]), 11, "posix-v2:11:10", live => {
-		assert.ok(live.has(20));
+	const orphaned = probePosixReleaseProcesses(snapshot(...worker, [21, 1, 20]), 11, "posix-v2:11:10", rows => {
+		assert.equal(rows.get(21)?.pgid, 20);
 		return [20];
 	});
 	assert.equal(classifyReleaseProcesses(orphaned, ownsTransport), "children");
@@ -86,13 +86,48 @@ test("Linux release treats a zombie leader with running threads as live; open gr
 	const mount = "21 1 0:10 / /proc rw,nosuid - proc proc rw";
 	assert.equal(posixProcMountIdentity(`${mount},hidepid=2\n`), undefined);
 	assert.equal(posixProcMountIdentity(`${mount}\n22 21 0:1 / /proc/30/stat ro - tmpfs tmpfs ro\n`), undefined);
-	assert.equal(posixRelayGroupDrained(11, (pid: number, signal: number) => {
+	assert.equal(inspectPosixRelayGroup(11, (pid: number, signal: number) => {
 		assert.equal(pid, -11);
 		assert.equal(signal, 0);
 		return true;
-	}), false);
-	for (const [code, drained] of [["EPERM", false], ["ESRCH", true]] as const) {
-		assert.equal(posixRelayGroupDrained(11, () => { throw Object.assign(new Error(code), { code }); }), drained);
+	}), "present");
+	for (const [code, presence] of [["EPERM", "unknown"], ["ESRCH", "absent"]] as const) {
+		assert.equal(inspectPosixRelayGroup(11, () => { throw Object.assign(new Error(code), { code }); }), presence);
+	}
+});
+
+test("Linux worker probe retries a vanished row and rejects persistent instance churn", { skip: process.platform !== "linux" }, t => {
+	const require = createRequire(import.meta.url);
+	const native = require("node:fs") as typeof fs;
+	const read = native.readFileSync;
+	const self = `/proc/${process.pid}/stat`;
+	let mode: "exit-once" | "replace" = "exit-once";
+	let vanished = false;
+	let reads = 0;
+	t.mock.method(native, "readFileSync", (file: string, encoding: BufferEncoding) => {
+		if (file !== self) return read(file, encoding);
+		if (mode === "exit-once" && !vanished) {
+			vanished = true;
+			throw Object.assign(new Error("PID exited after enumeration"), { code: "ENOENT" });
+		}
+		const stat = read(file, encoding);
+		if (mode !== "replace") return stat;
+		// Same PID, parent and group, but a different stat start time every read.
+		const tail = stat.lastIndexOf(") ") + 2;
+		const fields = stat.slice(tail).trim().split(/\s+/);
+		fields[19] = String(++reads);
+		return stat.slice(0, tail) + fields.join(" ");
+	});
+	syncBuiltinESMExports();
+	try {
+		assert.equal(childStatus(() => false), "clear");
+		assert.ok(vanished, "the actual release probe read the listed row and retried after ENOENT");
+		mode = "replace";
+		assert.equal(childStatus(() => false), "unverified");
+		assert.ok(reads >= 3 && reads <= 6, `bounded native row sampling, got ${reads} reads`);
+	} finally {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
 	}
 });
 
@@ -119,7 +154,7 @@ test("Windows release joins console evidence to the final Job instance and does 
 	assert.equal(inspect(before, "[]"), undefined);
 });
 
-test("worker runtime keeps exact Pi queue and MCP ownership across extension reload and reconnect", async t => {
+test("MCP ownership follows only the selected stdio transport across extension reload and reconnect", async t => {
 	const root = fs.mkdtempSync(join(tmpdir(), "mpep-release-pi-unit-"));
 	t.after(() => fs.rmSync(root, { recursive: true }));
 	const bundle = join(root, "dist", "bundle");
@@ -128,18 +163,14 @@ test("worker runtime keeps exact Pi queue and MCP ownership across extension rel
 	fs.writeFileSync(join(root, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "commonjs" }));
 	const entry = join(bundle, "cli.js");
 	fs.writeFileSync(entry, "");
-	const api = join(bundle, "index.js");
-	fs.writeFileSync(api, `exports.AgentSession = class AgentSession {
-		get isIdle() { return !this.busy; }
-	};`);
 	fs.writeFileSync(join(chunks, "chunk-transport.js"), `
-		const { ChildProcess } = require('node:child_process');
+		const { spawn } = require('node:child_process');
 		exports.Transport = class Transport {
 			start() {
 				if (this.child) throw new Error('MCP stdio transport already started');
-				this.child = new ChildProcess();
-				this.child.spawn({ detached: true });
-				return this.child;
+				return this.child = spawn(process.execPath, ['-e', 'process.stdin.resume()'], {
+					detached: process.platform !== 'win32', stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true,
+				});
 			}
 		};`);
 	const connectionFile = join(chunks, "chunk-connection.js");
@@ -147,55 +178,80 @@ test("worker runtime keeps exact Pi queue and MCP ownership across extension rel
 		const { Transport } = require('./chunk-transport.js');
 		const createDefaultTransport = () => new Transport();
 		exports.Connection = class Connection {
+			constructor(factory = createDefaultTransport) { this.createTransport = factory; }
 			getClient() { return this.connectOnce(); }
 			async reconnect() { await Promise.resolve(); return this.getClient(); }
-			connectOnce() { return createDefaultTransport().start(); }
+			connectOnce() { return this.createTransport().start(); }
 		};`);
 	const ownerFile = join(chunks, "chunk-owner.js");
 	fs.writeFileSync(ownerFile, `
 		// MCP servers need attention
 		exports.startConnection = connection => connection.getClient();`);
 
-	let pid = 100;
-	t.mock.method(ChildProcess.prototype, "spawn", function (this: ChildProcess) {
-		Object.assign(this, { pid: ++pid });
-		return 0;
+	const children = new Set<ChildProcess>();
+	const keep = (child: ChildProcess) => {
+		children.add(child);
+		child.once("exit", () => children.delete(child));
+		return child;
+	};
+	t.after(async () => {
+		await Promise.all([...children].map(async child => {
+			const exit = once(child, "exit");
+			child.stdin!.end();
+			await exit;
+		}));
 	});
-	const argv1 = process.argv[1];
-	process.argv[1] = entry;
-	t.after(() => { process.argv[1] = argv1; });
-	const runtime = workerReleaseRuntime();
+	const canonicalRoot = fs.realpathSync(root);
+	const ownsMcpChild = installMcpOwnership(canonicalRoot, true);
 	const wrappedSpawn = Reflect.get(ChildProcess.prototype, "spawn");
 	const host = createRequire(entry);
-	const { AgentSession } = host(api);
-	const session = new AgentSession();
-	session.sessionManager = {};
-	const ctx = { sessionManager: session.sessionManager, isIdle: () => session.isIdle } as Parameters<typeof runtime.pendingNextTurn>[0];
-	assert.equal(runtime.pendingNextTurn(ctx), undefined);
-	session._pendingNextTurnMessages = [];
-	assert.equal(runtime.pendingNextTurn(ctx), false);
-	session._pendingNextTurnMessages.push({ ignored: "only the queue length matters" });
-	const runtimeUrl = new URL("../../mpep/relay-mode/worker/release-runtime.ts?release-scope-unit", import.meta.url);
-	const reloaded = (await import(runtimeUrl.href) as typeof import("../../mpep/relay-mode/worker/release-runtime.ts")).workerReleaseRuntime();
-	assert.equal(reloaded.pendingNextTurn(ctx), true);
-	assert.equal(reloaded.pendingNextTurn({ ...ctx, sessionManager: {} as typeof ctx.sessionManager }), undefined);
-	session.busy = true;
-	assert.equal(reloaded.pendingNextTurn(ctx), undefined);
+	const reloadUrl = new URL("../../mpep/relay-mode/worker/release-mcp.ts?release-scope-unit", import.meta.url);
+	const { installMcpOwnership: reload } = await import(reloadUrl.href) as typeof import("../../mpep/relay-mode/worker/release-mcp.ts");
+	const reloaded = reload(canonicalRoot, true);
 	assert.equal(Reflect.get(ChildProcess.prototype, "spawn"), wrappedSpawn);
 
 	const { Connection } = host(connectionFile);
+	const { Transport } = host(join(chunks, "chunk-transport.js"));
 	const { startConnection } = host(ownerFile);
-	const connection = new Connection();
-	const ordinary = new Connection().getClient();
-	const initial = startConnection(connection);
-	assert.equal(runtime.ownsMcpChild(ordinary.pid), false);
-	assert.equal(runtime.ownsMcpChild(initial.pid), true);
-	initial.emit("exit", 0);
-	assert.equal(runtime.ownsMcpChild(initial.pid), false);
-	const reopened = await connection.reconnect();
-	assert.equal(reloaded.ownsMcpChild(reopened.pid), true);
-	assert.equal(installMcpOwnership(fs.realpathSync(root))(reopened.pid), true);
+	const sideChildren: ChildProcess[] = [];
+	const connection = new Connection(() => {
+		// A genuine stdio implementation can also start for some other object
+		// inside this factory. Only the returned transport belongs to Pi.
+		sideChildren.push(keep(new Transport().start()));
+		return new Transport();
+	});
+	const ordinary = keep(new Connection().getClient());
+	const initial = keep(startConnection(connection));
+	assert.equal(ownsMcpChild(ordinary.pid!), false);
+	assert.equal(ownsMcpChild(sideChildren[0].pid!), false);
+	assert.equal(ownsMcpChild(initial.pid!), true);
+	const delegated = keep(startConnection(new Connection(() => ({
+		start() { return this.child = new Transport().start(); },
+	}))));
+	assert.equal(ownsMcpChild(delegated.pid!), false, "a different transport cannot borrow the exact child's identity");
+	const reopened = keep(await connection.reconnect());
+	assert.equal(reloaded(reopened.pid!), true);
+	assert.equal(reloaded(sideChildren[1].pid!), false);
+	assert.equal(ownsMcpChild(reopened.pid!), true);
+	assert.equal(ownsMcpChild(initial.pid!), false, "a superseded transport is not exempt even before exit");
+	const exited = once(initial, "exit");
+	initial.stdin!.end();
+	await exited;
 	assert.equal(Reflect.get(ChildProcess.prototype, "spawn"), wrappedSpawn);
+
+	if (process.platform !== "win32") {
+		const pgid = initial.pid!;
+		const worker = [[10, 1, 10], [11, 10, 11]] satisfies Parameters<typeof snapshot>;
+		const member = [30, 1, pgid] satisfies Parameters<typeof snapshot>[number];
+		const probe = (...rows: Parameters<typeof snapshot>) => classifyReleaseProcesses(
+			probePosixReleaseProcesses(snapshot(...worker, ...rows, member), 11, "posix-v2:11:10", ownsMcpChild.posixGroups),
+			ownsMcpChild,
+		);
+		assert.equal(probe(), "children", "the original group still has orphan work");
+		assert.equal(probe([pgid, 1, 1]), "children", "a numeric PID without group leadership is not retirement evidence");
+		assert.equal(probe([pgid, 1, pgid]), "clear", "a new group leader retires the stale PGID");
+		assert.equal(probe(), "clear", "the new unrelated group's surviving members cannot resurrect the old group");
+	}
 });
 
 test("Windows drain is accepted only from native supervisor status, not the worker's mailbox", t => {

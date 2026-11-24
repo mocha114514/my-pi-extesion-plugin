@@ -4,6 +4,8 @@ export interface PosixProcessRow {
 	pgid: number;
 	/** Numeric session ID in Linux procfs. */
 	sid?: number;
+	/** Linux start time in clock ticks since boot, retained as a decimal string. */
+	startTime?: string;
 	/** BSD session leadership flag exposed by Darwin ps. */
 	sessionLeader?: boolean;
 	zombie: boolean;
@@ -16,6 +18,7 @@ export type PosixProcessTable = PosixProcessRows & (
 	| { kind: "diagnostic"; scannerPid: number }
 );
 export function parseLinuxPosixStat(raw: string, expectedPid: number): PosixProcessRow | undefined;
+export function readLinuxProcessStartTime(pid: number): string | undefined;
 export function posixProcMountIdentity(mountinfo: string): string | undefined;
 export function parseDarwinProcessTable(
 	stdout: string, scannerPid: number, writerPid: number, parentPid: number, effectiveUid: number,

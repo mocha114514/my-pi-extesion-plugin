@@ -3,6 +3,7 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, SessionEn
 import { registerWorkerTreeChannel } from "./navigation-tree.ts";
 
 export const NAVIGATION_COMMAND = "mpep-relay-navigate-idle";
+export const NAVIGATION_CAPABILITY = "Internal relay-mode command: idle tree navigation with instance-bound requests and correlated receipts (v2).";
 export const NAVIGATION_PREFIX = "MPEP_RELAY_NAVIGATE:";
 
 export type NavigationRequest = {
@@ -374,7 +375,7 @@ export function registerWorkerNavigation(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand(NAVIGATION_COMMAND, {
-		description: "Internal relay-mode command: navigate the worker session tree only if idle.",
+		description: NAVIGATION_CAPABILITY,
 		handler: async (args, ctx) => {
 			const envelope = decodeEnvelope(args, MAX_COMMAND_BYTES);
 			const ui = ctx.ui;

@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { legacyWorkerSessionKeys, legacyWorkerDir, mainSessionDir, rosterLockDir, workerDir, workerOrdinal, workersDir } from "./paths.ts";
+import { buildLegacyWindowsWorkerSessionKey, buildWorkerSessionKey, legacyWorkerSessionKeys, legacyWorkerDir, mainSessionDir, rosterLockDir, sanitizeId, workerDir, workerOrdinal, workersDir } from "./paths.ts";
+import { fsyncDirectoryBestEffort } from "./storage-fs.ts";
+import { legacyPinCwdFromMetadata } from "./worker/manager-meta.ts";
 import { RelayLifecycleLock, WorkerDirectoryLock } from "./worker/locks.ts";
 import type { LeaseGeneration } from "./worker/lease-lifecycle.ts";
-import { hasWindowsCaseCollision, readSessionHeader } from "./worker/session-files.ts";
+import { hasWindowsCaseCollision, inspectLegacyForkRecovery, readSessionHeader } from "./worker/session-files.ts";
 import { canonicalizeFsPath, LEGACY_LOCK_FILE, LOCK_FILE, META_FILE, WORKER_LEASE_DIR, type WorkerMeta } from "./worker/types.ts";
 
 const ACTIVE_ROSTERS = Symbol.for("mpep.relay-mode.active-roster-stores.v1");
@@ -12,7 +14,11 @@ const PENDING_RELEASES = Symbol.for("mpep.relay-mode.pending-roster-lock-release
 const LEGACY_PENDING_RELEASES = Symbol.for("mpep.relay-mode.pending-roster-lock-releases.v2");
 const IMPORTS_DIR = ".legacy-imports";
 const IMPORT_PAYLOAD = "payload";
-const IMPORT_PIN = "source-pin.json";
+const LEGACY_IMPORT_PIN = "source-pin.json";
+const IMPORT_PIN = "source-pin-v2.json";
+const IMPORT_ROUTE = "source-slot.json";
+
+class LegacyWindowsIdentityConflict extends Error {}
 
 type Lease = RelayLifecycleLock | WorkerDirectoryLock;
 
@@ -93,11 +99,34 @@ interface LegacyEntry {
 	file: string;
 }
 
+interface ImportOrigin {
+	sourceKey: string;
+	sourceWorkerId: string;
+}
+
+interface ImportRoute extends ImportOrigin {
+	destinationId?: string;
+}
+
+interface SnapshotPin {
+	name: string;
+	forkCwd?: string;
+	stagedFile?: string;
+}
+
 interface LegacySnapshot {
 	entries: LegacyEntry[];
 	oldStage?: string;
 	restoreSource?: string;
-	storageSlot?: string;
+	originalDir?: string;
+	origin?: ImportOrigin;
+	pin?: SnapshotPin;
+}
+
+interface ImportJob {
+	transaction: string;
+	snapshot?: LegacySnapshot;
+	route?: ImportRoute;
 }
 
 function directoryEntries(dir: string): fs.Dirent[] | undefined {
@@ -179,12 +208,23 @@ function legacyMeta(entries: LegacyEntry[]): Partial<WorkerMeta> | undefined {
 	}
 }
 
+function savedPinBase(entries: LegacyEntry[], meta: Partial<WorkerMeta> | undefined, originalDir?: string): string | undefined {
+	const pin = meta?.sessionFile;
+	if (typeof pin !== "string" || !path.isAbsolute(pin) || !path.basename(pin).endsWith(".jsonl")) return undefined;
+	const parent = canonicalizeFsPath(path.dirname(pin));
+	if ((originalDir && canonicalizeFsPath(originalDir) === parent) ||
+		entries.some(({ file }) => canonicalizeFsPath(path.dirname(file)) === parent)) return path.basename(pin);
+	return undefined;
+}
+
 function matchesLegacyIdentity(
 	entries: LegacyEntry[],
 	{ cwd, mainSessionFile }: RosterOptions,
 	requireMain = false,
 	requireArchive = false,
 	allowMultiple = true,
+	originalDir?: string,
+	pin?: SnapshotPin,
 ): boolean {
 	const meta = legacyMeta(entries);
 	const savedMain = typeof meta?.mainSessionFile === "string" ? meta.mainSessionFile : "";
@@ -195,27 +235,37 @@ function matchesLegacyIdentity(
 		return false;
 	}
 
-	const knownCwds = typeof meta?.cwd === "string" && meta.cwd ? [meta.cwd] : [];
+	const savedCwd = pin?.forkCwd ?? meta?.cwd;
+	const knownCwds = typeof savedCwd === "string" && savedCwd ? [savedCwd] : [];
 	const activeId = typeof meta?.sessionId === "string" && meta.sessionId ? meta.sessionId : undefined;
 	const knownIds = new Set<string>();
 	if (activeId) knownIds.add(activeId);
 	let archiveEvidence = false;
 	let liveFiles = 0;
 	let activeFiles = 0;
-	const addHeaderCwd = ({ file }: LegacyEntry, live = false) => {
+	let explicitPinVerified = false;
+	const pinnedBase = pin?.name ?? savedPinBase(entries, meta, originalDir);
+	const addHeaderCwd = ({ file, name }: LegacyEntry, live = false) => {
 		const stat = fs.lstatSync(file);
 		if (!stat.isFile() || stat.nlink !== 1) return false;
 		const header = readSessionHeader(file, true);
 		if (!header?.id || !header.cwd) return false;
 		archiveEvidence = true;
 		knownIds.add(header.id);
-		if (live && header.id === activeId) activeFiles++;
+		if (live && header.id === activeId) {
+			activeFiles++;
+			explicitPinVerified ||= meta?.sessionFile !== undefined && name === pinnedBase;
+		}
 		knownCwds.push(header.cwd);
 		return true;
 	};
 	for (const entry of entries) {
 		if (!entry.name.endsWith(".jsonl")) continue;
 		if (!addHeaderCwd(entry, true)) return false;
+		liveFiles++;
+	}
+	if (pin?.stagedFile) {
+		if (!addHeaderCwd({ name: pin.name, file: pin.stagedFile }, true)) return false;
 		liveFiles++;
 	}
 	if (!liveFiles) {
@@ -235,10 +285,11 @@ function matchesLegacyIdentity(
 	const canonicalOld = canonicalizeFsPath(oldCwd);
 	if (!knownCwds.every((saved) => path.isAbsolute(saved) && canonicalizeFsPath(saved) === canonicalOld)) return false;
 	if (liveFiles > 1 || knownIds.size > 1) {
-		// Earlier Pi sessions may share this archive. Only an exact foreground
-		// pin and a unique live match for the metadata's active ID qualify.
-		// Count files, not just IDs: duplicate active headers are ambiguous.
-		if (!allowMultiple || !savedMain || liveFiles < 2 || activeFiles !== 1) return false;
+		// An explicit path is authoritative even when its file is missing: the
+		// migrated slot stays blocked instead of adopting an unrelated same-ID B.
+		// With no explicit path only a unique metadata-active file may be pinned.
+		const identified = (pinnedBase && activeId) || (meta?.sessionFile === undefined && liveFiles >= 2 && activeFiles === 1);
+		if (!allowMultiple || (!savedMain && !explicitPinVerified) || !identified) return false;
 	}
 	if (canonicalOld === canonicalizeFsPath(cwd)) return true;
 	if (!savedMain) return false;
@@ -254,7 +305,6 @@ function matchesLegacyIdentity(
 }
 
 function inspectLegacy(source: string, oldStage: string, options: RosterOptions, requireMain = false): {
-	empty: boolean;
 	sourceCompatible: boolean;
 	snapshots: LegacySnapshot[];
 } {
@@ -271,16 +321,18 @@ function inspectLegacy(source: string, oldStage: string, options: RosterOptions,
 		const combined = [...legacy, ...staged];
 		// A split must carry actual transcript evidence and a metadata ID. Cwd
 		// alone is shared by independent sessions and cannot bridge fragments.
-		if (legacyMeta(combined)?.sessionId && matchesLegacyIdentity(combined, options, requireMain, true, false)) {
-			return { empty: false, sourceCompatible: true, snapshots: [{ entries: combined, oldStage, restoreSource: source }] };
+		if (legacyMeta(combined)?.sessionId && matchesLegacyIdentity(combined, options, requireMain, true, false, source)) {
+			return { sourceCompatible: true, snapshots: [{ entries: combined, oldStage, restoreSource: source }] };
 		}
 	}
 	const matchingSource = legacy.length > 0 && matchesLegacyIdentity(legacy, options, requireMain);
 	const standalone = (entries: LegacyEntry[]) => !split || Boolean(legacyMeta(entries)?.sessionId) &&
-		matchesLegacyIdentity(entries, options, requireMain || Boolean(options.mainSessionFile), true);
+		matchesLegacyIdentity(entries, options, requireMain || Boolean(options.mainSessionFile), true, true, source);
 	if (matchingSource && standalone(legacy)) snapshots.push({ entries: legacy });
-	if (staged.length && standalone(staged) && matchesLegacyIdentity(staged, options, requireMain)) snapshots.push({ entries: staged, oldStage });
-	return { empty: legacy.length === 0 && staged.length === 0, sourceCompatible: legacy.length === 0 || matchingSource, snapshots };
+	if (staged.length && standalone(staged) && matchesLegacyIdentity(staged, options, requireMain, false, true, source)) {
+		snapshots.push({ entries: staged, oldStage });
+	}
+	return { sourceCompatible: legacy.length === 0 || matchingSource, snapshots };
 }
 
 // An optimistic alias read may prove a different owner, but missing or
@@ -295,24 +347,79 @@ function isProvenForeign(entries: LegacyEntry[], mainSessionFile: string | undef
 	}
 }
 
-function snapshotPin(entries: LegacyEntry[]): string | undefined {
+function snapshotPin({ entries, restoreSource, originalDir }: LegacySnapshot): SnapshotPin | undefined {
 	const meta = legacyMeta(entries);
+	if (meta?.sessionFile !== undefined) {
+		const name = savedPinBase(entries, meta, restoreSource ?? originalDir);
+		if (!name) return undefined;
+		const dir = path.dirname(entries[0]!.file);
+		const forkCwd = legacyPinCwdFromMetadata(meta);
+		if (forkCwd && entries.every(({ file }) => path.dirname(file) === dir)) {
+			// Check the source path, not the relocated copy: parentSession names
+			// the original A. This is the same read-only proof used before wake.
+			const fork = inspectLegacyForkRecovery(dir, meta.sessionFile, meta.sessionId!, forkCwd);
+			if (fork && "file" in fork && (!fork.stagedFile || !fs.lstatSync(fork.file, { throwIfNoEntry: false }))) {
+				const cwd = readSessionHeader(fork.stagedFile ?? fork.file, true)?.cwd;
+				if (cwd) return { name: path.basename(fork.file), forkCwd: cwd, stagedFile: fork.stagedFile };
+			}
+		}
+		return { name }; // Missing A stays pinned to A, not an unproved same-ID B.
+	}
 	const live = entries.filter(({ name }) => name.endsWith(".jsonl"));
 	if (live.length > 1 && meta?.sessionId) {
 		const active = live.filter(({ file }) => readSessionHeader(file, true)?.id === meta.sessionId);
-		if (active.length === 1) return active[0]!.name;
-	}
-	const pin = meta?.sessionFile;
-	if (typeof pin === "string" && path.isAbsolute(pin) && path.basename(pin).endsWith(".jsonl") &&
-		entries.some(({ file }) => canonicalizeFsPath(path.dirname(file)) === canonicalizeFsPath(path.dirname(pin)))) {
-		return path.basename(pin);
+		if (active.length === 1) return { name: active[0]!.name };
 	}
 	return undefined;
 }
 
-function snapshotDigest({ entries, storageSlot }: LegacySnapshot): string {
+function readReceipt(file: string): unknown {
+	const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+	if (!stat) return undefined;
+	if (!stat.isFile() || stat.nlink !== 1) throw new Error(`Invalid relay import receipt: ${file}`);
+	return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+function readImportRoute(transaction: string): ImportRoute | undefined {
+	const raw = readReceipt(path.join(transaction, IMPORT_ROUTE));
+	if (raw === undefined) return undefined;
+	const route = raw as Partial<ImportRoute> | null;
+	if (!route || typeof route.sourceKey !== "string" || !route.sourceKey || sanitizeId(route.sourceKey) !== route.sourceKey ||
+		typeof route.sourceWorkerId !== "string" || workerOrdinal(route.sourceWorkerId) === undefined ||
+		(route.destinationId !== undefined && (typeof route.destinationId !== "string" || workerOrdinal(route.destinationId) === undefined))) {
+		throw new Error(`Invalid relay import route: ${transaction}`);
+	}
+	return { sourceKey: route.sourceKey, sourceWorkerId: route.sourceWorkerId, destinationId: route.destinationId };
+}
+
+function readImportPin(transaction: string, meta: Partial<WorkerMeta> | undefined): SnapshotPin | undefined {
+	const raw = readReceipt(path.join(transaction, IMPORT_PIN));
+	const old = raw === undefined ? readReceipt(path.join(transaction, LEGACY_IMPORT_PIN)) : undefined;
+	if (raw === undefined && old === undefined) return undefined;
+	const pin = (raw === undefined ? { name: old } : raw) as Partial<SnapshotPin> | null;
+	if (!pin || typeof pin.name !== "string" || path.basename(pin.name) !== pin.name || !pin.name.endsWith(".jsonl") ||
+		(pin.forkCwd !== undefined && (typeof pin.forkCwd !== "string" || !path.isAbsolute(pin.forkCwd)))) {
+		throw new Error(`Invalid relay import pin: ${transaction}`);
+	}
+	// Old receipts could pick a different basename before consulting A. Without
+	// a freshly verified source, keep the explicit metadata untouched.
+	if (old !== undefined && meta?.sessionFile !== undefined) return undefined;
+	return { name: pin.name, forkCwd: pin.forkCwd };
+}
+
+function writeImportRecord(transaction: string, name: string, record: unknown): void {
+	const temporary = path.join(transaction, `${name}.${randomUUID()}.tmp`);
+	try {
+		fs.writeFileSync(temporary, JSON.stringify(record), { flag: "wx", flush: true });
+		fs.renameSync(temporary, path.join(transaction, name));
+	} finally {
+		fs.rmSync(temporary, { force: true });
+	}
+}
+
+function snapshotDigest({ entries, origin }: LegacySnapshot): string {
 	const digest = createHash("sha256");
-	if (storageSlot) digest.update(JSON.stringify(["storage-slot", storageSlot]));
+	if (origin) digest.update(JSON.stringify(["storage-slot", `${origin.sourceKey}/${origin.sourceWorkerId}`]));
 	const buffer = Buffer.allocUnsafe(64 * 1024);
 	const visit = (items: LegacyEntry[], prefix: string) => {
 		for (const { name, file } of [...items].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
@@ -353,6 +460,7 @@ export class RelayRosterStore {
 	private readonly lease: RelayLifecycleLock;
 	private legacyGuard?: WorkerDirectoryLock;
 	private readonly deferredLeases = new Set<Lease>();
+	private readonly importRoutes = new Map<string, string | undefined>();
 	private opened = false;
 	private closed = false;
 
@@ -367,6 +475,7 @@ export class RelayRosterStore {
 	static open(storageKey: string, launchCwd: string, options: RosterOptions): RelayRosterStore {
 		retryReleases();
 		const store = new RelayRosterStore(storageKey, launchCwd);
+		const sources: Lease[] = [];
 		try {
 			const root = mainSessionDir(storageKey, launchCwd);
 			directoryEntries(path.dirname(path.dirname(root)));
@@ -377,16 +486,19 @@ export class RelayRosterStore {
 			requireLease(store.lease, "relay roster");
 			directoryEntries(root);
 			verifyNoRelayWriters(store.dir);
-			store.adoptLocalLegacy(options);
+			const snapshots = store.inspectLocal(options);
 			for (const alias of legacyWorkerSessionKeys(storageKey, options.mainSessionFile, options.legacyWindowsKey)) {
-				store.adoptAlias(alias, options, process.platform === "win32" || alias === options.legacyWindowsKey);
+				snapshots.push(...store.inspectAlias(alias, options, sources));
 			}
+			store.adoptSnapshots(snapshots, options);
 			store.opened = true;
 			activeRosters().set(store.leasePath, store);
 			return store;
 		} catch (error) {
 			store.close();
 			throw error;
+		} finally {
+			for (const source of sources.reverse()) store.releaseDeferredLease(source);
 		}
 	}
 
@@ -395,7 +507,15 @@ export class RelayRosterStore {
 		return activeRosters().get(rosterLockDir(storageKey, launchCwd));
 	}
 
-	private adoptLocalLegacy(options: RosterOptions): void {
+	private standaloneStage(stage: string, options: RosterOptions, originalDir: string): LegacySnapshot[] {
+		return this.optionalImport(() => {
+			const entries = legacyPayload(stage);
+			return matchesLegacyIdentity(entries, options, Boolean(options.mainSessionFile), true, true, originalDir)
+				? [{ entries, oldStage: stage, originalDir }] : [];
+		}) ?? [];
+	}
+
+	private inspectLocal(options: RosterOptions): LegacySnapshot[] {
 		const source = legacyWorkerDir(this.key, this.launchCwd);
 		const oldStage = path.join(this.dir, ".adopting-w1");
 		const windows = process.platform === "win32";
@@ -405,44 +525,44 @@ export class RelayRosterStore {
 			// Only a proved split may supply identity evidence to its fragments.
 			if (!entries.length || matchesLegacyIdentity(entries, options) ||
 				(!isProvenForeign(entries, options.mainSessionFile) && inspectLegacy(source, oldStage, options).sourceCompatible)) return true;
-			// Old Windows binaries can rename the entire root, not just worker/.
 			if (windows) {
-				throw new Error("Cannot use this relay roster: its Windows legacy singleton belongs to an unrelated or unverified session.");
+				// Old Windows writers can rename the whole root, not just worker/.
+				throw new LegacyWindowsIdentityConflict("Cannot use this relay roster: its Windows legacy singleton belongs to an unrelated or unverified session.");
 			}
 			return false;
 		};
 		let guard: WorkerDirectoryLock | undefined;
 		try {
-			if (!verifyPrimarySource()) {
-				// A foreign POSIX singleton cannot move the exact-key roster.
-				this.optionalImport(() => this.resumeImports(options));
-				return;
+			if (windows) verifyPrimarySource();
+			else if (this.optionalImport(() => isProvenForeign(legacyPayload(source), options.mainSessionFile))) {
+				return this.standaloneStage(oldStage, options, source);
 			}
-			guard = compatibilityLock(this.key, this.launchCwd);
-			requireLease(guard, "legacy relay worker");
-			if (!verifyPrimarySource()) {
-				throw new Error("Legacy relay worker identity changed while claiming its directory.");
+			try {
+				guard = compatibilityLock(this.key, this.launchCwd);
+				requireLease(guard, "legacy relay worker");
+			} catch (error) {
+				if (windows || !diskIds(this.dir).length) throw error;
+				// POSIX's old writer is confined to worker/. Destination-owned staging
+				// can still be recovered, but cannot be merged back into that source.
+				return this.standaloneStage(oldStage, options, source);
 			}
+			if (!verifyPrimarySource()) return this.standaloneStage(oldStage, options, source);
 			this.legacyGuard = guard;
 			if (!guard.armDurableFence()) {
 				throw new Error("Could not publish the legacy compatibility fence; relay workers were not started.");
 			}
-			this.optionalImport(() => this.resumeImports(options));
-			this.optionalImport(() => {
-				for (const snapshot of inspectLegacy(source, oldStage, options).snapshots) {
-					this.optionalImport(() => this.importLegacy(snapshot, options));
-				}
-			});
+			return this.optionalImport(() => inspectLegacy(source, oldStage, options).snapshots
+				.map(snapshot => ({ ...snapshot, originalDir: source }))) ?? [];
 		} finally {
 			if (guard && this.legacyGuard !== guard) this.releaseDeferredLease(guard);
 		}
 	}
 
-	private optionalImport(action: () => void): void {
+	private optionalImport<T>(action: () => T): T | undefined {
 		try {
-			action();
+			return action();
 		} catch (error) {
-			if (!diskIds(this.dir).length) throw error;
+			if (error instanceof LegacyWindowsIdentityConflict || !diskIds(this.dir).length) throw error;
 		}
 	}
 
@@ -450,63 +570,97 @@ export class RelayRosterStore {
 		if (!releaseLease(lease, undefined, () => this.deferredLeases.delete(lease))) this.deferredLeases.add(lease);
 	}
 
-	private adoptAlias(key: string, options: RosterOptions, windows: boolean): void {
+	private inspectAlias(key: string, options: RosterOptions, sources: Lease[]): LegacySnapshot[] {
+		if (!options.mainSessionFile) return [];
 		const root = mainSessionDir(key, this.launchCwd);
 		const source = legacyWorkerDir(key, this.launchCwd);
 		const slots = workersDir(key, this.launchCwd);
 		const oldStage = path.join(this.dir, `.adopting-w1-${key}`);
-		const leasePath = rosterLockDir(key, this.launchCwd);
-		const lease = new RelayLifecycleLock(leasePath);
+		const windows = process.platform === "win32";
+		const label = windows || key === options.legacyWindowsKey ? "legacy Windows relay worker" : "legacy POSIX relay worker";
+		const lease = new RelayLifecycleLock(rosterLockDir(key, this.launchCwd));
 		let guard: WorkerDirectoryLock | undefined;
 		try {
+			const listArchives = () => [legacyPayload(source), legacyPayload(oldStage),
+				...diskIds(slots).map(id => legacySlotPayload(path.join(slots, id)))].filter(entries => entries.length);
 			const rootEntries = directoryEntries(root);
-			const singleton = legacyPayload(source);
-			const stage = legacyPayload(oldStage);
-			const archives = [singleton, stage].filter((entries) => entries.length);
-			for (const id of diskIds(slots)) archives.push(legacySlotPayload(path.join(slots, id)));
-			// A Windows lowercased key can be another foreground's live roster.
-			// Skip it only when every candidate archive proves a different owner;
-			// an empty slot alongside other history may be a reset in progress.
-			if (archives.length && archives.every((entries) => isProvenForeign(entries, options.mainSessionFile))) return;
+			const archives = listArchives();
+			// An exact foreign owner is enough to leave an unrelated key alone.
+			if (archives.length && archives.every(entries => isProvenForeign(entries, options.mainSessionFile))) return [];
 
-			// A reservation or a closed slot lease is not archive payload. Check
-			// live slot writers before skipping an empty alias or advancing its
-			// roster epoch, then recheck under both fences before copying anything.
+			// An empty reservation is not archive payload, but a live writer may
+			// be resetting it. Check ownership before skipping an otherwise empty key.
 			verifyNoRelayWriters(slots);
-			if (!archives.some((entries) => entries.length) &&
-				!rootEntries?.some(({ name }) => name === LOCK_FILE) &&
-				!directoryEntries(source)?.some(({ name }) => name === LEGACY_LOCK_FILE) &&
-				lease.activePid() === undefined) return;
+			if (!archives.length && !rootEntries?.some(({ name }) => name === LOCK_FILE) &&
+				!directoryEntries(source)?.some(({ name }) => name === LEGACY_LOCK_FILE) && lease.activePid() === undefined) return [];
 
-			requireLease(lease, windows ? "legacy Windows relay worker roster" : "legacy POSIX relay roster", true);
-			if (directoryEntries(root) === undefined && directoryEntries(oldStage) === undefined) return;
+			// Only the historical case-fold of this exact (untrimmed) foreground
+			// path can supply missing owner metadata. An arbitrary alias cannot.
+			const requireMain = !this.isCaseOnlyWindowsAlias(key, options);
+			const ownershipConflict = () => new LegacyWindowsIdentityConflict(
+				`Cannot verify ownership of the Windows legacy relay archive at ${root}; its history was not imported.`,
+			);
+			if (windows && requireMain && archives.length && !archives.some(entries => {
+				const saved = legacyMeta(entries)?.mainSessionFile;
+				return typeof saved === "string" && path.isAbsolute(saved) && !isProvenForeign(entries, options.mainSessionFile);
+			})) throw ownershipConflict();
+			const collect = () => {
+				const singleton = inspectLegacy(source, oldStage, options, requireMain).snapshots
+					.map(snapshot => ({ ...snapshot, originalDir: source }));
+				const modern = diskIds(slots).flatMap(sourceWorkerId => {
+					const entries = legacySlotPayload(path.join(slots, sourceWorkerId));
+					const snapshot: LegacySnapshot = { entries, origin: { sourceKey: key, sourceWorkerId } };
+					if (isProvenForeign(entries, options.mainSessionFile)) return [];
+					const pin = snapshotPin(snapshot);
+					return matchesLegacyIdentity(entries, options, requireMain, false, true, undefined, pin)
+						? [{ ...snapshot, pin }] : [];
+				});
+				if (windows) {
+					const adopted = new Set([...singleton, ...modern].flatMap(snapshot => snapshot.entries.map(entry => entry.file)));
+					if (listArchives().some(entries => {
+						const saved = legacyMeta(entries)?.mainSessionFile;
+						return !(typeof saved === "string" && path.isAbsolute(saved)) && !entries.every(entry => adopted.has(entry.file));
+					})) {
+						throw ownershipConflict();
+					}
+				}
+				return [...modern, ...singleton];
+			};
+			requireLease(lease, `${label} roster`, true);
+			if (directoryEntries(root) === undefined && directoryEntries(oldStage) === undefined) return [];
 			verifyNoRelayWriters(slots);
 			guard = compatibilityLock(key, this.launchCwd);
-			requireLease(guard, windows ? "legacy Windows relay worker" : "legacy POSIX relay worker");
+			requireLease(guard, label);
 			verifyNoRelayWriters(slots);
-			this.optionalImport(() => {
-				for (const snapshot of inspectLegacy(source, oldStage, options, true).snapshots) {
-					this.optionalImport(() => this.importLegacy(snapshot, options));
-				}
-			});
-			for (const id of diskIds(slots)) {
-				this.optionalImport(() => {
-					const entries = legacySlotPayload(path.join(slots, id));
-					if (matchesLegacyIdentity(entries, options, true)) this.importLegacy({ entries, storageSlot: `${key}/${id}` }, options);
-				});
-			}
+			const snapshots = collect();
+			sources.push(lease, guard);
+			return snapshots;
 		} catch (error) {
-			// A busy predecessor cannot be copied. Existing exact-key slots remain
-			// usable; foreground handoff waits for any in-process retiring source.
-			if (!diskIds(this.dir).length) throw error;
+			if (error instanceof LegacyWindowsIdentityConflict || !diskIds(this.dir).length) throw error;
+			return windows ? [] : this.standaloneStage(oldStage, options, source);
 		} finally {
-			if (guard) this.releaseDeferredLease(guard);
-			this.releaseDeferredLease(lease);
+			if (guard && !sources.includes(guard)) this.releaseDeferredLease(guard);
+			if (!sources.includes(lease)) this.releaseDeferredLease(lease);
 		}
 	}
 
-	private resumeImports(options: RosterOptions): void {
+	private isCaseOnlyWindowsAlias(key: string, { cwd, mainSessionFile }: RosterOptions): boolean {
+		if (process.platform !== "win32" || !mainSessionFile || !path.isAbsolute(mainSessionFile)) return false;
+		const base = /^([a-zA-Z0-9_-]+)-[a-f0-9]{8}$/.exec(sanitizeId(this.key))?.[1];
+		try {
+			return Boolean(base && buildWorkerSessionKey(base, mainSessionFile) === this.key &&
+				buildLegacyWindowsWorkerSessionKey(base, mainSessionFile) === key &&
+				fs.statSync(mainSessionFile, { throwIfNoEntry: false })?.isFile() &&
+				!hasWindowsCaseCollision(mainSessionFile) && !hasWindowsCaseCollision(canonicalizeFsPath(mainSessionFile)) &&
+				!hasWindowsCaseCollision(cwd));
+		} catch {
+			return false; // An unreadable case listing is not ownership evidence.
+		}
+	}
+
+	private inspectTransactions(): ImportJob[] {
 		const imports = path.join(this.dir, IMPORTS_DIR);
+		const pending: ImportJob[] = [];
 		for (const entry of directoryEntries(imports) ?? []) {
 			if (!entry.isDirectory()) continue;
 			const transaction = path.join(imports, entry.name);
@@ -514,16 +668,62 @@ export class RelayRosterStore {
 				// The original was not touched; an unpublished partial copy has no value.
 				try { fs.rmSync(transaction, { recursive: true, force: true }); } catch { /* Retry on a later open. */ }
 			} else if (/^[a-f0-9]{64}$/.test(entry.name)) {
-				this.optionalImport(() => this.publishImport(transaction, options));
+				this.optionalImport(() => {
+					const route = readImportRoute(transaction);
+					if (directoryEntries(path.join(transaction, IMPORT_PAYLOAD)) !== undefined) pending.push({ transaction, route });
+					else this.recordRoute(route);
+				});
 			}
 		}
+		return pending;
 	}
 
-	private importLegacy(snapshot: LegacySnapshot, options: RosterOptions): void {
+	private adoptSnapshots(snapshots: LegacySnapshot[], options: RosterOptions): void {
+		const jobs = this.optionalImport(() => this.inspectTransactions()) ?? [];
+		// Check the control directory itself before computing or accessing a child.
 		const imports = path.join(this.dir, IMPORTS_DIR);
-		const transaction = path.join(imports, snapshotDigest(snapshot));
+		if (this.optionalImport(() => { directoryEntries(imports); return true; }) !== true) return;
+		const byTransaction = new Map(jobs.map(job => [job.transaction, job]));
+		for (const snapshot of snapshots) {
+			this.optionalImport(() => {
+				const transaction = path.join(imports, snapshotDigest(snapshot));
+				const existing = byTransaction.get(transaction);
+				if (existing) existing.snapshot = snapshot;
+				else {
+					const job = { transaction, snapshot, route: snapshot.origin };
+					jobs.push(job);
+					byTransaction.set(transaction, job);
+				}
+			});
+		}
+
+		const modern = jobs.filter(job => job.route || job.snapshot?.origin);
+		const singleton = jobs.filter(job => !job.route && !job.snapshot?.origin);
+		// A collision gets a new number above every modern source candidate. Do
+		// not let a singleton (or a colliding source) consume a later preferred ID.
+		const modernHighWater = Math.max(0, ...modern.map(job => workerOrdinal((job.route ?? job.snapshot!.origin!).sourceWorkerId)!));
+		for (const job of [...modern, ...singleton]) this.optionalImport(() => this.runImport(job, options, modernHighWater));
+	}
+
+	private saveImportPin(transaction: string, payload: string, pin: SnapshotPin): void {
+		if (pin.stagedFile) {
+			const stageName = path.basename(path.dirname(pin.stagedFile));
+			directoryEntries(path.join(payload, stageName));
+			const target = path.join(payload, pin.name);
+			if (!fs.lstatSync(target, { throwIfNoEntry: false })) fs.renameSync(path.join(payload, stageName, pin.name), target);
+		}
+		// Only the basename and the verified target cwd survive relocation.
+		const { name, forkCwd } = pin;
+		writeImportRecord(transaction, IMPORT_PIN, { name, forkCwd });
+	}
+
+	private runImport({ transaction, snapshot, route }: ImportJob, options: RosterOptions, modernHighWater: number): void {
+		const imports = path.dirname(transaction);
+		directoryEntries(imports);
 		if (directoryEntries(transaction) === undefined) {
+			if (!snapshot) return;
 			fs.mkdirSync(imports, { recursive: true });
+			const pin = snapshot.pin ?? snapshotPin(snapshot);
 			const stage = fs.mkdtempSync(path.join(imports, ".copy-"));
 			try {
 				const payload = path.join(stage, IMPORT_PAYLOAD);
@@ -531,15 +731,27 @@ export class RelayRosterStore {
 				for (const { name, file } of snapshot.entries) {
 					fs.cpSync(file, path.join(payload, name), { recursive: true, force: false, errorOnExist: true });
 				}
-				const pin = snapshotPin(snapshot.entries);
-				if (pin) fs.writeFileSync(path.join(stage, IMPORT_PIN), JSON.stringify(pin), { flush: true });
+				if (pin) this.saveImportPin(stage, payload, pin);
+				if (route) fs.writeFileSync(path.join(stage, IMPORT_ROUTE), JSON.stringify(route), { flag: "wx", flush: true });
 				// Commit a complete, independently recoverable copy before publishing it.
 				fs.renameSync(stage, transaction);
 			} finally {
 				try { fs.rmSync(stage, { recursive: true, force: true }); } catch { /* The original remains intact. */ }
 			}
+		} else if (snapshot) {
+			const payload = path.join(transaction, IMPORT_PAYLOAD);
+			if (directoryEntries(payload) !== undefined) {
+				// Only a digest match re-verified under the source lease can upgrade
+				// a pending receipt from the older format. Completed receipts cannot
+				// acquire a guessed destination retrospectively.
+				if (snapshot.origin && !readImportRoute(transaction)) writeImportRecord(transaction, IMPORT_ROUTE, snapshot.origin);
+				if (readReceipt(path.join(transaction, IMPORT_PIN)) === undefined) {
+					const pin = snapshot.pin ?? snapshotPin(snapshot);
+					if (pin) this.saveImportPin(transaction, payload, pin);
+				}
+			}
 		}
-		if (this.publishImport(transaction, options) && snapshot.oldStage) {
+		if (this.publishImport(transaction, options, modernHighWater) && snapshot?.oldStage) {
 			this.retireOldStage(snapshot.oldStage, snapshot.restoreSource, transaction);
 		}
 	}
@@ -562,34 +774,53 @@ export class RelayRosterStore {
 		}
 	}
 
-	private publishImport(transaction: string, options: RosterOptions): boolean {
+	private publishImport(transaction: string, options: RosterOptions, modernHighWater: number): boolean {
+		const route = readImportRoute(transaction);
 		const payload = path.join(transaction, IMPORT_PAYLOAD);
-		if (directoryEntries(payload) === undefined) return true;
-		if (!matchesLegacyIdentity(legacyPayload(payload), options)) return false;
-		const destination = workerDir(this.key, this.nextId(), this.launchCwd);
-		const pinFile = path.join(transaction, IMPORT_PIN);
-		if (fs.existsSync(pinFile)) {
-			const pin: unknown = JSON.parse(fs.readFileSync(pinFile, "utf8"));
-			if (typeof pin !== "string" || path.basename(pin) !== pin || !pin.endsWith(".jsonl")) throw new Error("Invalid legacy import pin.");
-			const meta = legacyMeta(legacyPayload(payload));
-			if (!meta) throw new Error("Missing legacy import metadata.");
-			const temporary = path.join(transaction, `${META_FILE}.${randomUUID()}.tmp`);
-			try {
-				fs.writeFileSync(temporary, JSON.stringify({ ...meta, sessionFile: path.join(destination, pin) }), { flag: "wx", flush: true });
-				fs.renameSync(temporary, path.join(payload, META_FILE));
-			} finally {
-				fs.rmSync(temporary, { force: true });
-			}
+		if (directoryEntries(payload) === undefined) {
+			this.recordRoute(route);
+			return true;
 		}
-		// Moving the payload both publishes the slot and leaves a durable receipt
-		// (an import directory without payload). Reset cannot erase this receipt.
+		const entries = legacyPayload(payload);
+		const meta = legacyMeta(entries);
+		const pin = readImportPin(transaction, meta);
+		if (!matchesLegacyIdentity(entries, options, false, false, true, undefined, pin)) return false;
+		const preferred = route && workerDir(this.key, route.sourceWorkerId, this.launchCwd);
+		const destinationId = preferred && directoryEntries(preferred) === undefined ? route.sourceWorkerId : this.nextId(modernHighWater);
+		const destination = workerDir(this.key, destinationId, this.launchCwd);
+		if (pin) {
+			if (!meta) throw new Error("Missing legacy import metadata.");
+			writeImportRecord(payload, META_FILE, {
+				...meta,
+				...(pin.forkCwd ? { cwd: pin.forkCwd } : {}),
+				sessionFile: path.join(destination, pin.name),
+				pinFormat: "exact-v1",
+			});
+		}
+		const committedRoute = route && { ...route, destinationId };
+		if (committedRoute) {
+			// A route is only visible once the payload has moved. Persist the
+			// intended destination first so a stop on either side is unambiguous.
+			writeImportRecord(transaction, IMPORT_ROUTE, committedRoute);
+			if (!fsyncDirectoryBestEffort(transaction)) throw new Error("Could not sync the relay import route.");
+		}
 		fs.renameSync(payload, destination);
+		this.recordRoute(committedRoute);
 		return true;
 	}
 
-	private nextId(): string {
+	private recordRoute(route: ImportRoute | undefined): void {
+		if (!route?.destinationId || directoryEntries(workerDir(this.key, route.destinationId, this.launchCwd)) === undefined) return;
+		const source = `${route.sourceKey}/${route.sourceWorkerId}`;
+		// Divergent runs of the predecessor may create several archives. An
+		// ambiguous source ID must not silently route unread events to one of them.
+		const previous = this.importRoutes.get(source);
+		this.importRoutes.set(source, !this.importRoutes.has(source) || previous === route.destinationId ? route.destinationId : undefined);
+	}
+
+	private nextId(floor = 0): string {
 		const last = diskIds(this.dir).at(-1);
-		const next = (last ? workerOrdinal(last)! : 0) + 1;
+		const next = Math.max(floor, last ? workerOrdinal(last)! : 0) + 1;
 		if (!Number.isSafeInteger(next)) throw new Error("Relay worker ID range exhausted.");
 		return `w${next}`;
 	}
@@ -605,6 +836,19 @@ export class RelayRosterStore {
 	ids(): string[] {
 		this.assertOpen();
 		return diskIds(this.dir);
+	}
+
+	/** Absolute session archive path covered by this store's roster lease. */
+	get archiveDirectory(): string {
+		this.assertOpen();
+		return path.dirname(this.dir);
+	}
+
+	/** Return only a receipt-proven association, never a slot-number guess. */
+	importedWorkerId(sourceKey: string, sourceWorkerId: string): string | undefined {
+		this.assertOpen();
+		if (workerOrdinal(sourceWorkerId) === undefined) return undefined;
+		return this.importRoutes.get(`${sanitizeId(sourceKey)}/${sourceWorkerId}`);
 	}
 
 	/** An empty hot handoff restores w1 even in a legacy roster with sparse IDs. */

@@ -1,4 +1,5 @@
 export const POSIX_RELAY_TERM_GRACE_MS = 750;
+export const POSIX_RELAY_UNKNOWN_GRACE_MS = 1_000;
 
 export function posixRelayStopAction({ pinned, released, writerExited, force, termAt, now }) {
 	if (!pinned) return;
@@ -7,14 +8,13 @@ export function posixRelayStopAction({ pinned, released, writerExited, force, te
 	if (termAt === undefined) return released ? "term" : "close";
 }
 
-// Mirror the supervisor's post-reap check. A release snapshot is useful for
-// locating live work, but must never turn an occupied PGID into a drain receipt.
-export function posixRelayGroupDrained(pgid, probe = process.kill) {
-	if (!Number.isInteger(pgid) || pgid <= 1 || pgid > 0x7fffffff) return false;
+// After reaping, the old numeric PGID is only suitable for presence probes.
+// Only ESRCH proves absence; an incomplete observation is not evidence.
+export function inspectPosixRelayGroup(pgid, probe = process.kill) {
+	if (!Number.isInteger(pgid) || pgid <= 1 || pgid > 0x7fffffff) return "unknown";
 	try {
-		probe(-pgid, 0);
-		return false;
+		return probe(-pgid, 0) === true ? "present" : "unknown";
 	} catch (error) {
-		return error?.code === "ESRCH";
+		return error?.code === "ESRCH" ? "absent" : "unknown";
 	}
 }
