@@ -41,7 +41,7 @@
       "./responses-OpenAI-offical-search/index.ts",
       "./tips/index.ts",
       "./delete-guard/index.ts",
-      "./relay-mode/index.ts"
+      "./christina-mode/index.ts"
     ]
   }
 }

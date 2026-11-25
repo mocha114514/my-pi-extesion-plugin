@@ -161,10 +161,10 @@
     "enabled": true
   },
   {
-    "id": "relay-mode",
-    "name": "传话模式 (Relay Mode)",
-    "path": "./relay-mode/index.ts",
-    "desc": "输入框下边线右侧点击开关的单会话传话模式（默认不自动激活），按需拉起全权限后台执行员工（独立上下文、心跳监测、上下文树按需查阅与删除审批转述）",
+    "id": "christina-mode",
+    "name": "助手模式 (Christina Mode)",
+    "path": "./christina-mode/index.ts",
+    "desc": "输入框下边线右侧点击开关的单会话助手模式（默认不自动激活），按需拉起全权限后台执行员工（独立上下文、心跳监测、上下文树按需查阅与删除审批转述）",
     "enabled": true
   }
 ]
