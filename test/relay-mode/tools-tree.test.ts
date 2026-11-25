@@ -79,6 +79,16 @@ test("context_edit preserves provenance while hiding attachment bytes and Bash s
 	assert.match(formatNodeDetail("w1", tree, "omit"), /omitted from model context/);
 	const shell = formatNodeDetail("w1", tree, "bash");
 	assert.match(shell, /\$ printf safe\n\[Base64 data omitted\]\nExit code: 7\nCancelled by worker\.\nOutput truncated by worker\.\nExcluded from model context\./);
+	const bashSaveFailure = {
+		role: "bashExecution",
+		command: "seq 10000",
+		output: "1\n2",
+		exitCode: 0,
+		truncated: true,
+		fullOutputError: "ENOSPC: no space left on device",
+	};
+	const shellSaveFailure = formatNodeDetail("w1", [node("bash-err", bashSaveFailure)], "bash-err");
+	assert.match(shellSaveFailure, /Output truncated by worker\.\nFull output not saved: ENOSPC: no space left on device/);
 	const toolBody = formatNodeDetail("w1", tree, "tool");
 	assert.match(toolBody, /\[Image omitted\]/);
 	assert.doesNotMatch([revised, shell, toolBody, formatLatestTurns("w1", [bash, tool])].join("\n"), /CONTEXT_IMAGE_PAYLOAD|BASH_BASE64_PAYLOAD/);

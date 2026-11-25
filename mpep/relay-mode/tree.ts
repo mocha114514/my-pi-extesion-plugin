@@ -572,6 +572,9 @@ function formatMessageBody(msg: Record<string, unknown>): string {
 			msg.cancelled === true ? "Cancelled by worker." : "",
 			msg.truncated === true ? "Output truncated by worker." : "",
 			typeof msg.fullOutputPath === "string" ? `Full output path (not read): ${redactAttachmentFields("", msg.fullOutputPath)}` : "",
+			typeof msg.fullOutputError === "string" && msg.fullOutputError.trim()
+				? `Full output not saved: ${redactAttachmentFields("", msg.fullOutputError)}`
+				: "",
 			msg.excludeFromContext === true ? "Excluded from model context." : "",
 		].filter(Boolean).join("\n") || "(empty)";
 	}
