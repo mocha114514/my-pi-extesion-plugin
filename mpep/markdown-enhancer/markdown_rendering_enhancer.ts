@@ -297,6 +297,20 @@ function applyBoldPatch(): () => void {
 }
 
 /**
+ * Measure the widest logical line inside a rendered cell string.
+ * `visibleWidth` sums across embedded `\n` breaks, which would inflate the
+ * column width of multi-line cells (e.g. cells containing `<br>`).
+ */
+function maxLineVisibleWidth(text: string): number {
+	if (!text.includes("\n")) return visibleWidth(text);
+	let max = 0;
+	for (const line of text.split("\n")) {
+		max = Math.max(max, visibleWidth(line));
+	}
+	return max;
+}
+
+/**
  * Patch Markdown.prototype.renderTable at runtime to render tables as classic
  * "three-line" (booktabs-style) tables: a heavy top rule, a thin rule under
  * the header, a heavy bottom rule, no vertical lines, and a light theme-styled
@@ -339,13 +353,13 @@ export function applyTablePatch(): () => void {
 			const minWordWidths: number[] = [];
 			for (let i = 0; i < numCols; i++) {
 				const headerText = this.renderInlineTokens(token.header[i].tokens || [], styleContext);
-				naturalWidths[i] = visibleWidth(headerText);
+				naturalWidths[i] = maxLineVisibleWidth(headerText);
 				minWordWidths[i] = Math.max(1, this.getLongestWordWidth(headerText, maxUnbrokenWordWidth));
 			}
 			for (const row of token.rows) {
 				for (let i = 0; i < row.length; i++) {
 					const cellText = this.renderInlineTokens(row[i].tokens || [], styleContext);
-					naturalWidths[i] = Math.max(naturalWidths[i] || 0, visibleWidth(cellText));
+					naturalWidths[i] = Math.max(naturalWidths[i] || 0, maxLineVisibleWidth(cellText));
 					minWordWidths[i] = Math.max(
 						minWordWidths[i] || 1,
 						this.getLongestWordWidth(cellText, maxUnbrokenWordWidth),
@@ -918,6 +932,119 @@ export function applyMathPatch(): () => void {
 	};
 }
 
+const INLINE_HTML_BR_RE = /^<br\s*\/?>$/i;
+const BLOCK_HTML_BR_RE = /^(?:[ \t]*<br\s*\/?>[ \t]*\r?\n?)+$/i;
+const HTML_BR_GLOBAL_RE = /<br\s*\/?>/gi;
+
+function isInlineHtmlBreak(token: any): boolean {
+	return token?.type === "html" && typeof token.raw === "string" && INLINE_HTML_BR_RE.test(token.raw.trim());
+}
+
+function isPlainTextLeaf(token: any): boolean {
+	return (
+		token?.type === "text" &&
+		typeof token.text === "string" &&
+		(!Array.isArray(token.tokens) || token.tokens.length === 0)
+	);
+}
+
+/**
+ * Convert inline HTML `<br>` / `<br/>` / `<br />` tokens into native `br`
+ * tokens without mutating the lexer's original token array. Horizontal spaces
+ * directly flanking a `<br>` in plain text leaves are trimmed so lines after a
+ * break align cleanly on the left edge (e.g. `foo <br> bar` -> `foo\nbar`).
+ */
+function normalizeInlineHtmlBreaks(tokens: any[]): any[] {
+	const out: any[] = [];
+	let trimLeadingAfterBreak = false;
+
+	for (const token of tokens) {
+		if (isInlineHtmlBreak(token)) {
+			// Trim trailing horizontal spaces on the preceding plain-text leaf.
+			const prev = out[out.length - 1];
+			if (isPlainTextLeaf(prev)) {
+				const trimmedPrev = prev.text.replace(/[ \t]+$/, "");
+				if (trimmedPrev.length === 0) {
+					out.pop();
+				} else if (trimmedPrev !== prev.text) {
+					out[out.length - 1] = { ...prev, text: trimmedPrev };
+				}
+			}
+			out.push({ type: "br", raw: token.raw });
+			trimLeadingAfterBreak = true;
+			continue;
+		}
+
+		if (trimLeadingAfterBreak) {
+			trimLeadingAfterBreak = false;
+			if (isPlainTextLeaf(token)) {
+				const trimmedNext = token.text.replace(/^[ \t]+/, "");
+				if (trimmedNext.length === 0) {
+					continue;
+				}
+				out.push(trimmedNext === token.text ? token : { ...token, text: trimmedNext });
+				continue;
+			}
+		}
+
+		out.push(token);
+	}
+
+	return out;
+}
+
+/**
+ * Patch Markdown.prototype.renderInlineTokens and Markdown.prototype.renderToken
+ * so HTML `<br>` tags render as real line breaks instead of literal `<br>` text
+ * (especially inside Markdown table cells where physical newlines are invalid).
+ * Code spans (`<br>`), fenced code blocks, and escaped `\<br\>` are untouched
+ * because the lexer does not emit `html` tokens for them.
+ */
+export function applyHtmlBreakPatch(): () => void {
+	const proto = Markdown.prototype as any;
+	let active = true;
+
+	const originalRenderInlineTokens = proto.renderInlineTokens;
+	const originalRenderToken = proto.renderToken;
+
+	proto.renderInlineTokens = function (tokens: any[], styleContext?: any): string {
+		if (!active || !Array.isArray(tokens) || !tokens.some(isInlineHtmlBreak)) {
+			return originalRenderInlineTokens.call(this, tokens, styleContext);
+		}
+		try {
+			return originalRenderInlineTokens.call(this, normalizeInlineHtmlBreaks(tokens), styleContext);
+		} catch {
+			return originalRenderInlineTokens.call(this, tokens, styleContext);
+		}
+	};
+
+	proto.renderToken = function (token: any, width: number, nextTokenType?: string, styleContext?: any): string[] {
+		if (
+			active &&
+			token?.type === "html" &&
+			typeof token.raw === "string" &&
+			BLOCK_HTML_BR_RE.test(token.raw)
+		) {
+			const count = (token.raw.match(HTML_BR_GLOBAL_RE) ?? []).length;
+			return new Array(Math.max(1, count)).fill("");
+		}
+		return originalRenderToken.call(this, token, width, nextTokenType, styleContext);
+	};
+
+	const installedRenderInlineTokens = proto.renderInlineTokens;
+	const installedRenderToken = proto.renderToken;
+
+	return () => {
+		active = false;
+		if (proto.renderInlineTokens === installedRenderInlineTokens) {
+			proto.renderInlineTokens = originalRenderInlineTokens;
+		}
+		if (proto.renderToken === installedRenderToken) {
+			proto.renderToken = originalRenderToken;
+		}
+	};
+}
+
 /**
  * Kitty / iTerm2 image sequences must never be wrapped or marked: the outer
  * Markdown.render loop skips them too (isImageLine is not exported publicly).
@@ -994,6 +1121,7 @@ export function setupMarkdownEnhancements(pi: ExtensionAPI): () => void {
 	const disposeBold = applyBoldPatch();
 	const disposeHeading = applyHeadingPatch();
 	const disposeMath = applyMathPatch();
+	const disposeHtmlBreak = applyHtmlBreakPatch();
 	const disposeProseWrap = applyProseWrapPatch();
 	const releaseSelection = installSelectionCopy();
 	let active = true;
@@ -1003,6 +1131,7 @@ export function setupMarkdownEnhancements(pi: ExtensionAPI): () => void {
 		// Each patch wraps renderToken after the previous one, so unwind in reverse order.
 		releaseSelection();
 		disposeProseWrap();
+		disposeHtmlBreak();
 		disposeMath();
 		disposeHeading();
 		disposeBold();
