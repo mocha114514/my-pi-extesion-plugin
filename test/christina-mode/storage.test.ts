@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { ChristinaConfig } from "../../mpep/christina-mode/config.ts";
 import { legacyWorkerDir, mainSessionDir, rosterLockDir, workerDir } from "../../mpep/christina-mode/paths.ts";
+import type { ChristinaWorkerEventPayload } from "../../mpep/christina-mode/protocol.ts";
 import { ChristinaRosterStore } from "../../mpep/christina-mode/roster-store.ts";
 import { cleanupPreservedEphemeralWorkerDir } from "../../mpep/christina-mode/worker/disposal.ts";
 import { ChristinaLifecycleLock } from "../../mpep/christina-mode/worker/locks.ts";
@@ -29,7 +30,7 @@ function fixture(t: TestContext) {
 	const sessionFile = path.join(root, "main.jsonl");
 	const stores: ChristinaRosterStore[] = [];
 	const managers: ChristinaWorkerManager[] = [];
-	const wakeups: string[] = [];
+	const wakeups: ChristinaWorkerEventPayload[] = [];
 	t.after(async () => {
 		try {
 			for (const manager of managers) await manager.disposeAsync({ preserveEphemeralDir: true });
@@ -435,10 +436,20 @@ test("wake warns, preserves a torn transcript, and pins the valid prefix before 
 	assert.equal(fs.readFileSync(recovered, "utf8"), prefix);
 	assert.equal(fs.readFileSync(backup, "utf8"), prefix);
 	assert.equal(JSON.parse(fs.readFileSync(path.join(dir, META_FILE), "utf8")).sessionFile, recovered);
-	assert.ok(f.wakeups.some((message) => message.includes(saved) && message.includes("preserved the original unchanged")));
+	assert.ok(f.wakeups.some((event) =>
+		event.eventType === "worker_transcript_recovery" &&
+		event.summary.includes(saved) &&
+		event.summary.includes("preserved the original unchanged"),
+	));
 	await manager.control("restart");
 	assert.equal(fs.readFileSync(path.join(dir, "opened-session"), "utf8"), recovered);
-	assert.equal(f.wakeups.filter((message) => message.includes("Incomplete final record")).length, 1);
+	assert.equal(
+		f.wakeups.filter((event) =>
+			event.eventType === "worker_transcript_recovery" &&
+			event.summary.includes("Incomplete final record"),
+		).length,
+		1,
+	);
 	// The preserved original must not make release of the verified prefix ambiguous.
 	await manager.releaseIdle();
 	const again = f.manager(key, id);

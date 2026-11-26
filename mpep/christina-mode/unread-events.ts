@@ -148,6 +148,10 @@ function isUnreadEvent(value: unknown): value is ChristinaUnreadEvent {
 		typeof event.message === "string" && nonnegativeInteger(event.createdAt);
 }
 
+function isImportedEventId(id: string): boolean {
+	return id.startsWith("handoff-") || id.startsWith("legacy-");
+}
+
 function assertWorkerId(workerId: string): void {
 	if (workerOrdinal(workerId) === undefined) throw new Error("Invalid christina worker ID for unread events.");
 }
@@ -267,9 +271,9 @@ export class ChristinaUnreadEvents {
 		const receipts = this.readReceipts(archive);
 		const size = receipts.size;
 		for (const { id } of acknowledged) {
-			// Legacy imports can be presented again after the snapshot no longer
+			// Imported handoff events can be presented again after the snapshot no longer
 			// contains them. Journal leftovers also need an acknowledgment fence.
-			if (id.startsWith("legacy-") || pending.has(id)) receipts.add(id);
+			if (isImportedEventId(id) || pending.has(id)) receipts.add(id);
 		}
 		if (receipts.size !== size) this.commit(RECEIPT_FILE, archive, [...receipts]);
 		// Receipts only fence re-enqueue; a failed consume still leaves its event visible.
@@ -352,7 +356,7 @@ export class ChristinaUnreadEvents {
 	}
 
 	private finishPublished(archive: fs.BigIntStats, events: readonly ChristinaUnreadEvent[]): void {
-		const imports = events.filter(({ id }) => id.startsWith("legacy-"));
+		const imports = events.filter(({ id }) => isImportedEventId(id));
 		if (imports.length) {
 			const receipts = this.readReceipts(archive);
 			const size = receipts.size;

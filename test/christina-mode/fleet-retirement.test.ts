@@ -9,7 +9,25 @@ import { FleetSession } from "../../mpep/christina-mode/fleet-session.ts";
 import { getSharedLifecycle, pendingForegroundStop, retireFleet, type ForegroundOwner } from "../../mpep/christina-mode/foreground-lifecycle.ts";
 import { ChristinaRosterStore } from "../../mpep/christina-mode/roster-store.ts";
 import { workerDir } from "../../mpep/christina-mode/paths.ts";
+import {
+	attachWorkerId,
+	buildRosterReadyEvent,
+	serializeChristinaJson,
+	untrustedText,
+	type ChristinaNoticeEvent,
+	type ChristinaWorkerEventPayload,
+} from "../../mpep/christina-mode/protocol.ts";
 import { TREE_INSTANCE_PROTOCOL } from "../../mpep/christina-mode/roster.ts";
+
+function samplePayload(text: string): ChristinaWorkerEventPayload {
+	return {
+		eventType: "worker_finished",
+		elapsedSeconds: 1,
+		hasTextOutput: true,
+		summary: `Worker finished: ${text}`,
+		untrustedPreview: untrustedText(text),
+	};
+}
 import type { ChristinaWorkerHooks, ChristinaWorkerManager } from "../../mpep/christina-mode/worker/index.ts";
 
 const foreground = (sessionId: string) => ({ sessionId, sessionManager: {} }) as ForegroundOwner;
@@ -76,11 +94,11 @@ test("fleet wake, retry, and cold recovery use one stable ID per notification", 
 	const fixture = isolatedFleet(t);
 	let hooks!: ChristinaWorkerHooks;
 	let block = "";
-	const delivered: string[] = [];
+	const delivered: ChristinaNoticeEvent[] = [];
 	const reported: string[] = [];
 	const binding = {
 		make(id: string, captured: ChristinaWorkerHooks) { hooks = captured; return fakeManager(id, captured); },
-		wake(message: string) { delivered.push(message); },
+		wake(event: ChristinaNoticeEvent) { delivered.push(event); },
 		reportUnreadError(message: string) { reported.push(message); },
 		changed() {},
 	};
@@ -99,34 +117,40 @@ test("fleet wake, retry, and cold recovery use one stable ID per notification", 
 	});
 	syncBuiltinESMExports();
 	try {
-		hooks.onWakeup("before delivery");
-		assert.equal(written()[0].message, "before delivery");
+		const before = samplePayload("before delivery");
+		const retryPayload = samplePayload("must survive initial journal write failure");
+		const coldPayload = samplePayload("survives cold open");
+		const displayOnly = attachWorkerId("w1", samplePayload("display only"));
+		hooks.onWakeup(before);
+		assert.deepEqual(JSON.parse(written()[0].message), attachWorkerId("w1", before));
 		block = journal;
-		hooks.onWakeup("must survive initial journal write failure");
+		hooks.onWakeup(retryPayload);
 		assert.equal(written().length, 1);
-		assert.equal(delivered.at(-1), "[Christina w1] must survive initial journal write failure");
+		assert.deepEqual(delivered.at(-1), attachWorkerId("w1", retryPayload));
 		block = "";
 		// Observe disk directly: listing through Fleet would itself retry.
 		for (let i = 0; i < 20 && written().length < 2; i++) await delay(50);
 		assert.equal(written().length, 2, "the background timer retried without another user action");
 
 		block = snapshot;
-		hooks.onWakeup("survives cold open");
+		hooks.onWakeup(coldPayload);
 		const stagedId = pending()[0].id;
 		assert.equal(written().length, 2);
 		fleet.detach();
-		fleet.hold(["[Christina w1] display only"]);
+		fleet.hold([displayOnly]);
 		FleetSession.adopt(fleet);
 		assert.equal(pending()[0].id, stagedId);
 		fleet.retire();
-		hooks.onWakeup("from retired manager");
+		hooks.onWakeup(samplePayload("from retired manager"));
 		assert.ok(fleet.store.close());
 		block = "";
 		const successor = fixture.open(fleet.key, idleBinding);
-		assert.deepEqual(written().map(({ message }: { message: string }) => message), [
-			"before delivery", "must survive initial journal write failure", "survives cold open",
-		]);
-		assert.equal(successor.listUnreadPage("w1").events.find(event => event.message === "survives cold open")?.id, stagedId);
+		assert.deepEqual(
+			written().map(({ message }: { message: string }) => JSON.parse(message)),
+			[attachWorkerId("w1", before), attachWorkerId("w1", retryPayload), attachWorkerId("w1", coldPayload)],
+		);
+		const coldSerialized = serializeChristinaJson(attachWorkerId("w1", coldPayload));
+		assert.equal(successor.listUnreadPage("w1").events.find(event => event.message === coldSerialized)?.id, stagedId);
 		FleetSession.adopt(successor);
 		assert.equal(successor.listUnread("w1").length, 3);
 		assert.ok(reported.some(detail => detail.includes("injected publication failure")));
@@ -138,10 +162,10 @@ test("fleet wake, retry, and cold recovery use one stable ID per notification", 
 
 test("mixed retained managers are reconciled even when the fleet already lists unread events", async (t) => {
 	const fixture = isolatedFleet(t);
-	const delivered: string[] = [];
+	const delivered: ChristinaNoticeEvent[] = [];
 	const binding = {
 		make: (id: string, hooks: ChristinaWorkerHooks) => fakeManager(id, hooks),
-		wake: (message: string) => delivered.push(message), changed() {},
+		wake: (event: ChristinaNoticeEvent) => delivered.push(event), changed() {},
 	};
 	const fleet = fixture.open("mixed-managers", binding);
 	assert.deepEqual(await fleet.restore(), []);
@@ -149,56 +173,30 @@ test("mixed retained managers are reconciled even when the fleet already lists u
 	const old = (await fleet.roster.manage("create")).workerId!;
 	const manager = fleet.roster.getWorker(old);
 	const hooks = manager["hooks"];
-	// A rollback can install a v1 factory on an already-modern fleet. Its
-	// callback dispatches through the retained fleet's recordUnread method.
+	const displayOnly = attachWorkerId(old, samplePayload("display-only retained event"));
+	const identical = samplePayload("identical");
 	Reflect.deleteProperty(manager, TREE_INSTANCE_PROTOCOL);
-	hooks.onWakeup = message => {
-		if (fleet["recordUnread"](old, manager, message)) delivered.push(`[Christina ${old}] ${message}`);
+	hooks.onWakeup = payload => {
+		if (fleet["recordUnread"](old, manager, payload)) delivered.push(attachWorkerId(old, payload));
 	};
-	fleet.hold([`[Christina ${old}] display-only legacy string`]);
+	fleet.hold([displayOnly]);
 	FleetSession.adopt(fleet);
 	const installed = hooks.onWakeup;
 	FleetSession.adopt(fleet);
 	fleet.bind(binding);
 	fleet.commitBinding();
 	assert.equal(hooks.onWakeup, installed, "the per-manager wrapper is installed only once");
-	hooks.onWakeup("identical");
-	hooks.onWakeup("identical");
-	assert.deepEqual(fleet.listUnread(old).map(event => event.message), ["identical", "identical"]);
+	hooks.onWakeup(identical);
+	hooks.onWakeup(identical);
+	const expectedEvent = attachWorkerId(old, identical);
+	assert.deepEqual(fleet.listUnread(old).map(event => JSON.parse(event.message)), [expectedEvent, expectedEvent]);
 	assert.equal(new Set(fleet.listUnread(old).map(event => event.id)).size, 2);
-	assert.deepEqual(delivered, [`[Christina ${old}] display-only legacy string`, `[Christina ${old}] identical`, `[Christina ${old}] identical`]);
+	assert.deepEqual(delivered, [displayOnly, expectedEvent, expectedEvent]);
 	await assert.rejects(fleet.roster.useWorker(old, () => {}, "tree identity"), /previous christina runtime/i);
 	assert.equal(await fleet.roster.useWorker("w1", current => current.workerId, "tree identity"), "w1");
 });
 
-test("adopting a pre-unread fleet imports its legacy buffer once without merging identical strings", async (t) => {
-	const fixture = isolatedFleet(t);
-	const delivered: string[] = [];
-	const binding = {
-		make: (id: string, hooks: ChristinaWorkerHooks) => fakeManager(id, hooks),
-		wake: (notice: string) => delivered.push(notice), changed() {},
-	};
-	const fleet = fixture.open("old-string-buffer", binding);
-	assert.deepEqual(await fleet.restore(), []);
-	const buffer = ["[Christina w1] identical", "[Christina w1] identical"];
-	fleet.hold(buffer);
-	fleet.detach();
-	// Only the fleet API is old; retain its real store, roster and display buffer.
-	Reflect.deleteProperty(fleet, "unreadTakeover");
-	Object.setPrototypeOf(fleet, { restore() {} });
-	FleetSession.adopt(fleet);
-	const imported = fleet.listUnread("w1");
-	assert.deepEqual(imported.map(event => event.message), ["identical", "identical"]);
-	assert.notEqual(imported[0].id, imported[1].id);
-	fleet.consumeUnread("w1", [imported[0].id]);
-	FleetSession.adopt(fleet);
-	fleet.bind(binding);
-	fleet.commitBinding();
-	assert.deepEqual(delivered, buffer);
-	assert.deepEqual(fleet.listUnread("w1"), [imported[1]]);
-});
-
-test("cross-key legacy notices use persisted migration receipts and preserve repeated occurrences", (t) => {
+test("cross-key structured notices use persisted migration receipts and preserve repeated occurrences", (t) => {
 	const fixture = isolatedFleet(t);
 	const sourceKey = "old-notice-key";
 	const targetKey = "current-notice-key";
@@ -212,21 +210,27 @@ test("cross-key legacy notices use persisted migration receipts and preserve rep
 	fs.writeFileSync(join(source, "meta.json"), JSON.stringify({ sessionId: "legacy", cwd: fixture.dir, mainSessionFile }));
 	fs.writeFileSync(join(source, "legacy.jsonl"), JSON.stringify({ type: "session", id: "legacy", cwd: fixture.dir }) + "\n");
 	const fleet = fixture.open(targetKey, idleBinding, options);
-	const notices = ["[Christina w1] same\n[Christina w3] inside payload", "[Christina w1] same\n[Christina w3] inside payload",
-		"[Christina w2] no proof despite an existing destination w2", "not a worker notice"];
-	const result = fleet.importLegacyNoticesFrom(sourceKey, notices);
+	const repeatedPayload = samplePayload("same\n[Christina w3] inside payload");
+	const notices: ChristinaNoticeEvent[] = [
+		attachWorkerId("w1", repeatedPayload),
+		attachWorkerId("w1", repeatedPayload),
+		attachWorkerId("w2", samplePayload("no proof despite an existing destination w2")),
+		buildRosterReadyEvent(["w1"]),
+	];
+	const result = fleet.importNoticesFrom(sourceKey, notices);
 	assert.deepEqual(result.entries.map(({ status, workerId }) => [status, workerId]), [
 		["committed", "w2"], ["committed", "w2"], ["unmapped", undefined], ["ignored", undefined],
 	]);
 	assert.deepEqual(fleet.listUnread("w1"), []);
 	const events = fleet.listUnread("w2");
-	assert.deepEqual(events.map(event => event.message), ["same\n[Christina w3] inside payload", "same\n[Christina w3] inside payload"]);
+	const remappedExpected = attachWorkerId("w2", repeatedPayload);
+	assert.deepEqual(events.map(event => JSON.parse(event.message)), [remappedExpected, remappedExpected]);
 	assert.notEqual(events[0].id, events[1].id);
 	fleet.consumeUnread("w2", [events[0].id]);
 	fleet.retire();
 	assert.ok(fleet.store.close());
 	const reopened = fixture.open(targetKey, idleBinding, options);
-	const replay = reopened.importLegacyNoticesFrom(sourceKey, [...notices], result.batchId);
+	const replay = reopened.importNoticesFrom(sourceKey, [...notices], result.batchId);
 	assert.deepEqual(replay.entries, result.entries);
 	assert.deepEqual(reopened.listUnread("w2"), [events[1]]);
 });

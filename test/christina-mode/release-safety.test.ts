@@ -9,6 +9,7 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type { ChristinaConfig } from "../../mpep/christina-mode/config.ts";
+import type { ChristinaWorkerEventPayload } from "../../mpep/christina-mode/protocol.ts";
 import { ChristinaRosterStore } from "../../mpep/christina-mode/roster-store.ts";
 import { ChristinaRoster } from "../../mpep/christina-mode/roster.ts";
 import type { ChristinaRpcClient } from "../../mpep/christina-mode/rpc-client.ts";
@@ -282,12 +283,12 @@ function fixture(t: TestContext) {
 	const mainSessionFile = path.join(root, "main.jsonl");
 	const store = ChristinaRosterStore.open("release-safety", root, { cwd: root, mainSessionFile });
 	const managers: ChristinaWorkerManager[] = [];
-	const notices: string[] = [];
+	const notices: ChristinaWorkerEventPayload[] = [];
 	const config: ChristinaConfig = { christinaPrompt: "", remindPrompt: "", filePath: "", remindIntervalPercent: 0, stallTimeoutSeconds: 0 };
 	const make = (id: string) => {
 		const manager = new ChristinaWorkerManager(
 			"main", "release-safety", root, root, config, undefined, "off", false, false,
-			{ onWakeup: message => notices.push(message), onStateChange() {} },
+			{ onWakeup: event => notices.push(event), onStateChange() {} },
 			undefined, undefined, [], undefined, undefined, mainSessionFile, id,
 		);
 		managers.push(manager);
@@ -556,12 +557,24 @@ test("uncertain shutdown counts toward capacity but is not a healthy peer, and a
 		manage: (_ctx, action, id) => roster.manage(action, id),
 	});
 	const list = await tools.get("christina_worker")!.execute("call", { action: "list" }, undefined, undefined, {});
-	assert.match(list.content[0]!.text, /w1: shutdown uncertain.*counts toward the limit.*christina_control\(\{ action: "restart", workerId: "w1"/);
+	const listJson = JSON.parse(list.content[0]!.text) as {
+		data: { workers: Array<{ workerId: string; shutdownUncertain?: boolean; guidance?: string; nextAction?: unknown }> };
+	};
+	assert.equal(listJson.data.workers[0]?.workerId, "w1");
+	assert.equal(listJson.data.workers[0]?.shutdownUncertain, true);
+	assert.match(listJson.data.workers[0]?.guidance ?? "", /counts toward the limit/);
+	assert.deepEqual(listJson.data.workers[0]?.nextAction, {
+		tool: "christina_control", args: { action: "restart", workerId: "w1" },
+	});
 	for (let i = 0; i < 4; i++) await roster.manage("create");
 	await assert.rejects(roster.manage("create"), /process limit \(6\)/);
 
 	f.mark(worker, "crash-now");
-	await eventually(() => !worker.hasLiveProcess() && f.notices.some(notice => notice.includes("exited unexpectedly (code 7)")));
+	await eventually(() => !worker.hasLiveProcess() && f.notices.some(event =>
+		event.eventType === "worker_crashed" &&
+		event.exitCode === 7 &&
+		event.untrustedError.text.includes("exited unexpectedly (code 7)"),
+	));
 	assert.match(worker.getSnapshot().lastError ?? "", /exited unexpectedly \(code 7\)/);
 	assert.equal(new ChristinaLifecycleLock(file(worker, WORKER_LEASE_DIR)).activePid(), process.pid);
 	assert.equal((await roster.manage("list")).aliveCount, 5);
@@ -601,9 +614,15 @@ test("an idle or cold-start worker with an archive fence reports manual recovery
 	for (const workerId of [idleId, coldId]) {
 		const summary = await tools.get("christina_status")!.execute("call", { workerId, view: "summary" }, undefined, undefined, {});
 		const text = summary.content[0]!.text;
-		assert.match(text, /Archive recovery is blocked\. Preserve the archive for recovery/);
-		assert.match(text, /action: "reset".*only if the user explicitly authorizes discarding worker history/);
-		assert.doesNotMatch(text, /action: "restart"/);
+		const parsed = JSON.parse(text) as {
+			data: { guidance?: string; nextAction?: unknown };
+		};
+		assert.match(parsed.data.guidance ?? "", /Archive recovery is blocked\. Preserve the archive for recovery/);
+		assert.match(parsed.data.guidance ?? "", /only if the user explicitly authorizes discarding worker history/);
+		assert.deepEqual(parsed.data.nextAction, {
+			tool: "christina_control", args: { action: "reset", workerId },
+		});
+		assert.doesNotMatch(text, /"restart"/);
 	}
 });
 

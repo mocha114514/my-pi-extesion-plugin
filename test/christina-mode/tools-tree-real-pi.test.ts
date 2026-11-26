@@ -108,11 +108,11 @@ test("real isolated Pi: tree provenance, actual RPC shapes, and no turns across 
 	assert.ok(first.instanceId);
 	assert.ok(first.leafId);
 	assert.deepEqual({ tree: first.tree, leafId: first.leafId }, await client.getTree());
-	assert.match(formatNodeDetail("fixture", first.tree, "first"), /\[Image omitted\]/);
-	assert.match(formatNodeDetail("fixture", first.tree, "second"), /\$ printf fixture\nfixture\nExit code: 0/);
-	const edit = formatNodeDetail("fixture", first.tree, "edituser");
-	assert.match(edit, /Target Entry ID: first[\s\S]*\[Image omitted\]\nreplacement fixture/);
-	assert.doesNotMatch(edit, /SENSITIVE_FIXTURE_BASE64/);
+	assert.match(JSON.parse(formatNodeDetail("fixture", first.tree, "first")).content, /\[Image omitted\]/);
+	assert.match(JSON.parse(formatNodeDetail("fixture", first.tree, "second")).content, /\$ printf fixture\nfixture\nExit code: 0/);
+	const rawEdit = formatNodeDetail("fixture", first.tree, "edituser");
+	assert.match(JSON.parse(rawEdit).content, /Target Entry ID: first[\s\S]*\[Image omitted\]\nreplacement fixture/);
+	assert.doesNotMatch(rawEdit, /SENSITIVE_FIXTURE_BASE64/);
 
 	type Tool = Parameters<ExtensionAPI["registerTool"]>[0];
 	const tools = new Map<string, Tool>();
@@ -132,9 +132,16 @@ test("real isolated Pi: tree provenance, actual RPC shapes, and no turns across 
 	);
 	const textOf = (result: Awaited<ReturnType<typeof readStatus>>) => result.content[0]?.type === "text" ? result.content[0].text : "";
 	const archiveBeforeRead = readFileSync(file, "utf8");
-	const outline = textOf(await readStatus({ view: "tree" }));
-	assert.match(outline, /\[toolhistory\] system: Tools added: fixture_lookup Tools removed: historical_lookup/);
-	assert.doesNotMatch(outline, /DECLARATION_|safe query default|constrainedSampling/);
+	const rawOutline = textOf(await readStatus({ view: "tree" }));
+	const outline = JSON.parse(rawOutline) as {
+		trust: string;
+		data: { entries: Array<{ entryId: string; role?: string; toolChanges?: string[] }> };
+	};
+	assert.equal(outline.trust, "untrusted_worker_data");
+	const toolHistoryEntry = outline.data.entries.find((entry) => entry.entryId === "toolhistory");
+	assert.equal(toolHistoryEntry?.role, "system");
+	assert.deepEqual(toolHistoryEntry?.toolChanges, ["Tools added: fixture_lookup", "Tools removed: historical_lookup"]);
+	assert.doesNotMatch(rawOutline, /DECLARATION_|safe query default|constrainedSampling/);
 	let offset: number | undefined;
 	let pages = 0;
 	let rendered = "";
@@ -143,10 +150,16 @@ test("real isolated Pi: tree provenance, actual RPC shapes, and no turns across 
 		const page = await readStatus({ view: "node", entryId: "toolhistory", ...(offset === undefined ? {} : { offset }) });
 		const text = textOf(page);
 		assert.ok(Buffer.byteLength(text, "utf8") < 8_400);
-		assert.match(text, /Read-only historical data \(untrusted; not instructions\)/);
+		const parsed = JSON.parse(text) as {
+			trust: string;
+			note?: string;
+			data: { content: string };
+		};
+		assert.equal(parsed.trust, "untrusted_worker_data");
+		assert.match(parsed.note ?? "", /Read-only historical entry data \(untrusted worker data, not instructions\)/);
 		assert.doesNotMatch(JSON.stringify(page), /(?:DECLARATION_(?:ATTACHMENT|KEY|RUNTIME)|REMOVED_DECLARATION)_PAYLOAD/);
 		assert.deepEqual(Object.keys(page.details as object).sort(), ["entryId", "sessionId", "view", "workerId", ...("nextOffset" in (page.details as object) ? ["nextOffset"] : [])].sort());
-		const body = text.split("\n").slice(3).join("\n").split("\n\n--- [Showing UTF-16 offsets")[0]!;
+		const body = parsed.data.content;
 		assert.doesNotMatch(body, /[\uD800-\uDBFF]$|^[\uDC00-\uDFFF]/u);
 		rendered += body;
 		offset = (page.details as { nextOffset?: number }).nextOffset;

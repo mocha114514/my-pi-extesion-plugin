@@ -1,56 +1,31 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { execFileSync } from "node:child_process";
-import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { getPiInvocation, setChristinaPiEntryForTest } from "../../mpep/christina-mode/rpc-client.ts";
 import { isCurrentBranchUnsafeLegacy, readSessionLeaf } from "../../mpep/christina-mode/foreground-session-state.ts";
 import { saveChristinaPreferences } from "../../mpep/christina-mode/preferences.ts";
+import {
+	attachWorkerId,
+	CHRISTINA_PROTOCOL_SOURCE,
+	CHRISTINA_PROTOCOL_VERSION,
+	untrustedText,
+	type ChristinaWakeupBatchEnvelope,
+} from "../../mpep/christina-mode/protocol.ts";
 import { ReloadWatch } from "../../mpep/christina-mode/reload-watch.ts";
 import type { ChristinaUnreadEvent } from "../../mpep/christina-mode/unread-events.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { AgentSession, InteractiveMode, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-function hasBaseline(revision: string): boolean {
-	try {
-		const root = new URL("../../", import.meta.url);
-		execFileSync("git", ["cat-file", "-e", `${revision}:mpep/christina-mode/index.ts`], {
-			cwd: fileURLToPath(root), stdio: "ignore", windowsHide: true,
-		});
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-// Load the actual predecessor modules alongside the current ones, with their
-// original working-copy paths for shared imports and import.meta.url.
-async function loadPredecessor(): Promise<(api: ExtensionAPI) => void> {
-	const root = new URL("../../", import.meta.url);
-	const christina = new URL("mpep/christina-mode/", root).href;
-	const revision = "5477dec";
-	const query = `?revision=${revision}`;
-	const entry = `${christina}index.ts${query}`;
-	const hooks = registerHooks({
-		resolve(specifier, context, next) {
-			if (specifier === entry) return { url: entry, shortCircuit: true };
-			if (context.parentURL?.endsWith(query) && specifier.startsWith(".")) {
-				const target = new URL(specifier, context.parentURL).href;
-				if (target.startsWith(christina)) return { url: `${target}${query}`, shortCircuit: true };
-			}
-			return next(specifier, context);
-		},
-		load(url, context, next) {
-			if (!url.startsWith(christina) || !url.endsWith(query)) return next(url, context);
-			const path = url.slice(root.href.length, -query.length);
-			const source = execFileSync("git", ["show", `${revision}:${path}`], { cwd: fileURLToPath(root) });
-			return { format: "module-typescript", source, shortCircuit: true };
-		},
-	});
-	try { return (await import(entry)).default; } finally { hooks.deregister(); }
+function parseWakeupBatch(raw: string): ChristinaWakeupBatchEnvelope {
+	const parsed = JSON.parse(raw) as ChristinaWakeupBatchEnvelope;
+	assert.equal(parsed.protocol, CHRISTINA_PROTOCOL_VERSION);
+	assert.equal(parsed.source, CHRISTINA_PROTOCOL_SOURCE);
+	assert.equal(parsed.kind, "wakeup_batch");
+	assert.ok(Array.isArray(parsed.events));
+	return parsed;
 }
 
 test("a missing launcher script resolves the installed Pi CLI directly, not a shell PID", () => {
@@ -195,15 +170,31 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 			const summary = async (workerId: string) => (await call("christina_status", { workerId, view: "summary" })).content[0].text;
 			const identity = async (id: string) => {
 				const text = await summary(id);
-				const session = /Session ID: ([^\n]+)/.exec(text)?.[1];
-				const pid = /Model: test\/pid-(\d+)/.exec(text)?.[1];
+				const parsed = JSON.parse(text) as {
+					protocol: string;
+					kind: string;
+					ok: boolean;
+					data?: { snapshot?: { sessionId?: string; model?: string | null } };
+				};
+				assert.equal(parsed.protocol, CHRISTINA_PROTOCOL_VERSION);
+				assert.equal(parsed.kind, "tool_result");
+				assert.equal(parsed.ok, true);
+				const session = parsed.data?.snapshot?.sessionId;
+				const pid = /^test\/pid-(\d+)$/.exec(parsed.data?.snapshot?.model ?? "")?.[1];
 				assert.ok(session && pid, text);
 				return { session, pid };
 			};
 			const unread = async (workerId: string): Promise<ChristinaUnreadEvent[]> => {
 				const { content } = await call("christina_status", { workerId, view: "unread" });
-				return content[0].text.split("\n").filter(line => line.startsWith("{"))
-					.map(line => ({ ...JSON.parse(line), workerId }));
+				const parsed = JSON.parse(content[0].text) as {
+					data: { events: Array<{ id: string; createdAt: number; event?: unknown; chunk?: string }> };
+				};
+				return parsed.data.events.map((row) => ({
+					id: row.id,
+					workerId,
+					createdAt: row.createdAt,
+					message: row.event !== undefined ? JSON.stringify(row.event) : (row.chunk ?? ""),
+				}));
 			};
 			return {
 				call, manage, summary, close, identity, start, emit, enableFromPanel, unread, pressShortcut, usePanel,
@@ -212,56 +203,6 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 			};
 		};
 
-		if (hasBaseline("5477dec")) {
-			const legacyInstall = await loadPredecessor();
-			for (const handoff of ["live", "parked"]) {
-				let legacyHost = await open("startup", true, false, { install: legacyInstall });
-				assert.equal((await legacyHost.manage("list")).details.aliveCount, 1);
-				assert.equal((await legacyHost.manage("create")).details.workerId, "w2");
-				const oldIdentity = await legacyHost.identity("w1");
-				const predecessor = getSharedLifecycle().fleet!;
-				const originalWorker = predecessor.roster.getWorker("w1");
-				assert.equal(typeof predecessor.restore, "undefined");
-				assert.equal(typeof predecessor.roster.restoreDegraded, "undefined");
-				assert.equal(typeof originalWorker.rebindRuntime, "undefined");
-				await legacyHost.close("reload");
-				const buffered = {
-					w1: `[Christina w2] ${handoff}-buffered-from-w1\nsecond line`,
-					w2: `${handoff}-buffered-from-w2`,
-				};
-				// Deliver through both old wakeup callbacks while detached, without
-				// relying on the timing of the subprocess stdout and shutdown hooks.
-				for (const [id, message] of Object.entries(buffered)) {
-					Reflect.get(predecessor.roster.getWorker(id), "hooks").onWakeup(message);
-				}
-				if (handoff === "parked") {
-					legacyHost = await open("reload", true, true, { install: legacyInstall });
-					const parked = getSharedLifecycle().lateReload;
-					assert.ok(parked && !getSharedLifecycle().fleet);
-					assert.deepEqual(parked.notices, Object.entries(buffered).map(([id, message]) => `[Christina ${id}] ${message}`));
-					await legacyHost.close("reload");
-				}
-				let current = await open("reload", true);
-				if (handoff === "live") {
-					assert.equal(getSharedLifecycle().fleet, predecessor);
-					assert.equal(predecessor.roster.getWorker("w1"), originalWorker);
-					assert.deepEqual(await current.identity("w1"), oldIdentity, "5477dec reload must not restart the live worker");
-				} else {
-					assert.equal((await current.identity("w1")).session, oldIdentity.session);
-				}
-				const unread = async (id: string) => (await current.unread(id)).filter(event => event.message.includes(`${handoff}-buffered`));
-				const [w1, w2] = await Promise.all([unread("w1"), unread("w2")]);
-				assert.deepEqual(w1.map(({ workerId, message }) => [workerId, message]), [["w1", buffered.w1]]);
-				assert.deepEqual(w2.map(({ workerId, message }) => [workerId, message]), [["w2", buffered.w2]]);
-				await current.close("reload");
-				current = await open("reload", true);
-				for (let n = 0; n < 50 && !notices.some(notice => notice.includes(buffered.w2)); n++) await delay(30);
-				for (const message of Object.values(buffered)) assert.equal(notices.filter(notice => notice.includes(message)).length, 1);
-				assert.deepEqual(await unread("w1"), w1, "modern replay must not import the buffer again");
-				assert.deepEqual(await unread("w2"), w2);
-				await current.close("quit");
-			}
-		}
 		let host = await open("startup");
 		const first = await host.identity("w1");
 		const independent = { mode: "print", independent: true, expectInactive: true } as const;
@@ -272,7 +213,15 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 		const second = await host.identity("w2");
 		assert.notEqual(first.pid, second.pid);
 		const reports = ["w1", "w2"];
-		const receivedReport = (id: string) => notices.some(notice => notice.includes(`[Christina ${id}]`) && notice.includes(`report-${id}`));
+		const receivedReport = (id: string) => notices.some((raw) => {
+			const batch = parseWakeupBatch(raw);
+			return batch.events.some((event) =>
+				"workerId" in event &&
+				event.workerId === id &&
+				event.eventType === "worker_finished" &&
+				Boolean(event.untrustedPreview?.text.includes(`report-${id}`)),
+			);
+		});
 		await Promise.all(reports.map(workerId => host.call("christina_send", { workerId, message: `report-${workerId}` })));
 		for (let n = 0; n < 100 && !reports.every(receivedReport); n++) await delay(30);
 		assert.ok(reports.every(receivedReport), notices.join("\n"));
@@ -302,7 +251,14 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 		await reloaded.start();
 		host = reloaded;
 		for (let n = 0; n < 50 && !notices.some(notice => notice.includes("during-reload")); n++) await delay(30);
-		assert.ok(notices.some(notice => notice.includes("[Christina w2]") && notice.includes("during-reload")));
+		assert.ok(notices.some((raw) => {
+			const batch = parseWakeupBatch(raw);
+			return batch.events.some((event) =>
+				"workerId" in event &&
+				event.workerId === "w2" &&
+				JSON.stringify(event).includes("during-reload"),
+			);
+		}));
 		assert.match(await host.summary("w1"), /released/i);
 		assert.deepEqual(await host.identity("w2"), second, "hot reload retained the original live process");
 		const hotEvents = (await host.unread("w2")).filter(event => event.message.includes("during-reload"));
@@ -359,7 +315,14 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 
 		// An unavailable tool or a failed activation on reload is not a final exit.
 		const shuttingDown = getSharedLifecycle().fleet!;
-		shuttingDown.hold(["parked-pre-bind-notice"]);
+		const parkedNotice = attachWorkerId("w1", {
+			eventType: "worker_finished",
+			elapsedSeconds: 1,
+			hasTextOutput: true,
+			summary: "parked-pre-bind-notice",
+			untrustedPreview: untrustedText("parked-pre-bind-notice"),
+		});
+		shuttingDown.hold([parkedNotice]);
 		let confirmStop!: () => void;
 		const stopGate = new Promise<void>(resolve => { confirmStop = resolve; });
 		const waitForRelease = shuttingDown.waitForRelease.bind(shuttingDown);
@@ -375,7 +338,7 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 			assert.ok(parked);
 			assert.equal(getSharedLifecycle().fleet, undefined, "failed pre-bind must park the retained roster");
 			assert.deepEqual(parked.ids, ["w1", "w2"]);
-			assert.deepEqual(parked.notices, ["parked-pre-bind-notice"]);
+			assert.deepEqual(parked.notices, [parkedNotice]);
 
 			await host.close("reload");
 			host = await open("reload", true, false, {
@@ -401,7 +364,7 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 			try {
 				host = await open("reload", true, false, { expectInactive: true, expectWarning: /test uncommitted restoration/ });
 				assert.deepEqual(getSharedLifecycle().lateReload?.ids, ["w1", "w2"]);
-				assert.deepEqual(getSharedLifecycle().lateReload?.notices, ["parked-pre-bind-notice"]);
+				assert.deepEqual(getSharedLifecycle().lateReload?.notices, [parkedNotice]);
 				assert.ok(!notices.some(notice => notice.includes("parked-pre-bind-notice")));
 			} finally { interrupted.mock.restore(); }
 

@@ -6,6 +6,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { RpcUIResponder } from "../rpc-client.ts";
+import type { ChristinaWorkerEventPayload } from "../protocol.ts";
 import type { DeleteApprovalRequest } from "../../shared/delete-approval.ts";
 import type { NavigationResult } from "./navigation.ts";
 
@@ -129,10 +130,10 @@ export interface OwnerLock {
 }
 
 export interface ChristinaWorkerHooks {
-	onWakeup(message: string): void;
+	onWakeup(event: ChristinaWorkerEventPayload): void;
 	onStateChange(): void;
 	/** Record one terminal run synchronously. The returned callback notifies only; it must not record again. */
-	onRunCompletion?(message: string): (() => void) | void;
+	onRunCompletion?(event: ChristinaWorkerEventPayload): (() => void) | void;
 }
 
 export function canonicalizeFsPath(targetPath: string): string {

@@ -12,6 +12,11 @@
 
 import { pageHistoryText } from "./history-text-page.ts";
 import { formatHistoricalToolDeclaration } from "./history-tool-declarations.ts";
+import {
+	jsonEscapedContentBytes,
+	serializeChristinaJson,
+	type ChristinaToolHint,
+} from "./protocol.ts";
 
 export interface TreeEntryLike {
 	type?: unknown;
@@ -202,12 +207,11 @@ function summarizeToolCalls(content: unknown): string[] {
 	return names;
 }
 
-function summarizeToolCounts(names: string[]): string {
-	if (names.length === 0) return "";
+function summarizeToolCountItems(names: string[]): string[] {
+	if (names.length === 0) return [];
 	const counts = new Map<string, number>();
 	for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
-	const items = [...counts.entries()].map(([name, count]) => (count > 1 ? `${name}×${count}` : name));
-	return `tools: ${items.join(", ")}`;
+	return [...counts.entries()].map(([name, count]) => (count > 1 ? `${name}×${count}` : name));
 }
 
 /** Format tool calls for detailed node/turn inspection (`fullArgs` preserves full JSON for node view). */
@@ -294,35 +298,141 @@ function collapseTree(nodes: TreeNodeLike[], leafId: string | null, includeTools
 	return rootTarget;
 }
 
-function summarizeEntryLine(node: TreeNodeLike, leafId: string | null): string {
+export interface TreeOutlineEntry {
+	entryId: string;
+	parentId: string | null;
+	branchDepth: number;
+	type: string;
+	role?: string;
+	isLeaf?: boolean;
+	label?: string;
+	tools?: string[];
+	toolName?: string;
+	isError?: boolean;
+	stopReason?: string;
+	tokensBefore?: number;
+	customType?: string;
+	targetId?: string;
+	effect?: "omit" | "replace";
+	toolChanges?: string[];
+	command?: string;
+	preview: string;
+}
+
+export interface TreeIndexData {
+	leafId: string | null;
+	beforeRoot: boolean;
+	totalEntries: number;
+	offset: number;
+	limit: number;
+	includeTools: boolean;
+	entries: TreeOutlineEntry[];
+	leafEntry?: TreeOutlineEntry;
+	pagination: {
+		hasMore: boolean;
+		nextOffset?: number;
+		nextAction?: ChristinaToolHint;
+	};
+}
+
+export interface NodePageData {
+	found: boolean;
+	entryId: string;
+	parentId?: string | null;
+	type?: string;
+	role?: string;
+	timestamp?: string;
+	label?: string;
+	content?: string;
+	page?: {
+		offset: number;
+		end: number;
+		totalLength: number;
+		truncated: boolean;
+		nextOffset?: number;
+		nextAction?: ChristinaToolHint;
+	};
+	message?: string;
+	nextAction?: ChristinaToolHint;
+}
+
+export interface LatestTurnToolCall {
+	name: string;
+	arguments?: string;
+}
+
+export interface LatestTurnMessage {
+	role: string;
+	toolCalls?: LatestTurnToolCall[];
+	toolName?: string;
+	isError?: boolean;
+	errorMessage?: string;
+	content: string;
+	truncated?: boolean;
+	omittedChars?: number;
+}
+
+export interface LatestTurnsData {
+	totalMessages: number;
+	visibleMessages: number;
+	limit: number;
+	omittedEarlierChars: number;
+	messages: LatestTurnMessage[];
+	nextActions?: ChristinaToolHint[];
+}
+
+function summarizeEntryObject(
+	node: TreeNodeLike,
+	leafId: string | null,
+	branchDepth: number,
+): TreeOutlineEntry {
 	const entry = node.entry ?? {};
-	const id = typeof entry.id === "string" ? entry.id : "?";
-	// Preserve the full label on the entry, but keep a multiline label on one outline row.
-	const label = node.label ? ` [label: ${singleLine(node.label)}]` : "";
-	const leafMark = id === leafId ? "  <-- current" : "";
+	const entryId = typeof entry.id === "string" ? entry.id : "?";
+	const parentId = typeof entry.parentId === "string" ? entry.parentId : null;
+	const isLeaf = leafId !== null && entryId === leafId;
+	const label = node.label ? singleLine(node.label) : undefined;
 	const entryType = typeof entry.type === "string" ? entry.type : "entry";
+	const base = {
+		entryId,
+		parentId,
+		branchDepth,
+		type: entryType,
+		...(isLeaf ? { isLeaf: true } : {}),
+		...(label !== undefined ? { label } : {}),
+	};
 
 	if (entryType === "compaction") {
-		const tokens = typeof entry.tokensBefore === "number" ? ` (${entry.tokensBefore} tokens)` : "";
-		const preview = singleLine(String(entry.summary ?? ""));
-		return `[${id}] compaction${tokens}${label}: ${preview || "(compacted)"}${leafMark}`;
+		const tokensBefore = typeof entry.tokensBefore === "number" ? entry.tokensBefore : undefined;
+		const preview = singleLine(String(entry.summary ?? "")) || "(compacted)";
+		return {
+			...base,
+			...(tokensBefore !== undefined ? { tokensBefore } : {}),
+			preview,
+		};
 	}
 	if (entryType === "branch_summary") {
-		const preview = singleLine(String(entry.summary ?? ""));
-		return `[${id}] branch_summary${label}: ${preview || "(branch summary)"}${leafMark}`;
+		const preview = singleLine(String(entry.summary ?? "")) || "(branch summary)";
+		return { ...base, preview };
 	}
 	if (entryType === "context_edit") {
-		const target = typeof entry.targetId === "string" ? entry.targetId : "?";
-		const action = entry.replacement === null ? "omit from context" : "replace context content";
-		return `[${id}] context_edit${label}: ${action} for [${target}]${leafMark}`;
+		const targetId = typeof entry.targetId === "string" ? entry.targetId : "?";
+		const effect = entry.replacement === null ? "omit" : "replace";
+		return {
+			...base,
+			targetId,
+			effect,
+			preview: effect === "omit"
+				? `omit entry ${targetId} from context`
+				: `replace context content for entry ${targetId}`,
+		};
 	}
 	if (entryType === "custom_message") {
 		const customType = typeof entry.customType === "string" ? entry.customType : "custom";
-		const preview = outlineContent(entry.content);
-		return `[${id}] custom(${customType})${label}: ${preview || "(empty)"}${leafMark}`;
+		const preview = outlineContent(entry.content) || "(empty)";
+		return { ...base, customType, preview };
 	}
 	if (entryType !== "message") {
-		return `[${id}] ${entryType}${label}${leafMark}`;
+		return { ...base, preview: entryType };
 	}
 
 	const msg = (entry.message ?? {}) as Record<string, unknown>;
@@ -330,38 +440,152 @@ function summarizeEntryLine(node: TreeNodeLike, leafId: string | null): string {
 
 	if (role === "system") {
 		const preview = outlineContent(msg.content, systemSections(msg));
-		// Keep declaration names discoverable even if the instruction preview
-		// already filled its budget. Declarations themselves belong in node view.
-		const names = singleLineParts(systemToolDetails(msg));
-		return `[${id}] system${label}: ${[preview, names].filter(Boolean).join(" ") || "(empty)"}${leafMark}`;
+		const toolChanges = [...systemToolDetails(msg)];
+		return {
+			...base,
+			role,
+			...(toolChanges.length > 0 ? { toolChanges } : {}),
+			preview: preview || (toolChanges.length > 0 ? singleLineParts(toolChanges) : "(empty)"),
+		};
 	}
 	if (role === "user") {
-		const preview = outlineContent(msg.content);
-		return `[${id}] user${label}: ${preview || "(empty)"}${leafMark}`;
+		return { ...base, role, preview: outlineContent(msg.content) || "(empty)" };
 	}
 	if (role === "assistant") {
-		const tools = summarizeToolCounts(summarizeToolCalls(msg.content));
+		const tools = summarizeToolCountItems(summarizeToolCalls(msg.content));
 		const stopReason = typeof msg.stopReason === "string" && msg.stopReason !== "stop" && msg.stopReason !== "toolUse"
-			? ` [${msg.stopReason}]`
-			: "";
+			? msg.stopReason
+			: undefined;
 		const errorText = typeof msg.errorMessage === "string" ? msg.errorMessage : "";
-		const preview = errorText ? singleLine(errorText) : outlineContent(msg.content);
-		const tag = tools ? ` (${tools})` : "";
-		return `[${id}] assistant${tag}${stopReason}${label}: ${preview || "(no text)"}${leafMark}`;
+		const preview = (errorText ? singleLine(errorText) : outlineContent(msg.content)) || "(no text)";
+		return {
+			...base,
+			role,
+			...(tools.length > 0 ? { tools } : {}),
+			...(stopReason !== undefined ? { stopReason } : {}),
+			preview,
+		};
 	}
 	if (role === "toolResult") {
 		const toolName = typeof msg.toolName === "string" ? msg.toolName : "tool";
-		const err = msg.isError ? " ERROR" : "";
-		const preview = outlineContent(msg.content);
-		return `[${id}] toolResult(${toolName}${err})${label}: ${preview || "(empty)"}${leafMark}`;
+		const isError = msg.isError === true;
+		return {
+			...base,
+			role,
+			toolName,
+			...(isError ? { isError: true } : {}),
+			preview: outlineContent(msg.content) || "(empty)",
+		};
 	}
 	if (role === "bashExecution") {
-		const cmd = singleLine(readBashField(msg, "command"), 60);
-		return `[${id}] bash${label}: $ ${cmd}${leafMark}`;
+		const command = singleLine(readBashField(msg, "command"), 60);
+		return {
+			...base,
+			role,
+			command,
+			preview: `$ ${command}`,
+		};
 	}
 
-	const preview = outlineContent(msg.content);
-	return `[${id}] ${role}${label}: ${preview || "(empty)"}${leafMark}`;
+	return { ...base, role, preview: outlineContent(msg.content) || "(empty)" };
+}
+
+export function buildTreeIndexData(
+	workerId: string,
+	tree: unknown[],
+	leafId: string | null,
+	includeTools = false,
+	offset = 0,
+	limit = 200,
+): TreeIndexData {
+	const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+	const start = Math.max(0, Math.floor(offset));
+	const beforeRoot = leafId === null;
+
+	if (!Array.isArray(tree) || tree.length === 0) {
+		return {
+			leafId,
+			beforeRoot,
+			totalEntries: 0,
+			offset: 0,
+			limit: safeLimit,
+			includeTools,
+			entries: [],
+			pagination: { hasMore: false },
+		};
+	}
+	const collapsed = collapseTree(tree as TreeNodeLike[], leafId, includeTools);
+	if (collapsed.length === 0) {
+		return {
+			leafId,
+			beforeRoot,
+			totalEntries: 0,
+			offset: 0,
+			limit: safeLimit,
+			includeTools,
+			entries: [],
+			pagination: { hasMore: false },
+		};
+	}
+
+	const entries: TreeOutlineEntry[] = [];
+	let count = 0;
+	let leafEntry: TreeOutlineEntry | undefined;
+
+	// Track branch depth iteratively (incrementing only on real forks).
+	const renderStack: Array<{ item: CollapsedNode; branchDepth: number }> = [];
+	const initialDepth = collapsed.length > 1 ? 1 : 0;
+	for (let i = collapsed.length - 1; i >= 0; i--) {
+		renderStack.push({ item: collapsed[i]!, branchDepth: initialDepth });
+	}
+
+	while (renderStack.length > 0) {
+		const frame = renderStack.pop()!;
+		const inPage = count >= start && count < start + safeLimit;
+		const isLeaf = leafId !== null && frame.item.node.entry?.id === leafId;
+		if (inPage || isLeaf) {
+			const item = summarizeEntryObject(frame.item.node, leafId, frame.branchDepth);
+			if (inPage) entries.push(item);
+			else leafEntry = item;
+		}
+		count++;
+		const childCount = frame.item.children.length;
+		const nextDepth = childCount > 1 ? frame.branchDepth + 1 : frame.branchDepth;
+		for (let i = childCount - 1; i >= 0; i--) {
+			renderStack.push({ item: frame.item.children[i]!, branchDepth: nextDepth });
+		}
+	}
+
+	const safeOffset = Math.min(start, count);
+	const nextOffset = safeOffset + entries.length;
+	const hasMore = nextOffset < count;
+
+	return {
+		leafId,
+		beforeRoot,
+		totalEntries: count,
+		offset: safeOffset,
+		limit: safeLimit,
+		includeTools,
+		entries,
+		...(leafEntry ? { leafEntry } : {}),
+		pagination: hasMore
+			? {
+				hasMore: true,
+				nextOffset,
+				nextAction: {
+					tool: "christina_status",
+					args: {
+						workerId,
+						view: "tree",
+						includeTools,
+						offset: nextOffset,
+						limit: safeLimit,
+					},
+				},
+			}
+			: { hasMore: false },
+	};
 }
 
 export function formatTreeIndex(
@@ -372,82 +596,7 @@ export function formatTreeIndex(
 	offset = 0,
 	limit = 200,
 ): string {
-	// A null leaf can coexist with recorded branches; it is not an empty-tree signal.
-	const beforeRoot = leafId === null ? ["Current leaf: null (before-root; no active entry)"] : [];
-	if (!Array.isArray(tree) || tree.length === 0) {
-		return ["Worker session tree is empty (no messages recorded yet).", ...beforeRoot].join("\n");
-	}
-	const collapsed = collapseTree(tree as TreeNodeLike[], leafId, includeTools);
-	if (collapsed.length === 0) {
-		return ["Worker session tree has no visible conversation nodes yet.", ...beforeRoot].join("\n");
-	}
-
-	const lines: string[] = [];
-	const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
-	const start = Math.max(0, Math.floor(offset));
-	let count = 0;
-	let leafLine: string | undefined;
-	// Keep linear chains flush at the current indent; only indent when a parent
-	// actually forks into multiple sibling branches. Iterative stack avoids recursion limits.
-	const renderStack: Array<{
-		item: CollapsedNode;
-		prefix: string;
-		isLast: boolean;
-		isBranchChild: boolean;
-	}> = [];
-	const rootsBranch = collapsed.length > 1;
-	for (let i = collapsed.length - 1; i >= 0; i--) {
-		renderStack.push({
-			item: collapsed[i]!,
-			prefix: "",
-			isLast: i === collapsed.length - 1,
-			isBranchChild: rootsBranch,
-		});
-	}
-
-	while (renderStack.length > 0) {
-		const frame = renderStack.pop()!;
-		const connector = frame.isBranchChild ? (frame.isLast ? "└─ " : "├─ ") : "";
-		const inPage = count >= start && count < start + safeLimit;
-		const isLeaf = leafId !== null && frame.item.node.entry?.id === leafId;
-		if (inPage || isLeaf) {
-			const line = `${frame.prefix}${connector}${summarizeEntryLine(frame.item.node, leafId)}`;
-			if (inPage) lines.push(line);
-			else leafLine = line;
-		}
-		count++;
-		const childPrefix = frame.isBranchChild
-			? `${frame.prefix}${frame.isLast ? "   " : "│  "}`
-			: frame.prefix;
-		const childCount = frame.item.children.length;
-		const childrenBranch = childCount > 1;
-		for (let i = childCount - 1; i >= 0; i--) {
-			renderStack.push({
-				item: frame.item.children[i]!,
-				prefix: childPrefix,
-				isLast: i === childCount - 1,
-				isBranchChild: childrenBranch,
-			});
-		}
-	}
-
-	const safeOffset = Math.min(start, count);
-	if (safeOffset === 0 && count <= safeLimit) {
-		return [`Worker session tree (${count} entries):`, ...beforeRoot, ...lines].join("\n");
-	}
-
-	const nextOffset = safeOffset + lines.length;
-	const header =
-		`Worker session tree (${count} entries; showing ${lines.length ? safeOffset + 1 : safeOffset}..${nextOffset}` +
-		`${leafId ? `, current leaf: ${leafId}` : ""}):`;
-	const footer = nextOffset < count
-		? `--- [More tree entries available: call christina_status({ workerId: ${JSON.stringify(workerId)}, view: "tree", includeTools: ${includeTools}, offset: ${nextOffset}, limit: ${safeLimit} })]`
-		: "--- [End of session tree]";
-
-	const includeLeafHint = leafLine
-		? [`Current leaf node: ${leafLine.trim()}`]
-		: [];
-	return [header, ...beforeRoot, ...includeLeafHint, ...lines, footer].join("\n");
+	return serializeChristinaJson(buildTreeIndexData(workerId, tree, leafId, includeTools, offset, limit));
 }
 
 function findNode(nodes: TreeNodeLike[], targetId: string): TreeNodeLike | undefined {
@@ -584,53 +733,142 @@ function formatMessageBody(msg: Record<string, unknown>): string {
 	return formatMessageContent(msg.content) || "(empty)";
 }
 
-export function formatNodePage(workerId: string, tree: unknown[], entryId: string, requestedOffset = 0, maxBytes = 8_000): {
+export function buildNodePageData(
+	workerId: string,
+	tree: unknown[],
+	entryId: string,
+	requestedOffset = 0,
+	maxBytes = 7_400,
+): NodePageData {
+	const trimmedId = entryId.trim();
+	const node = Array.isArray(tree) ? findNode(tree as TreeNodeLike[], trimmedId) : undefined;
+	if (!node) {
+		return {
+			found: false,
+			entryId: trimmedId,
+			message: `Entry ${JSON.stringify(trimmedId)} not found in worker session tree.`,
+			nextAction: { tool: "christina_status", args: { workerId, view: "tree" } },
+		};
+	}
+
+	const entry = node.entry ?? {};
+	const msg = entry.type === "message" ? (entry.message as Record<string, unknown> | undefined) : undefined;
+	const fullText = renderEntryBody(node);
+	const budget = Math.max(500, Math.min(20_000, Math.floor(maxBytes)));
+	const { offset, end, nextOffset, text } = pageHistoryText(
+		fullText,
+		requestedOffset,
+		budget,
+		jsonEscapedContentBytes,
+	);
+	const truncated = offset > 0 || nextOffset !== undefined;
+
+	return {
+		found: true,
+		entryId: typeof entry.id === "string" ? entry.id : trimmedId,
+		parentId: typeof entry.parentId === "string" ? entry.parentId : null,
+		type: typeof entry.type === "string" ? entry.type : "unknown",
+		...(typeof msg?.role === "string" ? { role: msg.role } : {}),
+		...(typeof entry.timestamp === "string" ? { timestamp: entry.timestamp } : {}),
+		...(node.label ? { label: node.label } : {}),
+		content: text,
+		page: {
+			offset,
+			end,
+			totalLength: fullText.length,
+			truncated,
+			...(nextOffset !== undefined
+				? {
+					nextOffset,
+					nextAction: {
+						tool: "christina_status",
+						args: { workerId, view: "node", entryId: trimmedId, offset: nextOffset },
+					},
+				}
+				: {}),
+		},
+	};
+}
+
+export function formatNodePage(
+	workerId: string,
+	tree: unknown[],
+	entryId: string,
+	requestedOffset = 0,
+	maxBytes = 7_400,
+): {
+	data: NodePageData;
 	text: string;
 	nextOffset?: number;
 } {
-	const node = Array.isArray(tree) ? findNode(tree as TreeNodeLike[], entryId.trim()) : undefined;
-	if (!node) {
-		return { text: `Entry ${JSON.stringify(entryId)} not found in worker session tree. Call christina_status({ workerId: ${JSON.stringify(workerId)}, view: "tree" }) to list valid entry IDs.` };
-	}
-
-	const fullText = renderEntryBody(node);
-	const { offset, end, nextOffset, text } = pageHistoryText(fullText, requestedOffset, Math.max(500, Math.min(20_000, Math.floor(maxBytes))));
-	if (offset === 0 && nextOffset === undefined) return { text };
-	const hint = nextOffset === undefined ? "; end of entry]" :
-		`; call christina_status({ workerId: ${JSON.stringify(workerId)}, view: "node", entryId: ${JSON.stringify(entryId)}, offset: ${nextOffset} }) for more]`;
-	return { text: `${text}\n\n--- [Showing UTF-16 offsets ${offset}..${end} of ${fullText.length}${hint}`, nextOffset };
+	const data = buildNodePageData(workerId, tree, entryId, requestedOffset, maxBytes);
+	return {
+		data,
+		text: serializeChristinaJson(data),
+		...(data.page?.nextOffset !== undefined ? { nextOffset: data.page.nextOffset } : {}),
+	};
 }
 
-export function formatNodeDetail(workerId: string, tree: unknown[], entryId: string, offset = 0, maxBytes = 8_000): string {
+export function formatNodeDetail(workerId: string, tree: unknown[], entryId: string, offset = 0, maxBytes = 7_400): string {
 	return formatNodePage(workerId, tree, entryId, offset, maxBytes).text;
 }
 
-function formatMessageForLatest(msg: Record<string, unknown>): string {
+function extractStructuredToolCalls(content: unknown): LatestTurnToolCall[] {
+	if (!Array.isArray(content)) return [];
+	const calls: LatestTurnToolCall[] = [];
+	for (const block of content) {
+		if (!block || typeof block !== "object") continue;
+		const rec = block as Record<string, unknown>;
+		if (rec.type !== "toolCall" || typeof rec.name !== "string") continue;
+		let argsPreview: string | undefined;
+		if (rec.arguments !== undefined) {
+			try {
+				argsPreview = singleLine(JSON.stringify(rec.arguments, redactAttachmentFields), 220);
+			} catch {
+				argsPreview = "[unserializable arguments]";
+			}
+		}
+		calls.push({
+			name: rec.name,
+			...(argsPreview !== undefined ? { arguments: argsPreview } : {}),
+		});
+	}
+	return calls;
+}
+
+function buildLatestMessage(msg: Record<string, unknown>): LatestTurnMessage {
 	const role = typeof msg.role === "string" ? msg.role : "unknown";
 	if (role === "user") {
-		return `[USER]\n${formatMessageContent(msg.content) || "(empty)"}`;
+		return { role: "user", content: formatMessageContent(msg.content) || "(empty)" };
 	}
 	if (role === "assistant") {
-		const parts: string[] = [];
-		const toolLines = formatDetailedToolCalls(msg.content);
-		if (toolLines.length > 0) parts.push(...toolLines);
+		const toolCalls = extractStructuredToolCalls(msg.content);
 		const content = formatMessageContent(msg.content);
-		if (content) parts.push(content);
-		if (typeof msg.errorMessage === "string" && msg.errorMessage) {
-			parts.push(`[ERROR: ${msg.errorMessage}]`);
-		}
-		return `[WORKER]\n${parts.join("\n") || "(no output)"}`;
+		const errorMessage = typeof msg.errorMessage === "string" && msg.errorMessage ? msg.errorMessage : undefined;
+		return {
+			role: "worker",
+			...(toolCalls.length > 0 ? { toolCalls } : {}),
+			...(errorMessage !== undefined ? { errorMessage } : {}),
+			content: content || (toolCalls.length === 0 && !errorMessage ? "(no output)" : ""),
+		};
 	}
 	if (role === "toolResult") {
 		const toolName = typeof msg.toolName === "string" ? msg.toolName : "tool";
 		const output = formatMessageContent(msg.content);
-		const clipped = output.length > 1200 ? `${output.slice(0, 1200)}\n... (${output.length - 1200} chars omitted)` : output;
-		return `[TOOL RESULT: ${toolName}${msg.isError ? " ERROR" : ""}]\n${clipped || "(empty)"}`;
+		const truncated = output.length > 1_200;
+		const omittedChars = truncated ? output.length - 1_200 : undefined;
+		return {
+			role: "toolResult",
+			toolName,
+			...(msg.isError === true ? { isError: true } : {}),
+			content: (truncated ? output.slice(0, 1_200) : output) || "(empty)",
+			...(truncated ? { truncated: true, omittedChars } : {}),
+		};
 	}
 	if (role === "compactionSummary") {
-		return `[COMPACTION SUMMARY]\n${String(msg.summary ?? "")}`;
+		return { role: "compactionSummary", content: String(msg.summary ?? "") };
 	}
-	return `[${role.toUpperCase()}]\n${formatMessageBody(msg)}`;
+	return { role, content: formatMessageBody(msg) };
 }
 
 function isVisibleInLatest(msg: Record<string, unknown>): boolean {
@@ -641,16 +879,43 @@ function isVisibleInLatest(msg: Record<string, unknown>): boolean {
 	return true;
 }
 
-export function formatLatestTurns(workerId: string, messages: unknown[], limit = 2, maxChars = 12_000): string {
-	if (!Array.isArray(messages) || messages.length === 0) {
-		return "Worker has no conversation messages yet.";
+function estimateMessageChars(msg: LatestTurnMessage): number {
+	let len = msg.content.length + (msg.errorMessage?.length ?? 0);
+	if (msg.toolCalls) {
+		for (const call of msg.toolCalls) {
+			len += call.name.length + (call.arguments?.length ?? 0);
+		}
 	}
+	return len;
+}
+
+export function buildLatestTurnsData(
+	workerId: string,
+	messages: unknown[],
+	limit = 2,
+	maxChars = 12_000,
+): LatestTurnsData {
 	const safeLimit = Math.max(1, Math.min(20, Math.floor(limit)));
+	if (!Array.isArray(messages) || messages.length === 0) {
+		return {
+			totalMessages: 0,
+			visibleMessages: 0,
+			limit: safeLimit,
+			omittedEarlierChars: 0,
+			messages: [],
+		};
+	}
 	const visibleMessages = messages.filter(
 		(m): m is Record<string, unknown> => Boolean(m && typeof m === "object" && isVisibleInLatest(m as Record<string, unknown>)),
 	);
 	if (visibleMessages.length === 0) {
-		return "Worker has no visible conversation turns yet.";
+		return {
+			totalMessages: messages.length,
+			visibleMessages: 0,
+			limit: safeLimit,
+			omittedEarlierChars: 0,
+			messages: [],
+		};
 	}
 
 	// Split backward by user messages so each "turn" spans one user prompt and all its tool/assistant follow-ups.
@@ -662,13 +927,60 @@ export function formatLatestTurns(workerId: string, messages: unknown[], limit =
 		? turnStarts[turnStarts.length - safeLimit]!
 		: 0;
 
-	const slice = visibleMessages.slice(startIdx);
-	const formatted = slice
-		.map(formatMessageForLatest)
-		.join("\n\n");
+	const structured = visibleMessages.slice(startIdx).map(buildLatestMessage);
 
-	if (formatted.length <= maxChars) return formatted;
-	const tail = formatted.slice(formatted.length - maxChars);
-	const workerArg = `workerId: ${JSON.stringify(workerId)}`;
-	return `... (${formatted.length - maxChars} earlier chars omitted; see christina_status({ ${workerArg}, view: "tree" }), then christina_status({ ${workerArg}, view: "node", entryId: "<entry ID>" }) for full history) ...\n\n${tail}`;
+	// Keep the newest messages within maxChars; clip the oldest surviving message if needed.
+	let totalChars = 0;
+	for (const item of structured) totalChars += estimateMessageChars(item);
+
+	let omittedEarlierChars = 0;
+	let kept = structured;
+	if (totalChars > maxChars) {
+		let used = 0;
+		const tail: LatestTurnMessage[] = [];
+		for (let i = structured.length - 1; i >= 0; i--) {
+			const item = structured[i]!;
+			const itemLen = estimateMessageChars(item);
+			if (tail.length === 0 && itemLen > maxChars) {
+				const keepLen = Math.max(0, maxChars);
+				const clippedCount = item.content.length > keepLen ? item.content.length - keepLen : 0;
+				const clippedContent = clippedCount > 0 ? item.content.slice(item.content.length - keepLen) : item.content;
+				omittedEarlierChars += clippedCount;
+				tail.unshift({
+					...item,
+					content: clippedContent,
+					truncated: true,
+					omittedChars: (item.omittedChars ?? 0) + clippedCount,
+				});
+				used = maxChars;
+				continue;
+			}
+			if (used + itemLen <= maxChars) {
+				tail.unshift(item);
+				used += itemLen;
+			} else {
+				omittedEarlierChars += itemLen;
+			}
+		}
+		kept = tail;
+	}
+
+	return {
+		totalMessages: messages.length,
+		visibleMessages: visibleMessages.length,
+		limit: safeLimit,
+		omittedEarlierChars,
+		messages: kept,
+		...(omittedEarlierChars > 0
+			? {
+				nextActions: [
+					{ tool: "christina_status", args: { workerId, view: "tree" } },
+				],
+			}
+			: {}),
+	};
+}
+
+export function formatLatestTurns(workerId: string, messages: unknown[], limit = 2, maxChars = 12_000): string {
+	return serializeChristinaJson(buildLatestTurnsData(workerId, messages, limit, maxChars));
 }

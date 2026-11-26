@@ -5,6 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
+import {
+	attachWorkerId,
+	type ChristinaNoticeEvent,
+	type ChristinaWorkerEventPayload,
+} from "../../mpep/christina-mode/protocol.ts";
 import { ChristinaRpcClient, type RpcEvent, type RpcUIResponder } from "../../mpep/christina-mode/rpc-client.ts";
 import { FleetSession } from "../../mpep/christina-mode/fleet-session.ts";
 import { ChristinaUnreadEvents } from "../../mpep/christina-mode/unread-events.ts";
@@ -17,10 +22,13 @@ import { encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
 
 function managed(t: TestContext, hooks?: ChristinaWorkerHooks) {
 	const dir = mkdtempSync(join(tmpdir(), "christina-manager-mutation-"));
-	const notices: string[] = [];
+	const isolateAgentDir = hooks === undefined;
+	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	if (isolateAgentDir) process.env.PI_CODING_AGENT_DIR = join(dir, "agent");
+	const notices: ChristinaWorkerEventPayload[] = [];
 	const worker = new ChristinaWorkerManager("manager-mutation", "manager-mutation", dir, dir, {
 		remindIntervalPercent: 0, stallTimeoutSeconds: 0, christinaPrompt: "", remindPrompt: "", filePath: "",
-	}, undefined, "off", undefined, true, hooks ?? { onWakeup: message => notices.push(message), onStateChange() {} });
+	}, undefined, "off", undefined, true, hooks ?? { onWakeup: event => notices.push(event), onStateChange() {} });
 	const state = worker as unknown as {
 		client: ChristinaRpcClient;
 		activity: WorkerActivity;
@@ -63,6 +71,10 @@ function managed(t: TestContext, hooks?: ChristinaWorkerHooks) {
 		for (const detach of state.detachListeners) detach();
 		wire.handleClose(null);
 		state.dirLock.releaseOwnership();
+		if (isolateAgentDir) {
+			if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+		}
 		rmSync(dir, { recursive: true, force: true });
 	});
 	return { worker, state, notices, requests, inject, reply, disconnect: () => wire.handleClose(null) };
@@ -333,7 +345,8 @@ test("settlement recovers once an exhausted confirmation observes an idle heartb
 	await tick();
 	assert.equal(f.state.status, "idle");
 	assert.equal(f.notices.length, 1);
-	assert.match(f.notices[0]!, /worker finished/i);
+	assert.equal(f.notices[0]?.eventType, "worker_finished");
+	assert.match(f.notices[0]!.summary, /worker finished/i);
 });
 
 function endRun(f: ReturnType<typeof managed>, text: string) {
@@ -346,7 +359,7 @@ test("each terminal run is recorded once even when a follow-up outruns the idle 
 	const root = mkdtempSync(join(tmpdir(), "christina-fleet-settle-"));
 	const previous = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = join(root, "agent");
-	const notified: string[] = [];
+	const notified: ChristinaNoticeEvent[] = [];
 	let f!: ReturnType<typeof managed>;
 	const fleet = FleetSession.open("settle", false, root, { cwd: root }, {
 		make(_id, hooks) {
@@ -356,7 +369,7 @@ test("each terminal run is recorded once even when a follow-up outruns the idle 
 			t.mock.method(f.worker, "hasLiveProcess", () => true);
 			return f.worker;
 		},
-		changed() {}, wake: message => notified.push(message),
+		changed() {}, wake: event => notified.push(event),
 	});
 	t.after(() => {
 		fleet.retire(); fleet.store.close();
@@ -392,7 +405,7 @@ test("each terminal run is recorded once even when a follow-up outruns the idle 
 	f.reply(1, {});
 	await tick();
 	f.inject({ type: "agent_settled" });
-	assert.deepEqual(notified, recorded.map(message => `[Christina w1] ${message}`));
+	assert.deepEqual(notified, recorded.map(message => JSON.parse(message)));
 	assert.deepEqual(saved(), recorded, "late delivery must not record the same run again");
 	assert.equal(f.worker.getSnapshot().status, "idle");
 	assert.equal(f.worker.getSnapshot().finalOutput, "second result");
@@ -430,7 +443,10 @@ test("a navigation receipt re-arms settlement of a target hook run already ended
 	await tick();
 	assert.equal(f.worker.getSnapshot().status, "idle");
 	assert.equal(f.worker.getSnapshot().finalOutput, "target branch result");
-	assert.equal(f.notices.filter(message => message.includes("target branch result")).length, 1);
+	assert.equal(
+		f.notices.filter(event => event.eventType === "worker_finished" && event.untrustedPreview?.text.includes("target branch result")).length,
+		1,
+	);
 });
 
 test("a slash identity read crossed by new run activity re-reads on the same writer", async t => {
@@ -614,7 +630,8 @@ test("a late rejected prompt emits one recovery notice without resending", async
 	f.reply(0, undefined, "duplicate rejection");
 	assert.equal(f.requests.length, 1);
 	assert.equal(f.notices.length, 1);
-	assert.match(f.notices[0]!, /late prompt rejection.*synthetic rejection/);
+	assert.equal(f.notices[0]?.eventType, "worker_late_prompt_rejection");
+	assert.equal(f.notices[0]?.untrustedError.text, "synthetic rejection");
 });
 
 test("restart cancellation before commit skips work; after commit it reports the actual result", async t => {

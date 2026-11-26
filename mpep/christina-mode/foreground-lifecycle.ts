@@ -3,6 +3,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerSigintCleanup } from "../shared/sigint.ts";
 import { FleetSession } from "./fleet-session.ts";
 import { buildWorkerSessionKey } from "./paths.ts";
+import type { ChristinaNoticeEvent } from "./protocol.ts";
 import { ReloadWatch } from "./reload-watch.ts";
 import { cleanupPreservedEphemeralWorkerDir, recordEphemeralRosterCleanupOnExit } from "./worker/disposal.ts";
 import type { ChristinaWorkerManager } from "./worker/manager.ts";
@@ -52,14 +53,13 @@ export interface ForegroundOwner {
 export interface ParkedFleet {
 	key: string;
 	ids?: string[];
-	notices: string[];
+	notices: ChristinaNoticeEvent[];
 	stopped: Promise<void>;
 	// The predecessor did not record the manager. For its record only, the
 	// storage key is the best available identity.
 	sessionManager?: ForegroundOwner["sessionManager"];
 	sessionId?: string;
 	activation?: ForegroundOwner["activation"];
-	legacyNoticeCount?: number;
 	noticeBatchId?: string;
 }
 
@@ -343,10 +343,6 @@ export function clearParkedFleets(): void {
 	state.otherParkedFleets.clear();
 }
 
-export function pendingLegacyNoticeCount(parked: ParkedFleet): number {
-	return parked.legacyNoticeCount ?? (parked.sessionId === undefined ? parked.notices.length : 0);
-}
-
 export function pendingFleetHandoff(key: string, owner: ForegroundOwner): ParkedFleet | undefined {
 	return departingHandoffs(owner, new Set([key]))[0];
 }
@@ -532,7 +528,6 @@ export function parkFleet(fleet: FleetSession, owner: ForegroundOwner): Promise<
 	if (state.lateReload) state.otherParkedFleets.add(state.lateReload);
 	state.lateReload = {
 		key: fleet.key, ids, notices, stopped,
-		legacyNoticeCount: previous ? pendingLegacyNoticeCount(previous) : 0,
 		noticeBatchId: previous?.noticeBatchId,
 		sessionManager: owner.sessionManager, sessionId: owner.sessionId,
 		activation: !activation?.key || activation.key === fleet.key ? activation : undefined,

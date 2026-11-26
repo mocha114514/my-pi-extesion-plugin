@@ -17,6 +17,7 @@ import {
 	type RpcUIResponder,
 } from "../../mpep/christina-mode/rpc-client.ts";
 import type { ChristinaProcessContainment } from "../../mpep/christina-mode/process-containment.ts";
+import type { ChristinaWorkerEventPayload } from "../../mpep/christina-mode/protocol.ts";
 import { foregroundPiArgs, inspectPiRuntime } from "../../mpep/christina-mode/worker/pi-runtime.ts";
 import { WorkerApprovalBroker } from "../../mpep/christina-mode/worker/approvals.ts";
 import { requestGuardedRelease } from "../../mpep/christina-mode/worker/manager-release.ts";
@@ -71,13 +72,13 @@ async function managed(t: TestContext) {
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = dir;
-	const wakeups: string[] = [];
+	const wakeups: ChristinaWorkerEventPayload[] = [];
 	let worker: InstanceType<typeof ChristinaWorkerManager>;
 	try {
 		worker = new ChristinaWorkerManager("main", "main", dir, dir, {
 			remindIntervalPercent: 0, stallTimeoutSeconds: 0, christinaPrompt: "", remindPrompt: "", filePath: "",
 		}, undefined, "off", undefined, true, {
-			onWakeup: (message) => wakeups.push(message),
+			onWakeup: (event) => wakeups.push(event),
 			onStateChange() {},
 		});
 	} finally {
@@ -438,8 +439,9 @@ test("the manager wakes once when an unconfirmed prompt is later rejected", asyn
 	inject(failure, failure);
 	assert.equal(client.hasOutstandingRemoteCommands(), false);
 	assert.equal(wakeups.length, 1);
-	assert.match(wakeups[0]!, /late prompt rejection.*preflight rejected/);
-	assert.doesNotMatch(wakeups[0]!, /private prompt/);
+	assert.equal(wakeups[0]?.eventType, "worker_late_prompt_rejection");
+	assert.equal(wakeups[0]?.untrustedError.text, "preflight rejected");
+	assert.doesNotMatch(JSON.stringify(wakeups[0]), /private prompt/);
 });
 
 test("a stale settlement probe cannot override a newer run or approval", async (t) => {
@@ -551,9 +553,11 @@ test("a correlated late navigation receipt retains the actual draft and wakes th
 	const snapshot = worker.getSnapshot();
 	assert.equal(snapshot.navigation, undefined);
 	assert.deepEqual(snapshot.lateNavigation?.result, result);
-	assert.match(wakeups.join("\n"), /late navigation receipt.*navigated/);
 	assert.equal(wakeups.length, 1);
-	assert.ok(!wakeups[0]!.includes(result.editorText!));
+	assert.equal(wakeups[0]?.eventType, "worker_late_navigation_receipt");
+	assert.equal(wakeups[0]?.outcome, "navigated");
+	assert.match(wakeups[0]!.summary, /late navigation receipt.*navigated/i);
+	assert.ok(!JSON.stringify(wakeups[0]).includes(result.editorText!));
 });
 
 test("extension errors deduplicate only per execution and full origin", async (t) => {

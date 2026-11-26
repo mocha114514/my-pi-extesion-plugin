@@ -13,6 +13,7 @@ import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ChristinaConfig } from "../config.ts";
 import { workerDir } from "../paths.ts";
+import { untrustedText } from "../protocol.ts";
 import { ChristinaRosterStore } from "../roster-store.ts";
 import { ChristinaRpcClient, type RpcUIResponder } from "../rpc-client.ts";
 import {
@@ -105,15 +106,15 @@ export class ChristinaWorkerManager {
 		onPromptError: (event, message) => this.prompt.onError?.(event, message),
 		promptDispatch: () => this.prompt.inflight,
 		stallTimeoutSeconds: () => this.config.stallTimeoutSeconds,
+		workerId: () => this.workerId,
 		statusCall: view => this.statusCall(view),
 		restartCall: () => this.controlCall("restart"),
-		recordRunCompletion: message => {
-			// Older consumers combine recording and notification in onWakeup. Never
-			// call that path for a terminal event already recorded by the split hook.
-			if (this.hooks.onRunCompletion) return this.hooks.onRunCompletion(message);
-			return () => this.hooks.onWakeup(message);
+		recordRunCompletion: event => {
+			// Record once via the split hook when available so notification never duplicates persistence.
+			if (this.hooks.onRunCompletion) return this.hooks.onRunCompletion(event);
+			return () => this.hooks.onWakeup(event);
 		},
-		hooks: { onStateChange: () => this.hooks.onStateChange(), onWakeup: message => this.hooks.onWakeup(message) },
+		hooks: { onStateChange: () => this.hooks.onStateChange(), onWakeup: event => this.hooks.onWakeup(event) },
 	});
 	private get status(): WorkerStatus { return this.activity.status; }
 	private set status(value: WorkerStatus) { this.activity.status = value; }
@@ -297,7 +298,15 @@ export class ChristinaWorkerManager {
 			const msg = sanitizeControlText(error instanceof Error ? error.message : String(error), 220);
 			this.meta.lastError = msg;
 			if (this.status === "starting") this.activity.setStatus("error");
-			this.hooks.onWakeup(`[Christina worker startup failed] ${msg}`);
+			this.hooks.onWakeup({
+				eventType: "worker_startup_failed",
+				summary: "Worker startup failed.",
+				untrustedError: untrustedText(msg),
+				nextActions: [
+					{ tool: "christina_status", args: { workerId: this.workerId } },
+					{ tool: "christina_control", args: { action: "restart", workerId: this.workerId } },
+				],
+			});
 		}
 	}
 
@@ -346,7 +355,10 @@ export class ChristinaWorkerManager {
 		if (this.disposed || expectedGen !== this.generation) return false;
 		if (releaseIdentityUnresolved(this.dir)) {
 			if (throwOnFailure) throw new Error(`${RELEASE_IDENTITY_UNRESOLVED} ${this.recoveryGuidance()}`);
-			this.hooks.onWakeup(RELEASE_IDENTITY_UNRESOLVED);
+			this.hooks.onWakeup({
+				eventType: "worker_release_identity_unresolved",
+				summary: RELEASE_IDENTITY_UNRESOLVED,
+			});
 			return false;
 		}
 		const stopped = await this.cleanupClient(false);
@@ -355,7 +367,10 @@ export class ChristinaWorkerManager {
 			this.meta.lastError = msg;
 			this.activity.setStatus("error");
 			if (throwOnFailure) throw new Error(msg);
-			this.hooks.onWakeup(`[Christina worker shutdown conflict] ${msg}`);
+			this.hooks.onWakeup({
+				eventType: "worker_shutdown_conflict",
+				summary: msg,
+			});
 			return false;
 		}
 		if (this.disposed || expectedGen !== this.generation) return false;
@@ -369,7 +384,11 @@ export class ChristinaWorkerManager {
 			this.meta.lastError = msg;
 			this.activity.setStatus("error");
 			if (throwOnFailure) throw new Error(msg);
-			this.hooks.onWakeup(`[Christina worker ownership conflict] ${msg}`);
+			this.hooks.onWakeup({
+				eventType: "worker_ownership_conflict",
+				...(lock.holderPid !== undefined ? { holderPid: lock.holderPid } : {}),
+				summary: msg,
+			});
 			return false;
 		}
 		if (!lock.continuousOwnership) {
@@ -383,7 +402,10 @@ export class ChristinaWorkerManager {
 			this.meta.lastError = msg;
 			this.activity.setStatus("error");
 			if (throwOnFailure) throw new Error(msg);
-			this.hooks.onWakeup(`[Christina worker identity conflict] ${msg}`);
+			this.hooks.onWakeup({
+				eventType: "worker_identity_conflict",
+				summary: msg,
+			});
 			return false;
 		}
 
@@ -399,10 +421,12 @@ export class ChristinaWorkerManager {
 			this.meta.lastError = msg;
 			this.activity.setStatus("error");
 			if (throwOnFailure) throw new Error(msg);
-			this.hooks.onWakeup(
-				`[Christina worker recovery blocked] ${msg} ` +
-				`Inspect ${this.dir} to salvage history or run ${this.controlCall("reset")} to explicitly start fresh.`,
-			);
+			this.hooks.onWakeup({
+				eventType: "worker_recovery_blocked",
+				workerDir: this.dir,
+				summary: `${msg} Inspect the worker directory to salvage history or explicitly reset to start fresh.`,
+				nextActions: [{ tool: "christina_control", args: { action: "reset", workerId: this.workerId } }],
+			});
 			return false;
 		}
 		this.resumedSession = Boolean(sessionLookup.file);
@@ -417,7 +441,12 @@ export class ChristinaWorkerManager {
 				this.meta = verified;
 			}
 			const aligned = sessionLookup.file ? ensureSessionMatchesCwd(this.dir, file, this.cwd, this.meta) : { file, cwdMatches: true };
-			if (sessionLookup.warning) this.hooks.onWakeup(`[Christina worker transcript recovery] ${sessionLookup.warning}`);
+			if (sessionLookup.warning) {
+				this.hooks.onWakeup({
+					eventType: "worker_transcript_recovery",
+					summary: sessionLookup.warning,
+				});
+			}
 			launch = await planWorkerLaunch({
 				cwd: this.cwd, dir: this.dir, launchCwd: this.launchCwd, config: this.config,
 				creationDefaults: this.creationDefaults(), meta: this.meta, existingFile: aligned.file, sessionMatchesCwd: aligned.cwdMatches,
@@ -432,7 +461,11 @@ export class ChristinaWorkerManager {
 			this.meta.lastError = `Failed to prepare the worker launch: ${msg}`;
 			this.activity.setStatus("error");
 			if (throwOnFailure) throw new Error(this.meta.lastError, { cause: error });
-			this.hooks.onWakeup(`[Christina worker launch preparation failed] ${this.meta.lastError}`);
+			this.hooks.onWakeup({
+				eventType: "worker_launch_preparation_failed",
+				summary: "Failed to prepare worker launch.",
+				untrustedError: untrustedText(msg),
+			});
 			return false;
 		}
 		const { args, env, model, thinking } = launch;
@@ -500,10 +533,15 @@ export class ChristinaWorkerManager {
 			if (throwOnFailure) {
 				throw new Error(msg);
 			}
-			this.hooks.onWakeup(
-				`[Christina worker startup failed] The background worker failed to start: ${msg}. ` +
-				`Inspect via ${this.statusCall()} or retry via ${this.controlCall("restart")}.`,
-			);
+			this.hooks.onWakeup({
+				eventType: "worker_startup_failed",
+				summary: "Background worker failed to start. Inspect status or retry via restart.",
+				untrustedError: untrustedText(msg),
+				nextActions: [
+					{ tool: "christina_status", args: { workerId: this.workerId } },
+					{ tool: "christina_control", args: { action: "restart", workerId: this.workerId } },
+				],
+			});
 			return false;
 		}
 	}
@@ -527,7 +565,11 @@ export class ChristinaWorkerManager {
 				this.externalSessionWarnedFor = key;
 				const detail = sanitizeControlText(state.sessionFile, 220);
 				this.meta.lastError = `Worker reported an unverified session path (${detail}); restart will return to the last verified christina session.`;
-				this.hooks.onWakeup(`[Christina worker session drift] ${this.meta.lastError}`);
+				this.hooks.onWakeup({
+					eventType: "worker_session_drift",
+					summary: "Worker reported an unverified session path; restart will return to the last verified christina session.",
+					untrustedPath: untrustedText(detail),
+				});
 			}
 			return false;
 		}
@@ -619,11 +661,14 @@ export class ChristinaWorkerManager {
 		if (this.idleRelease) this.idleRelease.disturbed = true;
 		this.activity.touchHeartbeat();
 		this.activity.setStatus("waiting_approval");
-		this.hooks.onWakeup(
-			`[Christina worker awaits deletion approval (${captured.requestId})] ` +
-			`Call ${this.approvalListCall()} to inspect the command, path, and triggered rules, ` +
-			`explain it clearly to the user, and wait for explicit authorization before approving or denying.`,
-		);
+		this.hooks.onWakeup({
+			eventType: "worker_awaiting_deletion_approval",
+			requestId: captured.requestId,
+			summary:
+				"Worker awaits deletion approval. Inspect the command, path, and triggered rules, " +
+				"explain them clearly to the user, and wait for explicit authorization before approving or denying.",
+			nextActions: [{ tool: "christina_approval", args: { action: "list", workerId: this.workerId } }],
+		});
 		return true;
 	}
 
@@ -641,7 +686,8 @@ export class ChristinaWorkerManager {
 		const rawStderr = client.stderrText().trim();
 		if (rawStderr) this.lastStderr = rawStderr;
 		const summaryStderr = rawStderr ? `: ${sanitizeControlText(rawStderr, 180)}` : "";
-		const msg = client.hasExited()
+		const processExited = client.hasExited();
+		const msg = processExited
 			? `Worker process exited unexpectedly (code ${code})${summaryStderr}`
 			: `Worker RPC disconnected while the process may still be alive${summaryStderr}`;
 		this.meta.lastError = msg;
@@ -649,10 +695,17 @@ export class ChristinaWorkerManager {
 		this.activity.setStatus("crashed");
 		// During initial handshake, spawnProcess() reports the unified startup failure.
 		if (this.startingClient === client) return;
-		this.hooks.onWakeup(
-			`[Christina worker crashed] ${msg}\n` +
-			`Inform the user clearly (use ${this.statusCall()} for full diagnostics) and call ${this.controlCall("restart")} when ready to resume its saved session.`,
-		);
+		this.hooks.onWakeup({
+			eventType: "worker_crashed",
+			exitCode: code,
+			processExited,
+			summary: "Worker process exited or disconnected unexpectedly. Inform the user clearly and restart when ready to resume its saved session.",
+			untrustedError: untrustedText(msg),
+			nextActions: [
+				{ tool: "christina_status", args: { workerId: this.workerId } },
+				{ tool: "christina_control", args: { action: "restart", workerId: this.workerId } },
+			],
+		});
 	}
 
 	private cancelPendingApprovals(toolCallId?: string): void {
@@ -1013,7 +1066,12 @@ export class ChristinaWorkerManager {
 				isCurrent: () => !this.disposed && this.client === client && this.generation === queuedGen,
 				lateRejection: error => {
 					const detail = sanitizeControlText(error instanceof Error ? error.message : String(error), 220);
-					this.hooks.onWakeup(`[Christina worker late prompt rejection] The worker rejected the unconfirmed prompt: ${detail}. Inspect ${this.statusCall()} before deciding what to do next.`);
+					this.hooks.onWakeup({
+						eventType: "worker_late_prompt_rejection",
+						summary: "Worker rejected an unconfirmed prompt. Inspect status before deciding what to do next.",
+						untrustedError: untrustedText(detail),
+						nextActions: [{ tool: "christina_status", args: { workerId: this.workerId } }],
+					});
 				},
 				refreshSession: () => this.activity.refreshSlashIdentity(client),
 			});
@@ -1128,10 +1186,12 @@ export class ChristinaWorkerManager {
 					receipt: { receivedAt: Date.now(), result },
 				};
 				this.hooks.onStateChange();
-				this.hooks.onWakeup(
-					`[Christina worker late navigation receipt] Outcome: ${result.outcome}. ` +
-					`Call ${this.statusCall()} for the result and any returned draft before deciding what to do next.`,
-				);
+				this.hooks.onWakeup({
+					eventType: "worker_late_navigation_receipt",
+					outcome: result.outcome,
+					summary: `Late navigation receipt received (outcome: ${result.outcome}). Inspect status for the result and any returned draft before deciding what to do next.`,
+					nextActions: [{ tool: "christina_status", args: { workerId: this.workerId } }],
+				});
 			}
 			if (refreshBranch) await this.refreshStateFromRpc(client, { includeStats: true, requireIdle: true });
 		} finally {

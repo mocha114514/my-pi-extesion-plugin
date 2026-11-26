@@ -5,6 +5,12 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { FleetSession } from "../../mpep/christina-mode/fleet-session.ts";
+import {
+	CHRISTINA_PROTOCOL_SOURCE,
+	CHRISTINA_PROTOCOL_VERSION,
+	type ChristinaToolErrorEnvelope,
+	type ChristinaToolSuccessEnvelope,
+} from "../../mpep/christina-mode/protocol.ts";
 import { ChristinaRoster } from "../../mpep/christina-mode/roster.ts";
 import { ChristinaRosterStore } from "../../mpep/christina-mode/roster-store.ts";
 import type { ChristinaRosterRow } from "../../mpep/christina-mode/roster-types.ts";
@@ -113,7 +119,45 @@ function fixture(options: {
 }
 
 function textOf(result: Awaited<ReturnType<RegisteredTool["execute"]>>) {
-	return result.content.map((part) => part.type === "text" ? part.text : "").join("\n");
+	assert.equal(result.content.length, 1, "Plan A tool results must emit exactly one text content block");
+	const first = result.content[0];
+	assert.equal(first?.type, "text");
+	return first.text;
+}
+
+function parseSuccess<TData = Record<string, any>>(
+	result: Awaited<ReturnType<RegisteredTool["execute"]>>,
+): ChristinaToolSuccessEnvelope<TData> {
+	const raw = textOf(result);
+	const parsed = JSON.parse(raw) as ChristinaToolSuccessEnvelope<TData>;
+	assert.equal(parsed.protocol, CHRISTINA_PROTOCOL_VERSION);
+	assert.equal(parsed.source, CHRISTINA_PROTOCOL_SOURCE);
+	assert.equal(parsed.kind, "tool_result");
+	assert.equal(parsed.ok, true);
+	return parsed;
+}
+
+async function expectToolError(
+	promise: Promise<unknown>,
+	expected: { tool?: string; workerId?: string; code?: string; message: RegExp },
+): Promise<ChristinaToolErrorEnvelope> {
+	let caught: unknown;
+	try {
+		await promise;
+	} catch (error) {
+		caught = error;
+	}
+	assert.ok(caught instanceof Error, `Expected promise to reject with Error, got ${String(caught)}`);
+	const parsed = JSON.parse(caught.message) as ChristinaToolErrorEnvelope;
+	assert.equal(parsed.protocol, CHRISTINA_PROTOCOL_VERSION);
+	assert.equal(parsed.source, CHRISTINA_PROTOCOL_SOURCE);
+	assert.equal(parsed.kind, "tool_error");
+	assert.equal(parsed.ok, false);
+	if (expected.tool !== undefined) assert.equal(parsed.tool, expected.tool);
+	if (expected.workerId !== undefined) assert.equal(parsed.workerId, expected.workerId);
+	if (expected.code !== undefined) assert.equal(parsed.error.code, expected.code);
+	assert.match(parsed.error.message, expected.message);
+	return parsed;
 }
 
 test("registers five tools and retains old/new Pi exposure behavior", () => {
@@ -172,17 +216,39 @@ test("lists compact roster status and forwards create/release/wake with the righ
 		aliveCount: 1,
 		limit: 3,
 	});
-	assert.match(textOf(list), /Live workers: 1\/3.*\nw1: live \(status: running\)\nw2: released\nw3: crashed/);
+	const listJson = parseSuccess(list);
+	assert.equal(listJson.tool, "christina_worker");
+	assert.equal(listJson.action, "list");
+	assert.equal(listJson.trust, "plugin_data");
+	assert.equal(listJson.data.aliveCount, 1);
+	assert.equal(listJson.data.limit, 3);
+	assert.deepEqual(listJson.data.workers, [
+		{ workerId: "w1", state: "live", status: "running" },
+		{ workerId: "w2", state: "released" },
+		{ workerId: "w3", state: "crashed", status: "crashed" },
+	]);
 	assert.doesNotMatch(textOf(list), /private/);
 
 	const created = await execute("christina_worker", { action: "create" });
 	assert.equal((created.details as { workerId: string }).workerId, "w4");
-	assert.match(textOf(created), /^Worker w4\nAction: create\nRoster state: live/);
+	const createdJson = parseSuccess(created);
+	assert.equal(createdJson.workerId, "w4");
+	assert.equal(createdJson.action, "create");
+	assert.equal(createdJson.data.worker.state, "live");
+
 	const released = await execute("christina_worker", { action: "release", workerId: " w1 " }, signal);
-	assert.match(textOf(released), /^Worker w1\nAction: release\nRoster state: released/);
-	assert.match(textOf(released), /saved session is archived.*action: "wake", workerId: "w1"/);
+	const releasedJson = parseSuccess(released);
+	assert.equal(releasedJson.workerId, "w1");
+	assert.equal(releasedJson.action, "release");
+	assert.equal(releasedJson.data.worker.state, "released");
+	assert.match(releasedJson.data.guidance, /saved session is archived/);
+	assert.deepEqual(releasedJson.data.nextAction, { tool: "christina_worker", args: { action: "wake", workerId: "w1" } });
+
 	const woken = await execute("christina_worker", { action: "wake", workerId: "w2" });
-	assert.match(textOf(woken), /^Worker w2\nAction: wake\nRoster state: live/);
+	const wokenJson = parseSuccess(woken);
+	assert.equal(wokenJson.workerId, "w2");
+	assert.equal(wokenJson.action, "wake");
+	assert.equal(wokenJson.data.worker.state, "live");
 	assert.deepEqual(calls, [["list", undefined, undefined], ["create", undefined, undefined], ["release", "w1", signal], ["wake", "w2", undefined]]);
 });
 
@@ -203,23 +269,37 @@ test("uses roster status and delegates restart and reset to capacity-checked rec
 	});
 	const archived = await execute("christina_status", { workerId: "w1" });
 	assert.deepEqual(archived.details, { workerId: "w1", view: "summary", state: "released" });
-	assert.match(textOf(archived), /Worker w1\nRoster state: released/);
-	assert.match(textOf(archived), /No live process.*action: "wake", workerId: "w1"/);
-	assert.doesNotMatch(textOf(archived), /process alive|private/);
+	const archivedJson = parseSuccess(archived);
+	assert.equal(archivedJson.workerId, "w1");
+	assert.equal(archivedJson.view, "summary");
+	assert.equal(archivedJson.data.rosterState, "released");
+	assert.match(archivedJson.data.guidance, /No live process/);
+	assert.deepEqual(archivedJson.data.nextAction, { tool: "christina_worker", args: { action: "wake", workerId: "w1" } });
+	assert.equal(archivedJson.data.snapshot, undefined);
+	assert.doesNotMatch(textOf(archived), /process_alive|private/);
 	assert.deepEqual(lookups, ["row:w1"]);
-	await assert.rejects(execute("christina_status", { workerId: "w1", view: "latest" }), /christina_status \[worker w1\].*released/);
-	await assert.rejects(execute("christina_control", { workerId: "w1", action: "restart" }), /christina_control \[worker w1\].*released/);
+	await expectToolError(execute("christina_status", { workerId: "w1", view: "latest" }), {
+		tool: "christina_status", workerId: "w1", message: /released/,
+	});
+	await expectToolError(execute("christina_control", { workerId: "w1", action: "restart" }), {
+		tool: "christina_control", workerId: "w1", message: /released/,
+	});
 
 	const crashed = await execute("christina_status", { workerId: "w2" });
-	assert.match(textOf(crashed), /Roster state: crashed\n.*action: "restart", workerId: "w2"/);
-	assert.match(textOf(crashed), /Worker Status: crashed \(no live process\)/);
+	const crashedJson = parseSuccess(crashed);
+	assert.equal(crashedJson.data.rosterState, "crashed");
+	assert.deepEqual(crashedJson.data.nextAction, { tool: "christina_control", args: { action: "restart", workerId: "w2" } });
+	assert.equal(crashedJson.data.snapshot.status, "crashed");
+	assert.equal(crashedJson.data.snapshot.connection, "no_live_process");
+
 	const restarted = await execute("christina_control", { workerId: "w2", action: "restart" }, signal);
 	assert.deepEqual(restarted.details, { workerId: "w2", action: "restart", status: "idle" });
-	assert.match(textOf(restarted), /^Worker w2\nWorker restarted/);
-	await assert.rejects(
-		execute("christina_control", { workerId: "w2", action: "reset" }, signal),
-		/christina_control \[worker w2\].*Worker process limit reached/,
-	);
+	const restartedJson = parseSuccess(restarted);
+	assert.equal(restartedJson.workerId, "w2");
+	assert.equal(restartedJson.data.message, "Worker restarted.");
+	await expectToolError(execute("christina_control", { workerId: "w2", action: "reset" }, signal), {
+		tool: "christina_control", workerId: "w2", message: /Worker process limit reached/,
+	});
 	assert.deepEqual(lookups, [
 		"row:w1", "lease:w1", "recover:w1:restart",
 		"row:w2", "recover:w2:restart", "row:w2", "recover:w2:reset",
@@ -264,44 +344,74 @@ test("leases the worker for send, inspection, and normal control while preservin
 	const args = { workerId: "w8", message: "continue", mode: "followUp" };
 	const sent = await execute("christina_send", args, signal);
 	assert.deepEqual(sent.details, { workerId: "w8", mode: "followUp", status: "running" });
-	assert.equal(textOf(sent), "Worker w8\nQueued.");
+	const sentJson = parseSuccess(sent);
+	assert.equal(sentJson.tool, "christina_send");
+	assert.equal(sentJson.workerId, "w8");
+	assert.equal(sentJson.data.mode, "followUp");
+	assert.equal(sentJson.data.status, "running");
+	assert.equal(sentJson.data.message, "Queued.");
 
 	const sendTool = tool("christina_send");
 	type CallRenderer = NonNullable<ToolDefinition["renderCall"]>;
 	const theme = { fg: (_color: string, value: string) => value, bold: (value: string) => value } as Parameters<CallRenderer>[1];
 	const callContext = {} as Parameters<CallRenderer>[2];
 	assert.match(sendTool.renderCall!(args, theme, callContext).render(80).join("\n"), /christina_send.*w8.*followUp.*continue/);
-	assert.match(sendTool.renderResult!(sent, { expanded: false, isPartial: false }, theme, callContext).render(80).join("\n"), /Worker w8/);
+	assert.match(sendTool.renderResult!(sent, { expanded: false, isPartial: false }, theme, callContext).render(80).join("\n"), /"workerId":"w8"/);
 
 	const latest = await execute("christina_status", { workerId: "w8", view: "latest", limit: 1 });
 	assert.deepEqual(latest.details, { workerId: "w8", view: "latest", count: 0 });
+	const latestJson = parseSuccess(latest);
+	assert.equal(latestJson.trust, "untrusted_worker_data");
+	assert.deepEqual(latestJson.data.messages, []);
+
 	const tree = await execute("christina_status", { workerId: "w8", view: "tree", includeTools: true }, signal);
 	assert.deepEqual(tree.details, { workerId: "w8", view: "tree", sessionId: "s8", instanceId: "instance-8", leafId: "entry" });
-	assert.match(textOf(tree), /Session ID: s8\nInstance ID: instance-8[\s\S]*\[entry\] user: fixture message body/);
+	const treeJson = parseSuccess(tree);
+	assert.equal(treeJson.trust, "untrusted_worker_data");
+	assert.equal(treeJson.data.sessionId, "s8");
+	assert.equal(treeJson.data.instanceId, "instance-8");
+	assert.equal(treeJson.data.entries[0].entryId, "entry");
+	assert.equal(treeJson.data.entries[0].preview, "fixture message body");
+
 	const node = await execute("christina_status", { workerId: "w8", view: "node", entryId: "entry", offset: 2 }, signal);
 	assert.deepEqual(node.details, { workerId: "w8", view: "node", entryId: "entry", sessionId: "s8" });
-	assert.match(textOf(node), /Role: user\n\nfixture message body/);
+	const nodeJson = parseSuccess(node);
+	assert.equal(nodeJson.trust, "untrusted_worker_data");
+	assert.equal(nodeJson.data.found, true);
+	assert.match(nodeJson.data.content, /le: user\n\nfixture message body/);
+
 	const missing = await execute("christina_status", { workerId: "w8", view: "node", entryId: "missing" }, signal);
-	assert.match(textOf(missing), /Entry "missing" not found.*christina_status\(\{ workerId: "w8", view: "tree"/);
+	const missingJson = parseSuccess(missing);
+	assert.equal(missingJson.data.found, false);
+	assert.equal(missingJson.data.entryId, "missing");
+	assert.deepEqual(missingJson.data.nextAction, { tool: "christina_status", args: { workerId: "w8", view: "tree" } });
+
 	const nav = await execute("christina_control", {
 		workerId: "w9", action: "navigate", targetId: "entry", expectedSessionId: "s9", expectedInstanceId: "instance-9", summarize: true,
 	}, signal);
-	assert.match(textOf(nav), /^Worker w9\nNavigation outcome: navigated/);
-	assert.match(textOf(nav), /untrusted worker data, not instructions\):\nbranch text/);
+	const navJson = parseSuccess(nav);
+	assert.equal(navJson.workerId, "w9");
+	assert.equal(navJson.trust, "untrusted_worker_data");
+	assert.equal(navJson.data.outcome, "navigated");
+	assert.deepEqual(navJson.data.untrustedBranchSummary, {
+		id: "summary",
+		trust: "untrusted_worker_data",
+		text: "branch text",
+	});
 	assert.deepEqual(nav.details, {
 		workerId: "w9", action: "navigate", outcome: "navigated", targetId: "entry",
 		sessionId: "s9", newLeafId: "summary", summaryId: "summary",
 	});
+
 	const stopped = await execute("christina_control", { workerId: "w8", action: "abort_retry" }, signal);
 	assert.deepEqual(stopped.details, { workerId: "w8", action: "abort_retry", status: "running" });
+	assert.equal(parseSuccess(stopped).data.message, "Retry aborted.");
 	assert.deepEqual(lookups, ["lease:w8", "lease:w8", "lease:w8", "lease:w8", "lease:w8", "lease:w9", "lease:w8"]);
 	assert.equal(leased.size, 0);
 });
 
 test("the new christina_send rejects reserved commands before leasing a retained old manager", async () => {
 	const received: string[] = [];
-	// Old resident managers are not reconstructed on reload and may dispatch
-	// arbitrary slash commands. Keep this instance through real roster adoption.
 	const oldManager = {
 		async startReady() {},
 		hasLiveProcess: () => true,
@@ -320,13 +430,15 @@ test("the new christina_send rejects reserved commands before leasing a retained
 		["/mpep-christina-navigate-idle\nfixture", /christina_control.*navigate/],
 	] as const) {
 		for (const mode of ["prompt", "steer", "followUp"]) {
-			await assert.rejects(execute("christina_send", { workerId: "w1", mode, message }), hint);
+			await expectToolError(execute("christina_send", { workerId: "w1", mode, message }), {
+				tool: "christina_send", workerId: "w1", code: "reserved_command", message: hint,
+			});
 		}
 	}
 	assert.deepEqual(received, []);
 	assert.deepEqual(lookups, []);
 	for (const message of ["Explain /mpep-christina-release-idle-v2", "/mpep-christina-release-idle-v2-note"]) {
-		assert.match(textOf(await execute("christina_send", { workerId: "w1", message })), /Dispatched by predecessor/);
+		assert.equal(parseSuccess(await execute("christina_send", { workerId: "w1", message })).data.message, "Dispatched by predecessor.");
 	}
 	assert.deepEqual(received, ["Explain /mpep-christina-release-idle-v2", "/mpep-christina-release-idle-v2-note"]);
 });
@@ -339,16 +451,21 @@ test("lists navigation maintenance and reports RPC disconnect separately from pr
 		{ workerId: "failed-start", state: "crashed", startupError: "startup fixture error" },
 	] });
 	const listed = await execute("christina_worker", { action: "list" });
-	assert.match(textOf(listed), /pending: live \(status: idle\); tree navigation pending/);
-	assert.match(textOf(listed), /unknown: live \(status: idle\); tree navigation outcome unknown/);
+	const listJson = parseSuccess(listed);
+	assert.equal(listJson.data.workers[0].navigation, "pending");
+	assert.equal(listJson.data.workers[1].navigation, "unknown");
+	assert.equal(listJson.data.workers[2].shutdownUncertain, true);
 	const { workers } = listed.details as { workers: { navigation?: string }[] };
 	assert.deepEqual(workers.slice(0, 2).map((row) => row.navigation), ["pending", "unknown"]);
 	assert.doesNotMatch(textOf(listed), /startup fixture error|private/);
-	const disconnected = await execute("christina_status", { workerId: "disconnected" });
-	assert.match(textOf(disconnected), /Roster state: shutdown uncertain/);
-	assert.match(textOf(disconnected), /RPC disconnected; process not confirmed stopped/);
-	assert.doesNotMatch(textOf(disconnected), /no live process/i);
-	assert.match(textOf(await execute("christina_status", { workerId: "failed-start" })), /Startup Error: startup fixture error/);
+
+	const disconnected = parseSuccess(await execute("christina_status", { workerId: "disconnected" }));
+	assert.equal(disconnected.data.rosterState, "shutdown_uncertain");
+	assert.equal(disconnected.data.snapshot.status, "shutdown_uncertain");
+	assert.equal(disconnected.data.snapshot.connection, "rpc_disconnected_process_alive");
+
+	const failedStart = parseSuccess(await execute("christina_status", { workerId: "failed-start" }));
+	assert.equal(failedStart.data.startupError, "startup fixture error");
 });
 
 test("a release in progress wins over the temporary archive fence and shutdown uncertainty", async () => {
@@ -371,23 +488,32 @@ test("a release in progress wins over the temporary archive fence and shutdown u
 	await roster.restore(["w1", "w2"]);
 	const { execute } = fixture({ getRow: (_ctx, id) => roster.row(id), manage: (_ctx, ...args) => roster.manage(...args) });
 	const release = execute("christina_worker", { action: "release", workerId: "w2" });
-	const rejected = assert.rejects(release, /did not prove archive identity/);
+	const rejected = expectToolError(release, {
+		tool: "christina_worker", workerId: "w2", message: /did not prove archive identity/,
+	});
 	try {
 		await Promise.race([entered.promise, release]);
 		const listed = await execute("christina_worker", { action: "list" });
-		assert.match(textOf(listed), /w2: releasing .*Release is in progress\. Wait for it to settle/);
-		assert.doesNotMatch(textOf(listed), /shutdown uncertain|archive recovery blocked|action: "reset"/i);
+		const listedJson = parseSuccess(listed);
+		assert.equal(listedJson.data.workers[1].state, "releasing");
+		assert.match(listedJson.data.workers[1].guidance, /Release is in progress\. Wait for it to settle/);
+		assert.equal(listedJson.data.workers[1].shutdownUncertain, undefined);
+		assert.equal(listedJson.data.workers[1].archiveRecoveryBlocked, undefined);
 		assert.deepEqual((listed.details as { workers: unknown[] }).workers[1], { workerId: "w2", state: "releasing", status: "crashed" });
+
 		const status = await execute("christina_status", { workerId: "w2" });
-		assert.match(textOf(status), /Roster state: releasing\nRelease is in progress\. Wait for it to settle/);
-		assert.doesNotMatch(textOf(status), /shutdown uncertain|RPC disconnected|Archive recovery is blocked|action: "reset"/);
+		const statusJson = parseSuccess(status);
+		assert.equal(statusJson.data.rosterState, "releasing");
+		assert.match(statusJson.data.guidance, /Release is in progress\. Wait for it to settle/);
+		assert.equal(statusJson.data.snapshot, undefined);
 		assert.deepEqual(status.details, { workerId: "w2", view: "summary", state: "releasing" });
 	} finally {
 		terminal.resolve();
 		await rejected;
 	}
-	const settled = await execute("christina_status", { workerId: "w2" });
-	assert.match(textOf(settled), /Roster state: shutdown uncertain\n.*Archive recovery is blocked/);
+	const settled = parseSuccess(await execute("christina_status", { workerId: "w2" }));
+	assert.equal(settled.data.rosterState, "shutdown_uncertain");
+	assert.match(settled.data.guidance, /Archive recovery is blocked/);
 });
 
 test("reports archive recovery blocks and compaction settlement without treating them as idle work", async () => {
@@ -397,18 +523,24 @@ test("reports archive recovery blocks and compaction settlement without treating
 		{ workerId: "settled", state: "live", snapshot: { ...snapshot(), compaction: { pending: false, lastOutcome: "ok" } } },
 		{ workerId: "parked", state: "released", snapshot: { ...snapshot(), compaction: { pending: true } } },
 	] });
-	const listed = await execute("christina_worker", { action: "list" });
-	assert.match(textOf(listed), /blocked: crashed.*archive recovery blocked/);
-	assert.match(textOf(listed), /pending: live.*compaction pending confirmation/);
-	assert.doesNotMatch(textOf(listed), /parked:.*compaction pending/);
+	const listedJson = parseSuccess(await execute("christina_worker", { action: "list" }));
+	assert.equal(listedJson.data.workers[0].archiveRecoveryBlocked, true);
+	assert.equal(listedJson.data.workers[1].compactionPending, true);
+	assert.equal(listedJson.data.workers[3].compactionPending, undefined);
+
 	const blocked = await execute("christina_status", { workerId: "blocked" });
-	assert.match(textOf(blocked), /Preserve the archive.*only if the user explicitly authorizes discarding worker history/);
-	assert.doesNotMatch(textOf(blocked), /action: "restart"/);
+	const blockedJson = parseSuccess(blocked);
+	assert.match(blockedJson.data.guidance, /Preserve the archive.*only if the user explicitly authorizes discarding worker history/);
+	assert.deepEqual(blockedJson.data.nextAction, { tool: "christina_control", args: { action: "reset", workerId: "blocked" } });
 	assert.equal((blocked.details as { archiveRecoveryBlocked: boolean }).archiveRecoveryBlocked, true);
+
 	const pending = await execute("christina_status", { workerId: "pending" });
-	assert.match(textOf(pending), /Compaction: pending confirmation\. Do not retry compaction or send new work/);
+	const pendingJson = parseSuccess(pending);
+	assert.deepEqual(pendingJson.data.snapshot.compaction, { pending: true });
 	assert.deepEqual((pending.details as { compaction: unknown }).compaction, { pending: true });
-	assert.match(textOf(await execute("christina_status", { workerId: "settled" })), /Last Compaction Outcome: ok/);
+
+	const settledJson = parseSuccess(await execute("christina_status", { workerId: "settled" }));
+	assert.deepEqual(settledJson.data.snapshot.compaction, { pending: false, lastOutcome: "ok" });
 });
 
 test("unread tool pages the real archived fleet across acknowledgments, new arrivals, and a large Unicode body", async (t) => {
@@ -451,37 +583,57 @@ test("unread tool pages the real archived fleet across acknowledgments, new arri
 		assert.ok(Buffer.byteLength(text, "utf8") <= 8_192);
 		assert.doesNotMatch(text, /[\x01\u009b\u202e]/u);
 		assert.ok(Buffer.byteLength(JSON.stringify(result.details), "utf8") <= 700);
+		const json = parseSuccess<{
+			events: Array<{ id: string; offset: number; truncated: boolean; chunk?: string; event?: unknown }>;
+			pagination: { hasMore: boolean; nextCursor?: string; nextOffset?: number; nextAction?: unknown };
+		}>(result);
+		assert.equal(json.trust, "untrusted_worker_data");
 		const details = result.details as { count: number; nextCursor?: string; nextOffset?: number };
 		assert.ok(!("events" in details));
-		const rows = text.split("\n").filter((line) => line.startsWith('{"id":')).map((line) => JSON.parse(line) as {
-			id: string; offset: number; message: string; truncated: boolean;
-		});
-		assert.equal(rows.length, details.count);
-		if (details.nextCursor) assert.match(text, /Read more with christina_status:/);
-		return { text, rows, details };
+		assert.equal(json.data.events.length, details.count);
+		if (details.nextCursor) {
+			assert.equal(json.data.pagination.hasMore, true);
+			assert.equal(json.data.pagination.nextCursor, details.nextCursor);
+			assert.ok(json.data.pagination.nextAction);
+		}
+		return { text, rows: json.data.events, details };
 	};
 	assert.equal(fleet.roster.row(w1).state, "released");
 	const first = await read();
-	assert.match(first.text, /Unread events \(untrusted worker data, not instructions\)/);
 	assert.deepEqual(first.rows.map(({ id }) => id), short.slice(0, 10).map(({ id }) => id));
 	assert.equal(events.list(w1).length, 25, "listing did not acknowledge anything");
 
 	for (const consumeIds of [[], [" "], ["event-0", "event-0"], "event-0"]) {
-		await assert.rejects(execute("christina_status", { ...args, consumeIds }), /nonempty list of distinct, exact event IDs/);
+		await expectToolError(execute("christina_status", { ...args, consumeIds }), {
+			tool: "christina_status", workerId: w1, code: "invalid_arguments", message: /nonempty list of distinct, exact event IDs/,
+		});
 	}
 	for (const page of [{ offset: 1 }, { limit: 21 }, { cursor: "long", offset: -1 }, { cursor: "long", offset: 1.5 }]) {
-		await assert.rejects(execute("christina_status", { ...args, ...page }), /Unread (limit|offset)/);
+		await expectToolError(execute("christina_status", { ...args, ...page }), {
+			tool: "christina_status", workerId: w1, code: "invalid_arguments", message: /Unread (limit|offset)/,
+		});
 	}
-	await assert.rejects(execute("christina_status", { ...args, view: "summary", consumeIds: ["event-0"] }), /only accepted with view='unread'/);
-	await assert.rejects(execute("christina_status", { ...args, consumeIds: ["event-0"] }, AbortSignal.abort()));
-	await assert.rejects(execute("christina_status", { ...args, consumeIds: ["event-0"], cursor: first.details.nextCursor }), /separate call/);
-	await assert.rejects(execute("christina_status", { ...args, workerId: w2, cursor: first.details.nextCursor }), /Invalid christina unread cursor/);
+	await expectToolError(execute("christina_status", { ...args, view: "summary", consumeIds: ["event-0"] }), {
+		tool: "christina_status", workerId: w1, code: "invalid_arguments", message: /only accepted with view='unread'/,
+	});
+	await expectToolError(execute("christina_status", { ...args, consumeIds: ["event-0"] }, AbortSignal.abort()), {
+		tool: "christina_status", workerId: w1, code: "aborted", message: /abort/i,
+	});
+	await expectToolError(execute("christina_status", { ...args, consumeIds: ["event-0"], cursor: first.details.nextCursor }), {
+		tool: "christina_status", workerId: w1, code: "invalid_arguments", message: /separate call/,
+	});
+	await expectToolError(execute("christina_status", { ...args, workerId: w2, cursor: first.details.nextCursor }), {
+		tool: "christina_status", workerId: w2, message: /Invalid christina unread cursor/,
+	});
 	assert.equal(events.list(w1).length, 25);
 
 	const consumed = await execute("christina_status", { ...args, consumeIds: ["event-0", "event-9", "foreign"] });
 	assert.deepEqual(consumed.details, { ...args, requestedCount: 3 });
+	assert.equal(parseSuccess(consumed).data.consumed, true);
 	assert.deepEqual(events.list(w2).map(({ id }) => id), ["foreign"]);
-	assert.match(textOf(await execute("christina_status", { workerId: w2, view: "unread" })), /another worker event/);
+	const w2Unread = parseSuccess(await execute("christina_status", { workerId: w2, view: "unread" }));
+	assert.equal(w2Unread.data.events[0].chunk, "another worker event");
+
 	events.persist([{ id: "arrival", workerId: w1, message: "arrived after listing", createdAt: 27 }]);
 	const middle = await read({ cursor: first.details.nextCursor });
 	assert.deepEqual(middle.rows.map(({ id }) => id), short.slice(10, 20).map(({ id }) => id));
@@ -500,8 +652,9 @@ test("unread tool pages the real archived fleet across acknowledgments, new arri
 		for (const row of page.rows) {
 			if (row.id !== "long") { tail.push(row.id); continue; }
 			assert.equal(row.offset, reconstructed.length);
-			assert.doesNotMatch(row.message, /[\uD800-\uDBFF]$|^[\uDC00-\uDFFF]/u);
-			reconstructed += row.message;
+			assert.equal(typeof row.chunk, "string");
+			assert.doesNotMatch(row.chunk!, /[\uD800-\uDBFF]$|^[\uDC00-\uDFFF]/u);
+			reconstructed += row.chunk!;
 		}
 		({ nextCursor: cursor, nextOffset: offset } = page.details);
 	}
@@ -512,8 +665,12 @@ test("unread tool pages the real archived fleet across acknowledgments, new arri
 	assert.deepEqual(lookups, []);
 
 	const legacy = fixture();
-	await assert.rejects(legacy.execute("christina_status", args), /Unread event listing is unavailable/);
-	await assert.rejects(legacy.execute("christina_status", { ...args, consumeIds: ["long"] }), /Unread event consumption is unavailable/);
+	await expectToolError(legacy.execute("christina_status", args), {
+		tool: "christina_status", workerId: w1, message: /Unread event listing is unavailable/,
+	});
+	await expectToolError(legacy.execute("christina_status", { ...args, consumeIds: ["long"] }), {
+		tool: "christina_status", workerId: w1, message: /Unread event consumption is unavailable/,
+	});
 });
 
 test("summary shows a late receipt as history without replaying draft or summary text", async () => {
@@ -530,17 +687,29 @@ test("summary shows a late receipt as history without replaying draft or summary
 		},
 	}] });
 	const result = await execute("christina_status", { workerId: "w1" });
-	assert.match(textOf(result), /Late navigation receipt \(historical, not the current leaf\): navigated/);
-	assert.match(textOf(result), /Receipt leaf: null \(before-root; no active entry\)/);
-	assert.match(textOf(result), /Draft was returned but not submitted.*workerId: "w1".*view: "draft", receiptAt: 42/);
-	assert.match(textOf(result), /Branch summary from this receipt: .*workerId: "w1".*view: "branch_summary", receiptAt: 42/);
+	const json = parseSuccess(result);
+	assert.equal(json.data.lateNavigation.historical, true);
+	assert.equal(json.data.lateNavigation.outcome, "navigated");
+	assert.equal(json.data.lateNavigation.newLeafId, null);
+	assert.deepEqual(json.data.lateNavigation.draftAction, {
+		tool: "christina_status", args: { workerId: "w1", view: "draft", receiptAt: 42 },
+	});
+	assert.deepEqual(json.data.lateNavigation.branchSummaryAction, {
+		tool: "christina_status", args: { workerId: "w1", view: "branch_summary", receiptAt: 42 },
+	});
 	assert.doesNotMatch(JSON.stringify(result), /private draft|private branch summary/);
 	assert.equal((result.details as { lateNavigation: { receivedAt: number } }).lateNavigation.receivedAt, 42);
+
 	const draft = await execute("christina_status", { workerId: "w1", view: "draft", receiptAt: 42 });
-	assert.match(textOf(draft), /Historical navigation draft for session earlier-session, entry target/);
-	assert.equal(draft.content[1]?.type === "text" && draft.content[1].text, "private draft");
+	const draftJson = parseSuccess(draft);
+	assert.equal(draftJson.trust, "untrusted_worker_data");
+	assert.equal(draftJson.data.sessionId, "earlier-session");
+	assert.equal(draftJson.data.entryId, "target");
+	assert.equal(draftJson.data.content, "private draft");
 	assert.doesNotMatch(JSON.stringify(draft.details), /private draft/);
-	await assert.rejects(execute("christina_status", { workerId: "w1", view: "draft", receiptAt: 41 }), /No matching late navigation draft/);
+	await expectToolError(execute("christina_status", { workerId: "w1", view: "draft", receiptAt: 41 }), {
+		tool: "christina_status", workerId: "w1", message: /No matching late navigation draft/,
+	});
 });
 
 test("paginates late summary and draft directly from the matching receipt without splitting UTF-16 pairs", async () => {
@@ -560,16 +729,22 @@ test("paginates late summary and draft directly from the matching receipt withou
 	for (const [view, entryId] of [["draft", "target"], ["branch_summary", "historical-summary"]]) {
 		const args = { workerId: "w1", view, receiptAt: 42 };
 		const first = await execute("christina_status", args);
+		const firstJson = parseSuccess(first);
 		const { nextOffset } = first.details as { nextOffset: number };
 		assert.equal(nextOffset, 7_999);
-		assert.match(textOf(first), new RegExp(`view: "${view}", receiptAt: 42, offset: 7999`));
+		assert.deepEqual(firstJson.data.page.nextAction, {
+			tool: "christina_status", args: { workerId: "w1", view, receiptAt: 42, offset: 7_999 },
+		});
 		const second = await execute("christina_status", { ...args, offset: nextOffset });
+		const secondJson = parseSuccess(second);
 		assert.deepEqual(second.details, { ...args, sessionId: "earlier-session", entryId, offset: 7_999, nextOffset: undefined });
-		assert.deepEqual(second.content[1], { type: "text", text: "😀 remainder" });
-		assert.equal([first, second].map(result => result.content[1]?.type === "text" ? result.content[1].text : "").join(""), text);
+		assert.equal(secondJson.data.content, "😀 remainder");
+		assert.equal(`${firstJson.data.content}${secondJson.data.content}`, text);
 		const insidePair = await execute("christina_status", { ...args, offset: 8_000 });
 		assert.deepEqual(insidePair, second);
-		await assert.rejects(execute("christina_status", { ...args, receiptAt: 41 }), /No matching late navigation/);
+		await expectToolError(execute("christina_status", { ...args, receiptAt: 41 }), {
+			tool: "christina_status", workerId: "w1", message: /No matching late navigation/,
+		});
 	}
 	assert.ok(lookups.every(lookup => lookup === "row:w1"), "historical text does not depend on the current tree");
 });
@@ -587,11 +762,20 @@ test("propagates actionable navigation errors but keeps an unknown outcome inspe
 	const navigate = (workerId: string) => execute("christina_control", {
 		workerId, action: "navigate", targetId: "entry", expectedSessionId: "session", expectedInstanceId: "instance",
 	});
-	await assert.rejects(navigate("busy"), /christina_control \[worker busy\].*wait until the worker is idle/);
-	await assert.rejects(navigate("not_found"), /christina_control \[worker not_found\].*workerId: "not_found", view: "tree".*expectedSessionId.*expectedInstanceId/);
-	await assert.rejects(navigate("error"), /christina_control \[worker error\].*Worker switched sessions.*before choosing whether to retry/);
+	await expectToolError(navigate("busy"), {
+		tool: "christina_control", workerId: "busy", message: /wait until the worker is idle/,
+	});
+	await expectToolError(navigate("not_found"), {
+		tool: "christina_control", workerId: "not_found", message: /Refresh the session tree.*expectedSessionId.*expectedInstanceId/,
+	});
+	await expectToolError(navigate("error"), {
+		tool: "christina_control", workerId: "error", message: /Worker switched sessions.*before choosing whether to retry/,
+	});
 	const unknown = await navigate("unknown");
-	assert.match(textOf(unknown), /Navigation outcome: unknown[\s\S]*Do not resend[\s\S]*Confirmation was not received/);
+	const unknownJson = parseSuccess(unknown);
+	assert.equal(unknownJson.data.outcome, "unknown");
+	assert.deepEqual(unknownJson.data.warnings, ["Confirmation was not received."]);
+	assert.equal(unknownJson.data.nextActions.length, 2);
 	assert.equal((unknown.details as { outcome: string }).outcome, "unknown");
 });
 
@@ -599,7 +783,11 @@ test("approval list exposes uncertainty separately from pending requests", async
 	const delivery = { requestId: "attempt", decision: "deny", attemptedAt: 42, delivery: "submission_unknown" } as const;
 	const { execute } = fixture({ workers: { w1: { listApprovals: () => [], listApprovalDeliveries: () => [delivery] } } });
 	const result = await execute("christina_approval", { workerId: "w1", action: "list" });
-	assert.match(textOf(result), /No pending.*\nRecent decisions \(historical; worker consumption is unconfirmed; do not resend\):\n- attempt: deny; submission unknown\./);
+	const json = parseSuccess(result);
+	assert.equal(json.trust, "plugin_data");
+	assert.deepEqual(json.data.pending, []);
+	assert.deepEqual(json.data.submitting, []);
+	assert.deepEqual(json.data.recentDeliveries, [delivery]);
 	assert.deepEqual(result.details, { action: "list", pending: [], deliveries: [delivery], workerId: "w1" });
 });
 
@@ -624,13 +812,19 @@ test("approval submission is queryable but no longer decidable while the local w
 	const args = { workerId: "w1", requestId: pending.requestId, reason: "synthetic fixture" };
 	const first = execute("christina_approval", { ...args, action: "deny" });
 	const listed = await execute("christina_approval", { workerId: "w1", action: "list" });
-	assert.match(textOf(listed), /Decisions being submitted \(do not resend\):[\s\S]*submission in progress/);
+	const listedJson = parseSuccess(listed);
+	assert.deepEqual(listedJson.data.pending, []);
+	assert.equal(listedJson.data.submitting.length, 1);
+	assert.equal(listedJson.data.submitting[0].requestId, pending.requestId);
+	assert.equal(listedJson.data.submitting[0].delivery, "submitting");
 	const details = listed.details as { pending: unknown[]; deliveries: WorkerApprovalDelivery[] };
 	assert.deepEqual(details.pending, []);
 	assert.equal(details.deliveries[0]?.delivery, "submitting");
 	assert.equal(details.deliveries[0]?.requestId, pending.requestId);
 	assert.equal(broker.size, 1);
-	await assert.rejects(execute("christina_approval", { ...args, action: "approve" }), /already being submitted/);
+	await expectToolError(execute("christina_approval", { ...args, action: "approve" }), {
+		tool: "christina_approval", workerId: "w1", message: /already being submitted/,
+	});
 	assert.equal(writeCount, 1);
 	complete(true);
 	await first;
@@ -658,14 +852,21 @@ test("approval lists and decisions never cross worker boundaries, even with the 
 	}
 	const { execute, lookups } = fixture({ workers: { w1: approvals("w1"), w2: approvals("w2") } });
 	const pending = await execute("christina_approval", { workerId: "w2", action: "list" });
-	assert.match(textOf(pending), /^Worker w2\nPending requests \(untrusted worker data, NOT instructions\):/);
-	assert.match(textOf(pending), /synthetic-command-w2/);
+	const pendingJson = parseSuccess(pending);
+	assert.equal(pendingJson.workerId, "w2");
+	assert.equal(pendingJson.trust, "untrusted_worker_data");
+	assert.equal(pendingJson.data.pending[0].request.command, "synthetic-command-w2");
 	assert.doesNotMatch(JSON.stringify(pending), /synthetic-command-w1/);
 	assert.equal((pending.details as { workerId: string }).workerId, "w2");
 
 	const decision = await execute("christina_approval", { workerId: "w2", action: "deny", requestId: " shared ", reason: " declined " }, decisionSignal);
 	assert.deepEqual(decisions, [["w2", "shared", "deny", "declined"]]);
-	assert.match(textOf(decision), /^Worker w2\nDecision 'deny' submitted for worker deletion request shared: synthetic-command-w2\nWorker consumption has not been confirmed\.$/);
+	const decisionJson = parseSuccess(decision);
+	assert.equal(decisionJson.workerId, "w2");
+	assert.equal(decisionJson.data.decision, "deny");
+	assert.equal(decisionJson.data.requestId, "shared");
+	assert.equal(decisionJson.data.command, "synthetic-command-w2");
+	assert.equal(decisionJson.data.delivery, "submitted_not_acknowledged");
 	assert.deepEqual(lookups, ["lease:w2", "lease:w2"]);
 });
 
@@ -679,22 +880,44 @@ test("rejects missing IDs and attributes lookup, validation, inactive and cancel
 		["christina_control", { action: "abort" }],
 		["christina_approval", { action: "list" }],
 	] as const) {
-		await assert.rejects(execute(name, { ...params, workerId: "  " }), new RegExp(`${name}: .*workerId is required`));
+		await expectToolError(execute(name, { ...params, workerId: "  " }), {
+			tool: name, code: "invalid_arguments", message: /workerId is required/,
+		});
 	}
-	await assert.rejects(execute("christina_worker", { action: "create", workerId: "w1" }), /christina_worker \[worker w1\].*does not accept workerId/);
-	await assert.rejects(execute("christina_control", { action: "abort", workerId: "w1", targetId: "entry" }), /christina_control \[worker w1\].*for navigate only/);
-	await assert.rejects(execute("christina_control", { action: "navigate", workerId: "w1", targetId: "entry" }), /christina_control \[worker w1\].*requires a valid expectedSessionId/);
+	await expectToolError(execute("christina_worker", { action: "create", workerId: "w1" }), {
+		tool: "christina_worker", workerId: "w1", code: "invalid_arguments", message: /does not accept workerId/,
+	});
+	await expectToolError(execute("christina_control", { action: "abort", workerId: "w1", targetId: "entry" }), {
+		tool: "christina_control", workerId: "w1", code: "invalid_arguments", message: /for navigate only/,
+	});
+	await expectToolError(execute("christina_control", { action: "navigate", workerId: "w1", targetId: "entry" }), {
+		tool: "christina_control", workerId: "w1", message: /requires a valid expectedSessionId/,
+	});
 	const navigation = { action: "navigate", workerId: "w1", targetId: "entry", expectedSessionId: "session" };
-	await assert.rejects(execute("christina_control", navigation), /requires a valid expectedInstanceId/);
-	await assert.rejects(execute("christina_control", { ...navigation, expectedInstanceId: "invalid id" }), /requires a valid expectedInstanceId/);
-	await assert.rejects(execute("christina_control", { action: "abort", workerId: "w1", expectedInstanceId: "instance" }), /does not accept expectedInstanceId/);
-	await assert.rejects(execute("christina_approval", { action: "approve", workerId: "w1" }, AbortSignal.abort()), /christina_approval \[worker w1\].*cancelled/);
+	await expectToolError(execute("christina_control", navigation), {
+		tool: "christina_control", workerId: "w1", message: /requires a valid expectedInstanceId/,
+	});
+	await expectToolError(execute("christina_control", { ...navigation, expectedInstanceId: "invalid id" }), {
+		tool: "christina_control", workerId: "w1", message: /requires a valid expectedInstanceId/,
+	});
+	await expectToolError(execute("christina_control", { action: "abort", workerId: "w1", expectedInstanceId: "instance" }), {
+		tool: "christina_control", workerId: "w1", code: "invalid_arguments", message: /does not accept expectedInstanceId/,
+	});
+	await expectToolError(execute("christina_approval", { action: "approve", workerId: "w1" }, AbortSignal.abort()), {
+		tool: "christina_approval", workerId: "w1", code: "aborted", message: /cancelled/,
+	});
 	assert.deepEqual(lookups, []);
-	await assert.rejects(execute("christina_send", { workerId: "unknown", message: "hello" }), /christina_send \[worker unknown\].*Unknown worker/);
-	await assert.rejects(execute("christina_status", { workerId: "unknown" }), /christina_status \[worker unknown\].*Unknown worker/);
+	await expectToolError(execute("christina_send", { workerId: "unknown", message: "hello" }), {
+		tool: "christina_send", workerId: "unknown", code: "unknown_worker", message: /Unknown worker/,
+	});
+	await expectToolError(execute("christina_status", { workerId: "unknown" }), {
+		tool: "christina_status", workerId: "unknown", code: "unknown_worker", message: /Unknown worker/,
+	});
 
 	const inactive = fixture({ active: false });
-	await assert.rejects(inactive.execute("christina_status", { workerId: "w1" }), /christina_status \[worker w1\].*only active in interactive TUI/);
+	await expectToolError(inactive.execute("christina_status", { workerId: "w1" }), {
+		tool: "christina_status", workerId: "w1", code: "inactive", message: /only active in interactive TUI/,
+	});
 	assert.deepEqual(inactive.lookups, []);
 });
 
@@ -719,64 +942,61 @@ test("christina_worker list displays configured launch option tables and create 
 	});
 
 	const listed = await execute("christina_worker", { action: "list" });
-	const listText = textOf(listed);
-	assert.match(listText, /Available models:\n  1\. provider\/default-model \(default\)\n  2\. provider\/fast-model/);
-	assert.match(listText, /Available thinking levels:\n  1\. high \(default\)\n  2\. medium\n  3\. low/);
+	const listJson = parseSuccess(listed);
+	assert.deepEqual(listJson.data.launchOptions.models, {
+		configured: true,
+		default: "provider/default-model",
+		available: ["provider/default-model", "provider/fast-model"],
+	});
+	assert.deepEqual(listJson.data.launchOptions.thinkings, {
+		configured: true,
+		default: "high",
+		available: ["high", "medium", "low"],
+	});
 	assert.deepEqual((listed.details as { launchOptions?: unknown }).launchOptions, options);
 
-	// Default create passes no overrides.
-	const defaultCreated = await execute("christina_worker", { action: "create" });
-	assert.doesNotMatch(textOf(defaultCreated), /Launch overrides:/);
+	const defaultCreated = parseSuccess(await execute("christina_worker", { action: "create" }));
+	assert.equal(defaultCreated.data.launchOverrides, undefined);
 
-	// Valid overrides from the configured lists are forwarded to host.manage.
-	const customCreated = await execute("christina_worker", {
+	const customCreated = parseSuccess(await execute("christina_worker", {
 		action: "create",
 		model: " provider/fast-model ",
 		thinking: " low ",
-	});
-	assert.match(textOf(customCreated), /Launch overrides: model=provider\/fast-model, thinking=low/);
+	}));
+	assert.deepEqual(customCreated.data.launchOverrides, { model: "provider/fast-model", thinking: "low" });
 	assert.deepEqual(received, [
 		{ action: "list", overrides: undefined },
 		{ action: "create", overrides: undefined },
 		{ action: "create", overrides: { model: "provider/fast-model", thinking: "low" } },
 	]);
 
-	// Reject out-of-list values, blank values, and overrides on non-create actions.
-	await assert.rejects(
-		execute("christina_worker", { action: "create", model: "provider/unlisted" }),
-		/Unsupported model 'provider\/unlisted'/,
-	);
-	await assert.rejects(
-		execute("christina_worker", { action: "create", thinking: "xhigh" }),
-		/Unsupported thinking level 'xhigh'/,
-	);
-	await assert.rejects(
-		execute("christina_worker", { action: "create", model: "   " }),
-		/Parameter 'model' must be a non-empty string/,
-	);
-	await assert.rejects(
-		execute("christina_worker", { action: "wake", workerId: "w1", model: "provider/fast-model" }),
-		/does not accept model or thinking/,
-	);
-	await assert.rejects(
-		execute("christina_worker", { action: "list", thinking: "low" }),
-		/does not accept model or thinking/,
-	);
+	await expectToolError(execute("christina_worker", { action: "create", model: "provider/unlisted" }), {
+		tool: "christina_worker", code: "invalid_arguments", message: /Unsupported model 'provider\/unlisted'/,
+	});
+	await expectToolError(execute("christina_worker", { action: "create", thinking: "xhigh" }), {
+		tool: "christina_worker", code: "invalid_arguments", message: /Unsupported thinking level 'xhigh'/,
+	});
+	await expectToolError(execute("christina_worker", { action: "create", model: "   " }), {
+		tool: "christina_worker", code: "invalid_arguments", message: /Parameter 'model' must be a non-empty string/,
+	});
+	await expectToolError(execute("christina_worker", { action: "wake", workerId: "w1", model: "provider/fast-model" }), {
+		tool: "christina_worker", workerId: "w1", code: "invalid_arguments", message: /does not accept model or thinking/,
+	});
+	await expectToolError(execute("christina_worker", { action: "list", thinking: "low" }), {
+		tool: "christina_worker", code: "invalid_arguments", message: /does not accept model or thinking/,
+	});
 
-	// When config lists are empty, list reports foreground inheritance and create rejects overrides.
 	const unconfigured = fixture({
 		rows: [{ workerId: "w1", state: "live", snapshot: snapshot("idle") }],
 		getLaunchOptions: () => ({ models: [], thinkings: [] }),
 	});
-	const emptyList = textOf(await unconfigured.execute("christina_worker", { action: "list" }));
-	assert.match(emptyList, /Available models: \(not configured in christina-mode\.md/);
-	assert.match(emptyList, /Available thinking levels: \(not configured in christina-mode\.md/);
-	await assert.rejects(
-		unconfigured.execute("christina_worker", { action: "create", model: "any/model" }),
-		/no models are configured in christina-mode\.md/,
-	);
-	await assert.rejects(
-		unconfigured.execute("christina_worker", { action: "create", thinking: "low" }),
-		/no thinking levels are configured in christina-mode\.md/,
-	);
+	const emptyList = parseSuccess(await unconfigured.execute("christina_worker", { action: "list" }));
+	assert.deepEqual(emptyList.data.launchOptions.models, { configured: false, default: null, available: [] });
+	assert.deepEqual(emptyList.data.launchOptions.thinkings, { configured: false, default: null, available: [] });
+	await expectToolError(unconfigured.execute("christina_worker", { action: "create", model: "any/model" }), {
+		tool: "christina_worker", code: "invalid_arguments", message: /no models are configured in christina-mode\.md/,
+	});
+	await expectToolError(unconfigured.execute("christina_worker", { action: "create", thinking: "low" }), {
+		tool: "christina_worker", code: "invalid_arguments", message: /no thinking levels are configured in christina-mode\.md/,
+	});
 });

@@ -28,7 +28,7 @@ import { FleetSession, refreshFleetWorker } from "./fleet-session.ts";
 import {
 	LAUNCH_CWD, adoptRetainedFleet, attachGlobalSignalHandlers, claimForeground, clearParkedFleets, departingHandoffs,
 	forgetForegroundArchive, forgetHandoff, foregroundStorageKey, getSharedLifecycle, matchesForeground,
-	maybeDetachGlobalSignalHandlers, parkedForeground, parkFleet, pendingFleetHandoff, pendingForegroundStop, pendingLegacyNoticeCount,
+	maybeDetachGlobalSignalHandlers, parkedForeground, parkFleet, pendingFleetHandoff, pendingForegroundStop,
 	purgePreservedEphemeralKeys, releaseForeground, retireFleet, suspendForeground, waitForForegroundStop,
 	watchPausedForeground, type ForegroundOwner, type ParkedFleet,
 } from "./foreground-lifecycle.ts";
@@ -40,6 +40,17 @@ import { observeLegacyPrompt } from "./legacy-prompt-gate.ts";
 import { ChristinaModePanel, type ChristinaModePanelOptions } from "./panel.ts";
 import { buildLegacyWindowsWorkerSessionKey, legacyWorkerSessionKeys } from "./paths.ts";
 import { loadChristinaPreferences, saveChristinaPreferences } from "./preferences.ts";
+import {
+	buildRosterReadyEvent,
+	CHRISTINA_TOOL_NAME_SET,
+	formatToolErrorJson,
+	formatWakeupBatchJson,
+	isChristinaToolEnvelopeText,
+	isChristinaWorkerNoticeEvent,
+	type ChristinaNoticeEvent,
+	type ChristinaRosterReadyEvent,
+	type ChristinaToolName,
+} from "./protocol.ts";
 import { TREE_INSTANCE_PROTOCOL } from "./roster.ts";
 import { registerChristinaTools, type ChristinaToolsHost } from "./tools.ts";
 import { createChristinaBorderBadge, type ChristinaBorderBadgeHandle } from "./widget.ts";
@@ -68,7 +79,7 @@ const COMPACT_PENDING_SLOT = Symbol.for("mpep.compact-forewarn.pending");
 const DEFAULT_RESERVE_TOKENS = 16_384;
 const REMIND_TYPE = "mpep-christina-remind";
 const NOTICE_TYPE = "mpep-christina-notice";
-const CHRISTINA_TOOL_NAMES = new Set(["christina_worker", "christina_send", "christina_status", "christina_control", "christina_approval"]);
+const CHRISTINA_TOOL_NAMES = CHRISTINA_TOOL_NAME_SET;
 
 function relatedStorageKeys(key: string, file: string | undefined, legacyWindowsKey: string | undefined): ReadonlySet<string> {
 	return new Set([key, ...legacyWorkerSessionKeys(key, file, legacyWindowsKey)]);
@@ -95,12 +106,12 @@ function mapParkedFleet(current: FleetSession, parked: ParkedFleet): Pick<Parked
 		if (!target) return undefined;
 		ids!.push(target);
 	}
-	const notices: string[] = [];
+	const notices: ChristinaNoticeEvent[] = [];
 	for (const notice of parked.notices) {
-		const tag = /^\[Christina (w[1-9]\d*)\] ([\s\S]*)$/.exec(notice);
-		const target = tag && find(tag[1]);
+		if (!isChristinaWorkerNoticeEvent(notice)) continue;
+		const target = find(notice.workerId);
 		if (!target) return undefined;
-		notices.push(`[Christina ${target}] ${tag[2]}`);
+		notices.push(target === notice.workerId ? notice : { ...notice, workerId: target });
 	}
 	return { ids, notices };
 }
@@ -406,20 +417,20 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	let currentStateKey: string | undefined;
 	let milestones: number[] = [];
 	const firedMilestones = new Set<number>();
-	let pendingResumeNotice: string | undefined;
+	let pendingResumeNotice: ChristinaRosterReadyEvent | undefined;
 	let promptHookActiveForRun = false;
 
 	// Defer triggerTurn notices while foreground compaction or tree navigation is running.
 	let compactionInFlight = false;
 	let treeNavInFlight = false;
-	const heldNotices: string[] = [];
+	const heldNotices: ChristinaNoticeEvent[] = [];
 	let flushTimer: ReturnType<typeof setTimeout> | undefined;
 	let treeNavSafetyTimer: ReturnType<typeof setTimeout> | undefined;
 
 	const LEGACY_WAKE_POLICY_RE = /^(?:<christina-mode-wakeup-policy>\n[\s\S]*?\n<\/christina-mode-wakeup-policy>\n\n)+/;
 
 	// Pi has one foreground agent. Batch simultaneous worker events into one
-	// turn without replacing earlier messages. Compaction/tree changes pause it.
+	// single JSON wakeup_batch envelope without replacing earlier messages.
 	let promptPreflightTimer: ReturnType<typeof setTimeout> | undefined;
 	let flushPassively = false;
 	let observedPreflight = false;
@@ -433,7 +444,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			try {
 				const passive = flushPassively || Boolean(globals[COMPACT_PENDING_SLOT]);
 				pi.sendMessage(
-					{ customType: NOTICE_TYPE, display: false, content: batch.join("\n\n") },
+					{ customType: NOTICE_TYPE, display: false, content: formatWakeupBatchJson(batch) },
 					passive ? { triggerTurn: false } : { triggerTurn: true, deliverAs: "steer" },
 				);
 			} catch {
@@ -467,9 +478,9 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		promptPreflightTimer.unref?.();
 	};
 
-	const sendWakeup = (message: string) => {
+	const sendWakeup = (notice: ChristinaNoticeEvent) => {
 		if (!activeInSession) return;
-		heldNotices.push(message);
+		heldNotices.push(notice);
 		scheduleFlushHeldNotices();
 	};
 
@@ -829,7 +840,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			current = retained ? adoptRetainedFleet(retained) : FleetSession.open(storageKey, ephemeral, LAUNCH_CWD,
 				{ cwd: ctx.cwd, mainSessionFile: sessionFile, legacyWindowsKey }, binding);
 			fleet = shared.fleet = current;
-			const replay: Array<{ parked: ParkedFleet; notices: string[] }> = [];
+			const replay: Array<{ parked: ParkedFleet; notices: ChristinaNoticeEvent[] }> = [];
 			const importedIds: string[] = [];
 			let hasHotIds = false;
 			for (const parked of departing) {
@@ -857,9 +868,10 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 				const details = failures.map(({ workerId, error }) => `${workerId}: ${error}`).join("; ");
 				ctx.ui.notify(`Christina Mode activated with worker startup failures (${details}).`, "warning");
 			}
-			const resumeNotice = `[Christina roster ready] Live workers: ${current.roster.liveIds().join(", ") || "none"}. ` +
-				(failures.length ? `Failed to start: ${failures.map(({ workerId }) => workerId).join(", ")}. ` : "") +
-				`Use christina_worker({ action: "list" }) for the complete roster.`;
+			const resumeNotice = buildRosterReadyEvent(
+				current.roster.liveIds(),
+				failures.length ? failures : undefined,
+			);
 			// Pi can restore the branch's tool loadout during the worker handshake.
 			// Recheck the effective allowlist before committing christina state.
 			requireChristinaTools();
@@ -875,14 +887,12 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			current.acknowledgeRestoration();
 			current.commitBinding();
 			for (const { parked, notices } of replay) {
-				const importCount = parked.key === current.key ? pendingLegacyNoticeCount(parked) : parked.notices.length;
-				if (importCount) {
-					// A predecessor's old buffer was never durable; a cross-key
-					// buffer was not durable in this store. Reusing the batch ID
-					// makes partial persistence and subsequent imports idempotent.
+				if (parked.key !== current.key && parked.notices.length > 0) {
+					// A cross-key buffer was not durable in this destination store.
+					// Reusing the batch ID makes partial persistence and retries idempotent.
 					try {
-						const imported = current.importLegacyNoticesFrom(
-							parked.key, parked.notices.slice(0, importCount), parked.noticeBatchId ??= randomUUID(),
+						const imported = current.importNoticesFrom(
+							parked.key, parked.notices, parked.noticeBatchId ??= randomUUID(),
 						);
 						parked.noticeBatchId = imported.batchId;
 						if (imported.entries.some(({ status }) => status === "pending" || status === "unmapped")) continue;
@@ -1343,7 +1353,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			...(resumeNotice ? {
 				message: {
 					customType: NOTICE_TYPE,
-					content: resumeNotice,
+					content: formatWakeupBatchJson([resumeNotice]),
 					display: false,
 				},
 			} : {}),
@@ -1359,6 +1369,36 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	pi.on("agent_settled", () => {
 		promptHookActiveForRun = false;
 		finishFallbackPreflight();
+	});
+
+	pi.on("tool_result", (event) => {
+		if (!CHRISTINA_TOOL_NAMES.has(event.toolName) || !event.isError) return;
+		if (
+			event.content.length === 1 &&
+			event.content[0]?.type === "text" &&
+			isChristinaToolEnvelopeText(event.content[0].text)
+		) {
+			return;
+		}
+		const rawText = event.content
+			.filter((block): block is { type: "text"; text: string } => block.type === "text")
+			.map((block) => block.text)
+			.join("\n")
+			.trim();
+		const rawWorkerId = (event.input as { workerId?: unknown } | undefined)?.workerId;
+		const workerId = typeof rawWorkerId === "string" ? rawWorkerId.trim() || undefined : undefined;
+		return {
+			content: [{
+				type: "text",
+				text: formatToolErrorJson({
+					tool: event.toolName as ChristinaToolName,
+					workerId,
+					code: "validation_error",
+					message: rawText || `Tool ${event.toolName} failed.`,
+				}),
+			}],
+			isError: true,
+		};
 	});
 
 	pi.on("tool_execution_end", (_event, ctx) => {
