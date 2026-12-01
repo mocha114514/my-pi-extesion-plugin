@@ -124,16 +124,24 @@ await import(${JSON.stringify(fixture.href)});
 			const result = await definition.execute("upgrade-check", args, undefined, undefined, runner.createContext());
 			return result.content.map(part => part.type === "text" ? part.text : "").join("\n");
 		};
-		const slot = async (id: string) => {
+		const historicalSlot = async (id: string) => {
 			const text = await call("christina_status", { workerId: id, view: "summary" });
 			const sessionId = /^Session ID: (.+)$/m.exec(text)?.[1];
 			const writer = /Model: test\/pid-(\d+)/.exec(text)?.[1];
 			assert.ok(sessionId && writer, text);
 			return { sessionId, writer };
 		};
+		const slot = async (id: string) => {
+			const text = await call("christina_status", { workerId: id, view: "summary" });
+			const { sessionId, model } = JSON.parse(text).data.snapshot;
+			const writer = /^test\/pid-(\d+)$/.exec(model)?.[1];
+			assert.ok(sessionId && writer, text);
+			return { sessionId, writer };
+		};
 		await call("christina_worker", { action: "create" });
-		const before = await Promise.all([slot("w1"), slot("w2")]);
+		const before = await Promise.all([historicalSlot("w1"), historicalSlot("w2")]);
 		assert.notEqual(before[0].sessionId, before[1].sessionId);
+		assert.notEqual(before[0].writer, before[1].writer);
 		const oldRunner = session.extensionRunner;
 		const oldFleet = shared.fleet;
 		assert.ok(oldFleet);
@@ -149,7 +157,7 @@ await import(${JSON.stringify(fixture.href)});
 		assert.deepEqual(loader.getExtensions().errors, []);
 		assert.deepEqual(errors, []);
 		const after = await Promise.all([slot("w1"), slot("w2")]);
-		assert.deepEqual(after, before, "automatic SDK takeover must leave both live writers and archives in place");
+		assert.deepEqual(after, before, "hot SDK takeover must retain both writer PIDs and archive session IDs");
 		assert.equal(shared.fleet, oldFleet);
 		assert.equal(oldFleet.roster.getWorker("w2"), oldWorker);
 		assert.match(await call("christina_worker", { action: "list" }), /w2/);
@@ -176,9 +184,9 @@ await import(${JSON.stringify(fixture.href)});
 		assert.notEqual(upgraded.writer, after[1].writer);
 		assert.throws(() => process.kill(Number(after[1].writer), 0), { code: "ESRCH" });
 		assert.notEqual(oldFleet.roster.getWorker("w2"), oldWorker, "recovery replaces the manager and its old RPC client");
-		const tree = await call("christina_status", { workerId: "w2", view: "tree" });
-		assert.ok(tree.includes(`Session ID: ${upgraded.sessionId}`), tree);
-		assert.match(tree, new RegExp(`Instance ID: fixture-instance-${upgraded.writer}\\b`));
+		const tree = JSON.parse(await call("christina_status", { workerId: "w2", view: "tree" })).data;
+		assert.equal(tree.sessionId, upgraded.sessionId);
+		assert.equal(tree.instanceId, `fixture-instance-${upgraded.writer}`);
 		assert.deepEqual(await slot("w1"), after[0], "upgrading one slot never replaces its peer");
 		await call("christina_worker", { workerId: "w2", action: "release" });
 		await call("christina_worker", { workerId: "w2", action: "wake" });
@@ -206,7 +214,10 @@ await import(${JSON.stringify(fixture.href)});
 			await session.bindExtensions({ mode: "tui", uiContext });
 			assert.equal(shared.owner?.sessionManager, sessionManager);
 			assert.notEqual(shared.fleet, originalFleet);
+			assert.deepEqual(shared.fleet?.roster.liveIds(), [], "cold SDK rebind does not restart archived writers");
+			await call("christina_worker", { workerId: "w1", action: "wake" });
 			assert.equal((await slot("w1")).sessionId, before[0].sessionId);
+			assert.deepEqual(shared.fleet?.roster.liveIds(), ["w1"]);
 
 			session.dispose(); // No session_shutdown event and no third-party claim to trigger cleanup.
 			close = undefined;
@@ -314,6 +325,16 @@ async function until(check: () => boolean, message: string): Promise<void> {
 
 const christinaStateType = "mpep-christina-mode-state";
 
+async function manageWorker(
+	session: import("@earendil-works/pi-coding-agent").AgentSession,
+	args: { action: "create" } | { action: "wake"; workerId: string },
+): Promise<void> {
+	const runner = session.extensionRunner;
+	const tool = runner.getToolDefinition("christina_worker");
+	assert.ok(tool && session.getActiveToolNames().includes("christina_worker"));
+	await tool.execute("foreground-worker", args, undefined, undefined, runner.createContext());
+}
+
 // One manager and one transcript ID are deliberately reused; the physical file is the only difference.
 test("SDK rebinding uses the exact file identity and returns the claim on UI initialization failure", { timeout: 30_000 }, () =>
 	withForegroundSdk(async ({ dir, sdk, shared, create }) => {
@@ -341,7 +362,9 @@ test("SDK rebinding uses the exact file identity and returns the claim on UI ini
 		mkdirSync(fileA);
 		await session.bindExtensions({ mode: "tui", uiContext: fixtureUI(notices) });
 		const first = shared.fleet!;
-		assert.ok(first?.roster.getWorker("w1"));
+		assert.ok(first);
+		assert.ok(session.getActiveToolNames().includes("christina_worker"));
+		assert.deepEqual(first.roster.rows(), [], "enabling Christina does not allocate or start a default worker");
 		const fallback = shared.sessionStateFallback.get(first.key);
 		assert.ok(typeof fallback === "object" && fallback.enabled);
 		assert.ok(shared.unsafeLegacyLeafIdsBySession.get(first.key)?.has(manager.getLeafId()!));
@@ -371,6 +394,9 @@ test("SDK print rebind preserves the ephemeral archive and failed-append guard u
 		await session.bindExtensions({ mode: "tui", uiContext: ui });
 		const first = shared.fleet!;
 		const archive = mainSessionDir(first.key);
+		assert.deepEqual(first.roster.rows(), []);
+		await manageWorker(session, { action: "create" });
+		assert.deepEqual(first.roster.liveIds(), ["w1"]);
 		const originalId = first.roster.getWorker("w1").getSnapshot().sessionId;
 		assert.ok(originalId);
 		assert.match(notices.join("\n"), /fixture failed legacy session write/);
@@ -383,8 +409,12 @@ test("SDK print rebind preserves the ephemeral archive and failed-append guard u
 		assert.equal(existsSync(archive), true);
 		assert.ok(shared.unsafeLegacyLeafIdsBySession.get(first.key)?.has(failedLeaf));
 		await session.bindExtensions({ mode: "tui", uiContext: ui });
-		assert.equal(shared.fleet?.key, first.key);
-		assert.equal(shared.fleet!.roster.getWorker("w1").getSnapshot().sessionId, originalId);
+		const reopened = shared.fleet!;
+		assert.equal(reopened?.key, first.key);
+		assert.equal(reopened.roster.row("w1").state, "released");
+		assert.deepEqual(reopened.roster.liveIds(), [], "returning from print leaves the worker archived");
+		await manageWorker(session, { action: "wake", workerId: "w1" });
+		assert.equal(reopened.roster.getWorker("w1").getSnapshot().sessionId, originalId);
 		assert.equal(persist.mock.callCount(), attempts, "the unsafe branch must not get a child after returning from print");
 		await session.bindExtensions({ mode: "print" });
 		await session.reload();
@@ -395,7 +425,7 @@ test("SDK print rebind preserves the ephemeral archive and failed-append guard u
 		assert.equal(shared.unsafeLegacyLeafIdsBySession.has(first.key), false);
 	}));
 
-test("SDK takeover revives a real 3608556 parked activation without a sessionId", { timeout: 40_000 }, async (t) => {
+test("SDK takeover resumes a real 3608556 parked activation without starting a worker", { timeout: 40_000 }, async (t) => {
 	try {
 		execFileSync("git", ["cat-file", "-e", "3608556:mpep/christina-mode/index.ts"], {
 			cwd: fileURLToPath(root), stdio: "ignore", windowsHide: true,
@@ -441,6 +471,7 @@ test("SDK takeover revives a real 3608556 parked activation without a sessionId"
 		const resumed = shared.fleet!;
 		assert.equal(resumed?.key, fleet.key);
 		assert.ok(session.getActiveToolNames().includes("christina_status"));
+		assert.deepEqual(resumed.roster.liveIds(), []);
 		assert.deepEqual(resumed.listUnread("w1").map(event => event.message), ["legacy-parked-before-commit"]);
 		assert.equal(shared.lateReload, undefined);
 		assert.equal(manager.getEntries().some(entry => entry.type === "custom" && entry.customType === christinaStateType && entry.data.enabled), true);

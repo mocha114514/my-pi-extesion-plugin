@@ -85,10 +85,10 @@ function relatedStorageKeys(key: string, file: string | undefined, legacyWindows
 	return new Set([key, ...legacyWorkerSessionKeys(key, file, legacyWindowsKey)]);
 }
 
-/** An alias is a stop fence, not proof that its w1 is our w1. Replay only
- * when every source slot has a verified public destination in the store. */
-function mapParkedFleet(current: FleetSession, parked: ParkedFleet): Pick<ParkedFleet, "ids" | "notices"> | undefined {
-	if (current.key === parked.key) return parked;
+/** An alias is a stop fence, not proof that its w1 is our w1. Replay notices
+ * only when their source slots have verified destinations in the store. */
+function mapParkedNotices(current: FleetSession, parked: ParkedFleet): ChristinaNoticeEvent[] | undefined {
+	if (current.key === parked.key) return parked.notices;
 	const store = current.store as typeof current.store & {
 		importedWorkerId?(sourceKey: string, sourceWorkerId: string): string | undefined;
 	};
@@ -100,12 +100,6 @@ function mapParkedFleet(current: FleetSession, parked: ParkedFleet): Pick<Parked
 		}
 		return mapped.get(id);
 	};
-	const ids: string[] | undefined = parked.ids && [];
-	for (const id of parked.ids ?? []) {
-		const target = find(id);
-		if (!target) return undefined;
-		ids!.push(target);
-	}
 	const notices: ChristinaNoticeEvent[] = [];
 	for (const notice of parked.notices) {
 		if (!isChristinaWorkerNoticeEvent(notice)) continue;
@@ -113,7 +107,7 @@ function mapParkedFleet(current: FleetSession, parked: ParkedFleet): Pick<Parked
 		if (!target) return undefined;
 		notices.push(target === notice.workerId ? notice : { ...notice, workerId: target });
 	}
-	return { ids, notices };
+	return notices;
 }
 
 /**
@@ -841,16 +835,10 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 				{ cwd: ctx.cwd, mainSessionFile: sessionFile, legacyWindowsKey }, binding);
 			fleet = shared.fleet = current;
 			const replay: Array<{ parked: ParkedFleet; notices: ChristinaNoticeEvent[] }> = [];
-			const importedIds: string[] = [];
-			let hasHotIds = false;
 			for (const parked of departing) {
-				const mapped = mapParkedFleet(current, parked);
-				if (!mapped) continue; // An unproven alias stays parked for a later import.
-				if (mapped.ids) {
-					hasHotIds = true;
-					importedIds.push(...mapped.ids);
-				}
-				replay.push({ parked, notices: mapped.notices });
+				const notices = mapParkedNotices(current, parked);
+				if (!notices) continue; // An unproven alias stays parked for a later import.
+				replay.push({ parked, notices });
 			}
 			if (ephemeral) {
 				shared.activeEphemeralKey = storageKey;
@@ -859,21 +847,11 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			attachGlobalSignalHandlers();
 			if (config.warning) ctx.ui.notify(config.warning, "warning");
 			current.bind(binding);
-			// A retained roster may be live, restoring, or settled and empty.
-			// Only a newly opened roster should begin a new restoration.
-			const restoration = retained ? current.restoration : current.restore(hasHotIds ? importedIds : undefined);
-			const failures = restoration ? await restoration : [];
+			// A retained fleet keeps its original writers. A newly opened fleet
+			// only loads saved slots, including when reopening a parked archive.
 			if (!stillCurrent() || fleet !== current) return false;
-			if (failures.length) {
-				const details = failures.map(({ workerId, error }) => `${workerId}: ${error}`).join("; ");
-				ctx.ui.notify(`Christina Mode activated with worker startup failures (${details}).`, "warning");
-			}
-			const resumeNotice = buildRosterReadyEvent(
-				current.roster.liveIds(),
-				failures.length ? failures : undefined,
-			);
-			// Pi can restore the branch's tool loadout during the worker handshake.
-			// Recheck the effective allowlist before committing christina state.
+			const resumeNotice = buildRosterReadyEvent(current.roster.liveIds());
+			// Recheck the tool policy before committing the binding.
 			requireChristinaTools();
 			if (activation.persistEntry) tryAppendSessionState(true, true);
 			if (!stillCurrent() || fleet !== current) return false;
@@ -884,7 +862,6 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			pendingResumeNotice = resumeNotice;
 			activeInSession = true;
 			claimed.activation = undefined;
-			current.acknowledgeRestoration();
 			current.commitBinding();
 			for (const { parked, notices } of replay) {
 				if (parked.key !== current.key && parked.notices.length > 0) {
@@ -904,7 +881,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		} catch (error) {
 			if (!stillCurrent()) return false;
 			const failed = current ?? retained;
-			const keepIntent = Boolean(stopTimedOut || retained || handoff || current?.restoration);
+			const keepIntent = Boolean(stopTimedOut || retained || handoff || current);
 			claimed.activation = keepIntent ? activation : carriedActivation;
 			if (failed && shared.fleet === failed) {
 				fleet = undefined;

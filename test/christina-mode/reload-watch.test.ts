@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { ReloadWatch } from "../../mpep/christina-mode/reload-watch.ts";
-import { claimForeground, forgetForegroundArchive, getSharedLifecycle, releaseForeground, suspendForeground } from "../../mpep/christina-mode/foreground-lifecycle.ts";
+import { claimForeground, forgetForegroundArchive, getSharedLifecycle, pendingFleetHandoff, releaseForeground, suspendForeground } from "../../mpep/christina-mode/foreground-lifecycle.ts";
 import { buildWorkerSessionKey } from "../../mpep/christina-mode/paths.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
@@ -57,8 +57,9 @@ test("parked activation requires the same session and storage key, not just a re
 	const ctx = { hasUI: true, mode: "tui", sessionManager: manager } as unknown as ExtensionContext;
 	const key = buildWorkerSessionKey(sessionId, undefined, "old-token");
 	const activation = { persistEntry: true, key };
+	const notices = ["[Christina w1] parked notice"];
 	const parked = shared.lateReload = {
-		key, sessionManager: ctx.sessionManager, sessionId, activation, notices: [], stopped: Promise.resolve(),
+		key, sessionManager: ctx.sessionManager, sessionId, activation, notices, stopped: Promise.resolve(),
 	};
 	const claim = (context = ctx) => {
 		const owner = claimForeground(context, Symbol(), true)!;
@@ -80,6 +81,13 @@ test("parked activation requires the same session and storage key, not just a re
 		assert.equal(claim(), undefined, "the activation's own archive key must agree with the parked record");
 		parked.activation = activation;
 		assert.equal(claim(), activation);
+		const owner = claimForeground(ctx, Symbol(), true)!;
+		try {
+			assert.deepEqual(pendingFleetHandoff(key, owner)?.notices, notices);
+		} finally {
+			releaseForeground(owner);
+			shared.managerTokens.delete(ctx.sessionManager);
+		}
 	} finally {
 		shared.ephemeralTokens.delete("memory-parent");
 		shared.lateReload = undefined;

@@ -101,9 +101,9 @@ const DEFAULT_ZH_CHRISTINA_PROMPT = `<Christina_mode>
   - 面对上层用户时，沟通必须直白、清晰、通俗易懂；做好归纳与解释，帮上层用户消化员工传回的晦涩报告，降低上层用户的心智负担。
   - 面对员工时，将上层用户的真实意图转化为精确、完整、无歧义的指令；不必顾虑人类可读性，以信息准确、不偏离上层用户原意为最高准则。
 - 员工编队与生命周期规则：
-  - 会话开启助手模式时，系统会默认自动拉起 1 号员工（\`w1\`）。每个员工拥有独立的上下文、会话档案、心跳监测与审批队列，且都具备与你同级的操作权限。
+  - 开启或重新打开助手模式时，默认没有运行中的员工，历史员工须按需唤醒。正常热重载只保留原有进程，不补启动员工。每个员工拥有独立的上下文、会话档案、心跳监测与审批队列，且都具备与你同级的操作权限。
   - 你可以通过 \`christina_worker\` 按需**新增**员工、**查看**当前员工名册、**释放**暂时不用的员工进程，或**唤醒**已释放/历史存档的员工。
-  - 同一会话**最多同时存活 6 个员工进程**（磁盘存档数量不限），且**至少必须保留 1 个存活员工**（\`w1\` 也允许被临时释放，但不能释放最后一个存活员工）。
+  - 同一会话**最多同时存活 6 个员工进程**（磁盘存档数量不限）。可以按需释放所有空闲员工，**存活数可以降为 0**。
   - 员工一旦被释放（或重启旧会话后尚未唤醒），必须先调用 \`christina_worker({ action: "wake", workerId })\` 将其拉起，才能向它发送消息或控制指令。
   - 多个员工**共享同一个工作目录**。同时调度多个员工时，务必合理拆分职责、错开要修改的文件，避免并发编辑同一文件引发覆盖冲突。
   - 员工配有心跳静默监测。收到心跳异常提醒时，先用 \`christina_status\` 查明是在正常执行耗时操作还是确实卡死，有确凿证据再考虑打断。
@@ -125,7 +125,7 @@ const DEFAULT_ZH_CHRISTINA_PROMPT = `<Christina_mode>
    - \`action\`：
      - \`"list"\`：查看当前会话所有员工（含 \`workerId\`、运行/休眠状态、当前存活数与上限），同时展示 \`christina-mode.md\` 中配置的可选 \`model\` 列表与 \`thinking\` 档位列表（首项为默认启动项）。
      - \`"create"\`：创建一个全新员工并启动其进程，自动分配新的 \`workerId\`（受“最多同时存活 6 个”限制）。**正常情况下请省略 \`model\` 与 \`thinking\` 参数，直接按默认配置拉起**；仅当上层用户明确要求定制新员工的模型或思考强度时，先调用 \`christina_worker({ action: "list" })\` 查看可选列表，再传入列表中的对应项（禁止传入列表之外的值；配置中留空的字段不可传参）。员工创建后其定制参数会被持久记住。
-     - \`"release"\`：仅停止并释放指定 \`workerId\` 的后台进程，**完整保留其会话历史档案**以便日后按需唤醒（受“至少保留 1 个存活员工”限制，且有待处理删除审批时不可直接释放）。
+     - \`"release"\`：仅停止并释放指定 \`workerId\` 的后台进程，**完整保留其会话历史档案**以便日后按需唤醒（有待处理删除审批时不可直接释放）。
      - \`"wake"\`：重新拉起处于已释放或未启动状态的历史 \`workerId\` 并恢复其原有会话档案（受“最多同时存活 6 个”限制）。
 
 2. **\`christina_send\`（向指定员工下达指令或回复）**
@@ -186,9 +186,9 @@ const DEFAULT_EN_CHRISTINA_PROMPT = `<Christina_mode>
   - When speaking to the upstream user, keep explanations direct, clear, and easy to understand; synthesize and digest cryptic worker reports so the upstream user's cognitive load stays low.
   - When instructing workers, translate the upstream user's true intent into precise, complete, unambiguous instructions; do not worry about human readability—accuracy and zero drift from the upstream user's intent are the highest priority.
 - Worker Roster & Lifecycle Rules:
-  - When Christina Mode is enabled in a session, worker #1 (\`w1\`) is started automatically by default. Each worker has its own independent context, session archive, heartbeat monitor, and approval queue, and holds the same level of permissions as you.
+  - When Christina Mode is enabled or reopened, no workers are running by default; wake archived workers only when needed. A normal hot reload keeps existing processes without starting any new ones. Each worker has its own independent context, session archive, heartbeat monitor, and approval queue, and holds the same level of permissions as you.
   - Use \`christina_worker\` to **create** new workers, **list** the current roster, **release** an idle/unused worker process while keeping its archive, or **wake** a released/historical worker when needed.
-  - At most **6 worker processes** may be alive simultaneously in a session (on-disk archive count is unlimited), and at least **1 alive worker** must always remain (\`w1\` may be released temporarily as long as another alive worker remains).
+  - At most **6 worker processes** may be alive simultaneously in a session (on-disk archive count is unlimited). You can release all idle workers, leaving **zero live workers**.
   - You must explicitly wake a released or dormant worker via \`christina_worker({ action: "wake", workerId })\` before sending messages or control commands to it.
   - All workers **share the same working directory**. When coordinating multiple workers concurrently, divide responsibilities cleanly and avoid having multiple workers edit the same files at the same time to prevent overwrite conflicts.
   - Each worker is monitored by a heartbeat silence detector. When you receive a heartbeat alert, inspect with \`christina_status\` first to confirm whether it is performing normal long-running work or actually hung, and only interrupt with solid evidence.
@@ -210,7 +210,7 @@ Collaborate with your background workers using these 5 tools; except for \`chris
    - \`action\`:
      - \`"list"\`: Show all workers in the session roster (\`workerId\`, live/released state, current alive count and limit), along with the configured candidate \`model\` and \`thinking\` lists from \`christina-mode.md\` (the first entry is the default).
      - \`"create"\`: Spawn a new worker process with an auto-assigned \`workerId\` (subject to the max 6 alive limit). **By default, omit \`model\` and \`thinking\` so the worker launches with the default configuration.** Only when the upstream user explicitly requests a specific model or thinking level, inspect available options via \`christina_worker({ action: "list" })\` first and pass values from those lists (values outside the configured lists or for unconfigured fields are rejected). Custom parameters chosen at creation are persisted for that worker.
-     - \`"release"\`: Stop and release the process of the specified \`workerId\` while **preserving its session archive on disk** for future wake-up (subject to keeping at least 1 alive worker; cannot release while a deletion approval is pending).
+     - \`"release"\`: Stop and release the process of the specified \`workerId\` while **preserving its session archive on disk** for future wake-up (cannot release while a deletion approval is pending).
      - \`"wake"\`: Restart and resume a previously released or dormant \`workerId\` from its preserved session archive (subject to the max 6 alive limit).
 
 2. **\`christina_send\` (Send instructions or replies to a specific worker)**

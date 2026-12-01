@@ -377,8 +377,11 @@ test("each terminal run is recorded once even when a follow-up outruns the idle 
 		else process.env.PI_CODING_AGENT_DIR = previous;
 		rmSync(root, { recursive: true, force: true });
 	});
-	assert.deepEqual(await fleet.restore(), []);
 	fleet.commitBinding();
+	const empty = await fleet.roster.manage("list");
+	assert.equal(empty.aliveCount, 0);
+	assert.deepEqual(empty.workers, []);
+	assert.equal((await fleet.roster.manage("create")).workerId, "w1");
 	// Read through a separate storage handle rather than the fleet's retry queue.
 	const saved = () => ChristinaUnreadEvents.open(fleet.store).list("w1").map(event => event.message);
 	f.inject({ type: "agent_start" });

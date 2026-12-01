@@ -50,7 +50,7 @@ test("legacy session-state retry distinguishes an unknown branch from a safe sib
 	assert.equal(isCurrentBranchUnsafeLegacy(undefined, record, ctx({ getBranch: () => [{ id: "sibling" }] })), false);
 });
 
-test("RPC subprocesses: release/wake, isolated reload ownership, degraded start and cold reopen", async (t) => {
+test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold reopen", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "christina-session-test-"));
 	const previousDir = process.env.PI_CODING_AGENT_DIR;
 	const previousArgv = process.argv;
@@ -66,7 +66,6 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 	try {
 		const { default: install } = await import("../../mpep/christina-mode/index.ts");
 		const { ChristinaWorkerManager } = await import("../../mpep/christina-mode/worker/index.ts");
-		const { FleetSession } = await import("../../mpep/christina-mode/fleet-session.ts");
 		const { writePluginStates } = await import("../../mpep/manager/preferences.ts");
 		const notices: string[] = [];
 		const deliveries: { triggerTurn: boolean }[] = [];
@@ -82,7 +81,7 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 		const managers = [newManager(false), newManager(true)];
 		const open = async (reason: string, ephemeral = false, excludeTool = false, options: {
 			mode?: "print" | "tui"; independent?: boolean; deferStart?: boolean;
-			expectInactive?: boolean; expectStartupFailure?: boolean; expectWarning?: RegExp;
+			expectInactive?: boolean; expectWarning?: RegExp;
 			failPreBind?: boolean; install?: typeof install; promptSession?: { isIdle: boolean };
 			customOverlay?: boolean; readModel?: () => ExtensionContext["model"];
 		} = {}) => {
@@ -91,7 +90,6 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 			const tools = new Map<string, { execute: (...args: unknown[]) => Promise<{ content: { text: string }[]; details: Record<string, unknown> }> }>();
 			let active: string[] = [];
 			let failPreBind = false;
-			let toolBlocked = excludeTool;
 			let panel: { handleInput(data: string): void; render(width: number): string[] } | undefined;
 			let shortcut: ((ctx: ExtensionContext) => void | Promise<void>) | undefined;
 			let inputHostReads = 0;
@@ -110,7 +108,7 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 					if (failPreBind) { failPreBind = false; throw new Error("test pre-bind failure"); }
 					return active;
 				},
-				setActiveTools: (names: string[]) => { active = names.filter(name => !toolBlocked || name !== "christina_control"); },
+				setActiveTools: (names: string[]) => { active = names.filter(name => !excludeTool || name !== "christina_control"); },
 				sendMessage: (message: { content: string }, options: { triggerTurn: boolean }) => {
 					notices.push(message.content);
 					deliveries.push(options);
@@ -142,7 +140,6 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 				await emit("session_start", { reason });
 				if (options.expectWarning) assert.match(warnings.join("\n"), options.expectWarning);
 				else if (excludeTool) assert.match(warnings.join("\n"), /required tools are excluded/);
-				else if (options.expectStartupFailure) assert.match(warnings.join("\n"), /w1: .*worker refused test startup/);
 				else assert.equal(warnings.length, 0, warnings.join("\n"));
 				assert.equal(active.length, excludeTool || options.expectInactive ? 0 : 5);
 			};
@@ -161,12 +158,13 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 				assert.ok(inputHostReads > before, "the panel sees the actual overlay's input host");
 				if (input) panel.handleInput(input);
 			};
-			const enableFromPanel = () => {
-				void pressShortcut();
-				usePanel("\r");
-			};
 			const call = (name: string, params: object) => tools.get(name)!.execute("test-call", params, undefined, undefined, ctx);
 			const manage = (action: string, workerId?: string) => call("christina_worker", { action, ...(workerId ? { workerId } : {}) });
+			const roster = async () => {
+				const { details } = await manage("list");
+				const workers = details.workers as { workerId: string; state: string }[];
+				return { aliveCount: details.aliveCount, workers: workers.map(({ workerId, state }) => [workerId, state]) };
+			};
 			const summary = async (workerId: string) => (await call("christina_status", { workerId, view: "summary" })).content[0].text;
 			const identity = async (id: string) => {
 				const text = await summary(id);
@@ -197,13 +195,16 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 				}));
 			};
 			return {
-				call, manage, summary, close, identity, start, emit, enableFromPanel, unread, pressShortcut, usePanel,
+				call, manage, roster, summary, close, identity, start, emit, unread, pressShortcut, usePanel,
 				activeTools: () => active,
-				setToolBlocked: (blocked: boolean) => { toolBlocked = blocked; },
 			};
 		};
 
+		const emptyRoster = { aliveCount: 0, workers: [] };
+		const releasedPair = { aliveCount: 0, workers: [["w1", "released"], ["w2", "released"]] };
 		let host = await open("startup");
+		assert.deepEqual(await host.roster(), emptyRoster, "first activation must not allocate or start w1");
+		assert.equal((await host.manage("create")).details.workerId, "w1");
 		const first = await host.identity("w1");
 		const independent = { mode: "print", independent: true, expectInactive: true } as const;
 		await (await open("startup", false, false, independent)).close("quit");
@@ -270,16 +271,58 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 		await host.call("christina_control", { workerId: "w1", action: "reset" });
 		assert.notEqual((await host.identity("w1")).session, first.session);
 		assert.deepEqual(await host.identity("w2"), second, "reset must not affect a sibling");
+		await host.manage("release", "w1");
+
+		// Foreground compaction holds delivery even after a worker's notice becomes durable.
+		await host.emit("session_before_compact");
+		await host.call("christina_send", { workerId: "w2", message: "before-last-release" });
+		const readLastReport = async () => (await host.unread("w2")).filter(event => event.message.includes("before-last-release"));
+		let lastReport = await readLastReport();
+		for (let n = 0; n < 50 && !lastReport.length; n++) {
+			await delay(30);
+			lastReport = await readLastReport();
+		}
+		assert.equal(lastReport.length, 1);
+		const deliveredLastReport = () => notices.flatMap(raw => parseWakeupBatch(raw).events).filter(event =>
+			"workerId" in event && event.workerId === "w2" && event.eventType === "worker_finished"
+			&& event.untrustedPreview?.text.includes("before-last-release"),
+		);
+		assert.equal(deliveredLastReport().length, 0);
+		// The report is durable before the worker's idle probe finishes. Retry
+		// only the pre-dispatch busy refusal; release must still enforce it.
+		for (let attempt = 0; ; attempt++) {
+			try {
+				assert.equal((await host.manage("release", "w2")).details.aliveCount, 0);
+				break;
+			} catch (error) {
+				if (attempt >= 50 || !(error instanceof Error) || !error.message.includes("Worker has active, queued, or pending work")) throw error;
+				await delay(30);
+			}
+		}
+		assert.deepEqual(await host.roster(), releasedPair);
+		assert.deepEqual(await readLastReport(), lastReport);
+		assert.equal(deliveredLastReport().length, 0);
+		await host.emit("session_compact_failed"); // Clear the hold without emitting an unrelated success reminder.
+		for (let n = 0; n < 50 && !deliveredLastReport().length; n++) await delay(30);
+		assert.equal(deliveredLastReport().length, 1, "releasing the last worker must not discard its pending notice");
+
+		await host.close("reload");
+		host = await open("reload");
+		assert.deepEqual(await host.roster(), releasedPair, "retained reload must keep zero live workers");
+		assert.deepEqual(await readLastReport(), lastReport);
 		await host.close("quit");
 		host = await open("startup");
-		assert.equal((await host.manage("list")).details.aliveCount, 1);
-		assert.match(await host.summary("w2"), /released/i);
+		assert.deepEqual(await host.roster(), releasedPair, "cold reopen must not start archived workers");
+		assert.deepEqual(await readLastReport(), lastReport);
 		assert.deepEqual((await host.unread("w2")).filter(event => event.message.includes("during-reload")), hotEvents);
 		const noticesBeforeConsume = notices.length;
 		await host.call("christina_status", { workerId: "w2", view: "unread", consumeIds: [hotEvents[0].id] });
 		assert.ok(!(await host.unread("w2")).some(event => event.id === hotEvents[0].id));
-		assert.equal((await host.manage("create")).details.workerId, "w3");
 		assert.deepEqual(notices.slice(noticesBeforeConsume), [], "neither reading nor consuming unread events re-delivers them");
+		await host.manage("wake", "w2");
+		assert.equal((await host.identity("w2")).session, second.session);
+		assert.equal((await host.manage("release", "w2")).details.aliveCount, 0, "last release also works after an explicit wake");
+		assert.equal((await host.manage("create")).details.workerId, "w3");
 		await host.close("quit");
 
 		// The live prompt wrapper must survive the reload and ignore unrelated agent events.
@@ -292,13 +335,17 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 			},
 		});
 		host = await open("startup", true, false, { promptSession });
-		await host.manage("create");
+		assert.equal((await host.manage("create")).details.workerId, "w1");
+		const ephemeralW1 = await host.identity("w1");
+		assert.equal((await host.manage("create")).details.workerId, "w2");
 		const ephemeralW2 = await host.identity("w2");
 		const oldPrompt = promptSession.prompt("old preflight");
 		await host.close("reload");
 		promptSession.prompt = (text: string) => new Promise<void>(resolve => { settlePrompt.set(text, resolve); });
 		try {
 			host = await open("reload", true, false, { promptSession });
+			assert.deepEqual(await host.identity("w1"), ephemeralW1);
+			assert.deepEqual(await host.identity("w2"), ephemeralW2, "a retained reload keeps both original worker processes");
 			const newPrompt = promptSession.prompt("new preflight");
 			settlePrompt.get("old preflight")!();
 			await oldPrompt;
@@ -337,7 +384,6 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 			const parked = getSharedLifecycle().lateReload;
 			assert.ok(parked);
 			assert.equal(getSharedLifecycle().fleet, undefined, "failed pre-bind must park the retained roster");
-			assert.deepEqual(parked.ids, ["w1", "w2"]);
 			assert.deepEqual(parked.notices, [parkedNotice]);
 
 			await host.close("reload");
@@ -358,29 +404,24 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 			await parked.stopped;
 
 			await host.close("reload");
-			const interrupted = t.mock.method(FleetSession.prototype, "restore", async () => {
-				throw new Error("test uncommitted restoration");
-			});
-			try {
-				host = await open("reload", true, false, { expectInactive: true, expectWarning: /test uncommitted restoration/ });
-				assert.deepEqual(getSharedLifecycle().lateReload?.ids, ["w1", "w2"]);
-				assert.deepEqual(getSharedLifecycle().lateReload?.notices, [parkedNotice]);
-				assert.ok(!notices.some(notice => notice.includes("parked-pre-bind-notice")));
-			} finally { interrupted.mock.restore(); }
-
-			await host.close("reload");
 			host = await open("reload", true);
 			assert.equal(getSharedLifecycle().lateReload, undefined, "only committed activation consumes the handoff");
+			assert.deepEqual(await host.roster(), releasedPair, "parked handoff reopens archives without launching workers");
+			const replayed = () => notices.flatMap(raw => parseWakeupBatch(raw).events).filter(event =>
+				"summary" in event && event.summary === parkedNotice.summary,
+			);
+			for (let n = 0; n < 50 && !replayed().length; n++) await delay(30);
+			assert.deepEqual(replayed(), [parkedNotice], "the parked notice is replayed once, with its structured payload intact");
+			await host.manage("wake", "w2");
 			assert.equal((await host.identity("w2")).session, ephemeralW2.session);
-			for (let n = 0; n < 50 && !notices.some(notice => notice.includes("parked-pre-bind-notice")); n++) await delay(30);
-			assert.equal(notices.filter(notice => notice.includes("parked-pre-bind-notice")).length, 1);
 		} finally { confirmStop(); }
 
 		await host.close("reload");
 		host = await open("reload", true, true);
 		await host.close("reload");
 		host = await open("reload", true);
-		assert.equal((await host.manage("list")).details.aliveCount, 2);
+		assert.deepEqual(await host.roster(), releasedPair, "a blocked tool loadout must not cause a worker to restart on retry");
+		await host.manage("wake", "w2");
 		assert.equal((await host.identity("w2")).session, ephemeralW2.session);
 
 		// Disable the plugin after parking the ephemeral fleet, then re-enable it.
@@ -392,23 +433,14 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 		await host.close("reload");
 		writePluginStates({ "christina-mode": true });
 		host = await open("reload", true);
-		assert.equal((await host.manage("list")).details.aliveCount, 1);
-		assert.equal((await host.manage("create")).details.workerId, "w2", "purged handoff must not restore old roster membership");
-		assert.notEqual((await host.identity("w2")).session, ephemeralW2.session);
+		assert.deepEqual(await host.roster(), emptyRoster, "re-enabling must not restore membership from the purged ephemeral handoff");
+		assert.equal((await host.manage("create")).details.workerId, "w1");
+		assert.notEqual((await host.identity("w1")).session, ephemeralW1.session);
 		await host.close("quit");
 
 		const persisted = managers[0].getEntries();
 		persisted.push(stateEntry(false));
-		const startReady = ChristinaWorkerManager.prototype.startReady;
-		let hitHandshake!: () => void;
-		let releaseHandshake!: () => void;
-		const handshakeEntered = new Promise<void>(resolve => { hitHandshake = resolve; });
-		const handshakeGate = new Promise<void>(resolve => { releaseHandshake = resolve; });
-		const paused = t.mock.method(ChristinaWorkerManager.prototype, "startReady", async function(this: InstanceType<typeof ChristinaWorkerManager>) {
-			hitHandshake();
-			await handshakeGate;
-			return startReady.call(this);
-		});
+		const starts = t.mock.method(ChristinaWorkerManager.prototype, "startReady");
 		try {
 			let liveModelId = "session-start-model";
 			const sampledModels: string[] = [];
@@ -420,85 +452,51 @@ test("RPC subprocesses: release/wake, isolated reload ownership, degraded start 
 				},
 			});
 			let shortcutModelReads = 0;
-			await host.pressShortcut(() => { shortcutModelReads++; });
-			liveModelId = "model-at-confirmation";
+			const opening = host.pressShortcut(() => { shortcutModelReads++; });
 			host.usePanel("\r");
-			await handshakeEntered;
-			assert.equal(shortcutModelReads, 0, "activation samples the live runner, not the shortcut snapshot");
-			assert.ok(sampledModels.length);
-			assert.deepEqual(new Set(sampledModels), new Set(["model-at-confirmation"]));
-			await host.close("reload");
-			assert.equal(persisted.at(-1)?.data.enabled, false);
-			const claimed = await open("reload", false, false, { deferStart: true });
-			const starting = claimed.start();
-			await claimed.emit("session_tree"); // Pi can remove the christina tool loadout before restore settles.
-			releaseHandshake();
-			await starting;
-			host = claimed;
-			assert.equal(paused.mock.callCount(), 1, "only the reloaded binding commits the same activation");
+			await opening;
+			for (let n = 0; n < 50 && !persisted.at(-1)?.data.enabled; n++) await delay(30);
 			assert.equal(persisted.at(-1)?.data.enabled, true);
+			assert.deepEqual(await host.roster(), { aliveCount: 0, workers: [...releasedPair.workers, ["w3", "released"]] });
+			assert.equal(starts.mock.callCount(), 0, "manual activation must commit without a worker handshake");
+
+			liveModelId = "model-at-wake";
+			sampledModels.length = 0;
+			await host.manage("wake", "w1");
+			assert.equal(shortcutModelReads, 0, "explicit wake uses the live runner, not the shortcut snapshot");
+			assert.deepEqual(new Set(sampledModels), new Set(["model-at-wake"]));
+			assert.equal(starts.mock.callCount(), 1);
+			await host.close("quit");
+
+			persisted.length = 0;
+			saveChristinaPreferences({ defaultEnabled: true });
+			host = await open("startup");
+			const releasedArchive = { aliveCount: 0, workers: [...releasedPair.workers, ["w3", "released"]] };
+			assert.deepEqual(await host.roster(), releasedArchive);
+			assert.deepEqual(persisted, [stateEntry(true)]);
+			await host.close("reload");
+			host = await open("reload");
+			assert.deepEqual(await host.roster(), releasedArchive);
+			assert.equal(starts.mock.callCount(), 1, "default activation and its reload must not call startReady");
 		} finally {
-			releaseHandshake();
-			paused.mock.restore();
+			starts.mock.restore();
+			saveChristinaPreferences({ defaultEnabled: false });
 		}
-		await host.close("quit");
 
 		const fail = t.mock.method(ChristinaWorkerManager.prototype, "startReady", async () => {
 			throw new Error("worker refused test startup");
 		});
 		try {
-			host = await open("startup", false, false, { expectStartupFailure: true });
-			assert.equal((await host.manage("list")).details.aliveCount, 0);
+			await assert.rejects(() => host.manage("wake", "w1"), /worker refused test startup/);
 			assert.match(await host.summary("w1"), /worker refused test startup/);
 			await host.close("reload");
 			host = await open("reload");
-			assert.equal(fail.mock.callCount(), 1, "a settled, empty hot roster must not restart w1");
+			assert.equal((await host.roster()).aliveCount, 0);
+			assert.equal(fail.mock.callCount(), 1, "reload must not retry a failed explicit launch");
 			assert.match(await host.summary("w1"), /worker refused test startup/);
 		} finally { fail.mock.restore(); }
 		await host.call("christina_control", { workerId: "w1", action: "restart" });
-		assert.equal((await host.manage("list")).details.aliveCount, 1, "degraded activation leaves recovery tools usable");
-		await host.close("quit");
-
-		// Default-on in-flight activation has no explicit state to fall back to.
-		// The retired runner must not append false; the new runner must recheck
-		// the allowlist after the handshake before committing true.
-		persisted.length = 0;
-		saveChristinaPreferences({ defaultEnabled: true });
-		let entered!: () => void;
-		let resume!: () => void;
-		const enteredRestore = new Promise<void>(resolve => { entered = resolve; });
-		const resumeRestore = new Promise<void>(resolve => { resume = resolve; });
-		const restore = t.mock.method(ChristinaWorkerManager.prototype, "startReady", async function (this: InstanceType<typeof ChristinaWorkerManager>) {
-			entered();
-			await resumeRestore;
-			return startReady.call(this);
-		});
-		try {
-			const departing = await open("startup", false, false, { deferStart: true });
-			const starting = departing.emit("session_start", { reason: "startup" });
-			await enteredRestore;
-			await departing.close("reload");
-			host = await open("reload", false, false, {
-				deferStart: true, expectInactive: true, expectWarning: /Required christina tools are excluded.*christina_control/i,
-			});
-			const rechecking = host.start();
-			host.setToolBlocked(true);
-			await host.emit("session_tree");
-			resume();
-			await Promise.all([starting, rechecking]);
-			assert.deepEqual(persisted, [], "neither a stale auto-start nor a newly blocked binding persists a state");
-			const parked = getSharedLifecycle().lateReload;
-			assert.ok(parked);
-			await parked.stopped;
-			host.setToolBlocked(false);
-			host.enableFromPanel();
-			for (let attempt = 0; attempt < 60 && !persisted.length; attempt++) await delay(50);
-			assert.deepEqual(persisted, [stateEntry(true)], "only the successful explicit retry commits");
-		} finally {
-			resume();
-			restore.mock.restore();
-			saveChristinaPreferences({ defaultEnabled: false });
-		}
+		assert.equal((await host.roster()).aliveCount, 1, "explicit recovery remains available after launch failure");
 		await host.close("quit");
 
 		// A competing TUI that missed session_start can use Alt+R after the

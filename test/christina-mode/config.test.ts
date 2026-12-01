@@ -171,6 +171,18 @@ test("retains backward compatibility for scalar and empty model/thinking fields 
 	assert.match(partial.warning ?? "", /Unsupported thinking level "bogus"/);
 });
 
+test("built-in prompts distinguish explicit worker startup and zero-worker release", () => {
+	const zh = getBuiltInPrompts("zh-CN").christinaPrompt;
+	assert.match(zh, /默认没有运行中的员工/);
+	assert.match(zh, /存活数可以降为 0/);
+	assert.doesNotMatch(zh, /自动拉起 1 号员工|至少.*保留 1 个存活员工/);
+
+	const en = getBuiltInPrompts("en").christinaPrompt;
+	assert.match(en, /no workers are running by default/);
+	assert.match(en, /zero live workers/);
+	assert.doesNotMatch(en, /started automatically by default|at least (?:\*\*)?1 alive worker/);
+});
+
 test("default prompt templates guide the agent to omit model/thinking by default and inspect list when customizing", () => {
 	for (const locale of ["en", "zh-CN"] as const) {
 		const { christinaPrompt } = getBuiltInPrompts(locale);

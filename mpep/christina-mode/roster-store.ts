@@ -851,15 +851,6 @@ export class ChristinaRosterStore {
 		return this.importRoutes.get(`${sanitizeId(sourceKey)}/${sourceWorkerId}`);
 	}
 
-	/** An empty hot handoff restores w1 even in a legacy roster with sparse IDs. */
-	reserveDefault(): string {
-		this.assertOpen();
-		const slot = workerDir(this.key, "w1", this.launchCwd);
-		fs.mkdirSync(this.dir, { recursive: true });
-		if (!diskIds(this.dir).includes("w1")) fs.mkdirSync(slot);
-		return "w1";
-	}
-
 	allocate(): string {
 		this.assertOpen();
 		const id = this.nextId();

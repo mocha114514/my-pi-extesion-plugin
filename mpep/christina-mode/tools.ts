@@ -565,7 +565,7 @@ export function registerChristinaTools(
 			"List christina workers, their statuses, the live count versus the process limit, and configured launch options. Create a worker with a fresh session " +
 			"(omit model/thinking for default launch; pass values from the configured lists shown by action='list' only when the user requests custom settings), " +
 			"release an idle worker to stop its process and archive its saved session, or wake an archived worker with the same workerId and saved history. " +
-			"Release requires at least one live worker to remain and is blocked by pending approvals or unsettled approval submissions. " +
+			"Release is blocked by pending approvals or unsettled approval submissions. " +
 			"Release is not deletion; wake does not replay interrupted work. Release and wake require an exact workerId. " +
 			"For a crashed worker use christina_control with action='restart'; wake is for released workers.",
 		promptSnippet: "list christina workers/launch options, create a worker, or release and wake an archived worker",

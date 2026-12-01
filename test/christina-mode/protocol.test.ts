@@ -71,6 +71,14 @@ test("wakeup batch formatting wraps worker and roster_ready events into a single
 	}
 });
 
+test("an empty roster is ready without suggesting a worker ID", () => {
+	const ready = buildRosterReadyEvent([]);
+	assert.ok(isChristinaNoticeEvent(ready));
+	assert.deepEqual(ready.liveWorkers, []);
+	assert.equal(ready.failedWorkers, undefined);
+	assert.deepEqual(ready.nextActions, [{ tool: "christina_worker", args: { action: "list" } }]);
+});
+
 test("tool success/error envelope builders and error code classification stay consistent", () => {
 	const okText = formatToolSuccessJson({
 		tool: "christina_worker",

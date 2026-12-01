@@ -103,8 +103,8 @@ test("fleet wake, retry, and cold recovery use one stable ID per notification", 
 		changed() {},
 	};
 	const fleet = fixture.open("unread-wakeup-routing", binding);
-	assert.deepEqual(await fleet.restore(), []);
 	fleet.commitBinding();
+	assert.equal((await fleet.roster.manage("create")).workerId, "w1");
 	const dir = fleet.store.archiveDirectory;
 	const snapshot = join(dir, "christina-unread-events.json");
 	const journal = join(dir, "christina-unread-pending.json");
@@ -168,8 +168,8 @@ test("mixed retained managers are reconciled even when the fleet already lists u
 		wake: (event: ChristinaNoticeEvent) => delivered.push(event), changed() {},
 	};
 	const fleet = fixture.open("mixed-managers", binding);
-	assert.deepEqual(await fleet.restore(), []);
 	fleet.commitBinding();
+	const peer = (await fleet.roster.manage("create")).workerId!;
 	const old = (await fleet.roster.manage("create")).workerId!;
 	const manager = fleet.roster.getWorker(old);
 	const hooks = manager["hooks"];
@@ -193,7 +193,7 @@ test("mixed retained managers are reconciled even when the fleet already lists u
 	assert.equal(new Set(fleet.listUnread(old).map(event => event.id)).size, 2);
 	assert.deepEqual(delivered, [displayOnly, expectedEvent, expectedEvent]);
 	await assert.rejects(fleet.roster.useWorker(old, () => {}, "tree identity"), /previous christina runtime/i);
-	assert.equal(await fleet.roster.useWorker("w1", current => current.workerId, "tree identity"), "w1");
+	assert.equal(await fleet.roster.useWorker(peer, current => current.workerId, "tree identity"), peer);
 });
 
 test("cross-key structured notices use persisted migration receipts and preserve repeated occurrences", (t) => {
@@ -285,117 +285,19 @@ test("fleet stopped waits for child cleanup and its own roster lease tombstone",
 	}
 });
 
-test("fleet restoration resumes pending targets on the matching binding without restarting ready workers", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "christina-fleet-restore-"));
-	const previousDir = process.env.PI_CODING_AGENT_DIR;
-	process.env.PI_CODING_AGENT_DIR = dir;
-	try {
-		const key = "fleet-restore";
-		const store = ChristinaRosterStore.open(key, dir, { cwd: dir });
-		assert.equal(store.allocate(), "w1");
-		assert.equal(store.allocate(), "w2");
-		assert.equal(store.allocate(), "w3");
-		store.close();
+test("a zero-slot fleet holds its roster lease until retirement", async (t) => {
+	const fixture = isolatedFleet(t);
+	const fleet = fixture.open("zero-slot-lease", idleBinding);
+	fleet.commitBinding();
+	assert.deepEqual(fleet.store.ids(), []);
+	assert.deepEqual(fleet.roster.managers(), []);
+	assert.equal(ChristinaRosterStore.current(fleet.key, fixture.dir), fleet.store);
 
-		let enter!: () => void;
-		let finish!: () => void;
-		const entered = new Promise<void>(resolve => { enter = resolve; });
-		const startup = new Promise<void>(resolve => { finish = resolve; });
-		const made: string[] = [];
-		const make = (id: string, startReady: () => Promise<void>) => {
-			made.push(id);
-			return {
-				startReady, hasLiveProcess: () => true, getSnapshot: () => ({ alive: true, status: "idle" }),
-				isCleanupCompleted: () => true, disposeAsync: async () => {},
-			} as unknown as ChristinaWorkerManager;
-		};
-		const fleet = FleetSession.open(key, true, dir, { cwd: dir }, {
-			make: id => make(`old:${id}`, async () => { enter(); await startup; }),
-			wake() {}, changed() {},
-		});
-		try {
-			const restoring = fleet.restore(["w1", "w2", "w3"]);
-			await entered;
-			fleet.detach();
-			finish();
-			await nextTick();
-			assert.deepEqual(made, ["old:w1"]);
-			assert.deepEqual(fleet.handoffIds(), ["w1", "w2", "w3"]);
-			fleet.bind({
-				make: id => make(`new:${id}`, async () => { if (id === "w2") throw new Error("failed startup"); }),
-				wake() {}, changed() {},
-			});
-			assert.equal(fleet.restoration, restoring);
-			const failures = await restoring;
-			assert.deepEqual(failures.map(({ workerId }) => workerId), ["w2"]);
-			assert.deepEqual(made, ["old:w1", "new:w2", "new:w3"]);
-			assert.deepEqual(fleet.roster.liveIds(), ["w1", "w3"]);
-			assert.deepEqual(fleet.handoffIds(), ["w1", "w3"], "a settled failure is no longer a pending target");
-		} finally {
-			finish();
-			fleet.retire();
-			fleet.store.close();
-		}
-	} finally {
-		if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-		else process.env.PI_CODING_AGENT_DIR = previousDir;
-		rmSync(dir, { recursive: true, force: true });
-	}
-});
-
-test("a cold allocation failure before target selection does not park an empty roster", async (t) => {
-	const fleet = isolatedFleet(t).open("unselected-cold-target", idleBinding);
-	t.mock.method(fleet.store, "allocate", () => { throw new Error("default slot was not allocated"); });
-	await assert.rejects(fleet.restore(), /default slot was not allocated/);
-	assert.equal(fleet.handoffIds(), undefined);
-	fleet.retire();
-});
-
-test("a pending cold restore parks its real archive ID and a settled failure parks an empty roster", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "christina-fleet-actual-target-"));
-	const previousDir = process.env.PI_CODING_AGENT_DIR;
-	process.env.PI_CODING_AGENT_DIR = dir;
-	try {
-		const key = "fleet-actual-target";
-		const store = ChristinaRosterStore.open(key, dir, { cwd: dir });
-		assert.equal(store.allocate(), "w1");
-		assert.equal(store.allocate(), "w2");
-		store.close();
-		rmSync(workerDir(key, "w1", dir), { recursive: true });
-
-		let enter!: () => void;
-		let fail!: (error: Error) => void;
-		const entered = new Promise<void>(resolve => { enter = resolve; });
-		const startup = new Promise<void>((_, reject) => { fail = reject; });
-		const fleet = FleetSession.open(key, true, dir, { cwd: dir }, {
-			make: id => {
-				assert.equal(id, "w2");
-				return {
-					startReady: () => { enter(); return startup; },
-					hasLiveProcess: () => false,
-					getSnapshot: () => ({ alive: false, status: "starting" }),
-					isCleanupCompleted: () => true,
-					disposeAsync: async () => {},
-				} as unknown as ChristinaWorkerManager;
-			},
-			wake() {}, changed() {},
-		});
-		try {
-			const restoration = fleet.restore();
-			await entered;
-			assert.deepEqual(fleet.handoffIds(), ["w2"]);
-			fail(new Error("test startup failure"));
-			const failures = await restoration;
-			assert.deepEqual(failures.map(({ workerId }) => workerId), ["w2"]);
-			assert.match(failures[0].error, /test startup failure/);
-			assert.deepEqual(fleet.handoffIds(), [], "a settled restore does not infer a default worker");
-		} finally {
-			fleet.retire();
-			fleet.store.close();
-		}
-	} finally {
-		if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-		else process.env.PI_CODING_AGENT_DIR = previousDir;
-		rmSync(dir, { recursive: true, force: true });
-	}
+	const { stopped } = retireFleet(fleet, false);
+	await stopped;
+	assert.equal(ChristinaRosterStore.current(fleet.key, fixture.dir), undefined);
+	const successor = fixture.open(fleet.key, idleBinding);
+	successor.commitBinding();
+	assert.deepEqual(successor.store.ids(), []);
+	assert.deepEqual(successor.roster.liveIds(), []);
 });

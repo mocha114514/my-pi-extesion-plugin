@@ -419,7 +419,7 @@ test("the new christina_send rejects reserved commands before leasing a retained
 		async sendInstruction(message: string) { received.push(message); return "Dispatched by predecessor."; },
 	} as unknown as ChristinaWorkerManager;
 	const roster = new ChristinaRoster({ ids: () => ["w1"], allocate: () => assert.fail("Unexpected allocation") }, () => oldManager, () => {});
-	await roster.restore();
+	await roster.manage("wake", "w1");
 	ChristinaRoster.adopt(roster, () => assert.fail("Old manager must be retained"));
 	assert.equal(roster.getWorker("w1"), oldManager);
 	const { execute, lookups } = fixture({ useWorker: (_ctx, id, operation) => roster.useWorker(id, operation) });
@@ -485,7 +485,7 @@ test("a release in progress wins over the temporary archive fence and shutdown u
 			throw new Error("release fixture did not prove archive identity");
 		},
 	}) as unknown as ChristinaWorkerManager, () => {});
-	await roster.restore(["w1", "w2"]);
+	await roster.manage("wake", "w2");
 	const { execute } = fixture({ getRow: (_ctx, id) => roster.row(id), manage: (_ctx, ...args) => roster.manage(...args) });
 	const release = execute("christina_worker", { action: "release", workerId: "w2" });
 	const rejected = expectToolError(release, {

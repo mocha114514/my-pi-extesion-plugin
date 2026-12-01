@@ -121,7 +121,8 @@ function setup(initialIds: string[] = [], configure?: (manager: FakeManager) => 
 
 test("each takeover checks the actual manager stamp and recovery replaces only the predecessor", async () => {
 	const { roster, created } = setup(["w1", "w2"]);
-	await roster.restore(["w1", "w2"]);
+	await roster.manage("wake", "w1");
+	await roster.manage("wake", "w2");
 	const [current, legacy] = created;
 	Object.assign(current, { [TREE_INSTANCE_PROTOCOL]: true });
 	Object.assign(legacy, { [TREE_INSTANCE_PROTOCOL]: false });
@@ -143,30 +144,25 @@ test("each takeover checks the actual manager stamp and recovery replaces only t
 	assert.equal(await roster.useWorker("w1", manager => manager, "tree identity"), current);
 });
 
-test("cold restore starts just w1 or the first archive; hot restore starts only its exact IDs", async () => {
-	const cold = setup(["w3", "w1", "w2"]);
-	await cold.roster.restore();
-	assert.deepEqual(cold.roster.liveIds(), ["w1"]);
-	assert.deepEqual(cold.created.map(({ id }) => id), ["w1"]);
-
-	const fallback = setup(["w3", "w2"]);
-	await fallback.roster.restore();
-	assert.deepEqual(fallback.roster.liveIds(), ["w3"]);
-
+test("fresh and archived rosters stay at zero until an explicit create or wake", async () => {
 	const fresh = setup();
-	await fresh.roster.restore();
-	assert.deepEqual(fresh.ids, ["w1"], "a new cold roster creates its default worker");
+	const empty = await fresh.roster.manage("list");
+	assert.equal(empty.aliveCount, 0);
+	assert.deepEqual(empty.workers, []);
+	assert.deepEqual(fresh.ids, []);
+	assert.deepEqual(fresh.created, []);
+	assert.equal((await fresh.roster.manage("create")).workerId, "w1");
 	assert.deepEqual(fresh.roster.liveIds(), ["w1"]);
 
-	const hot = setup(["w1", "w2", "w3"]);
-	await hot.roster.restore(["w3", "w2"]);
-	assert.deepEqual(hot.created.map(({ id }) => id), ["w3", "w2"]);
-	assert.deepEqual(hot.roster.liveIds(), ["w2", "w3"]);
-	assert.equal(hot.roster.row("w1").state, "released");
-	assert.throws(() => hot.roster.getWorker("w1"), /wake/i);
-	await assert.rejects(hot.roster.useWorker("w1", () => assert.fail("archive was used")), /wake/i);
-	await assert.rejects(hot.roster.recover("w1", "restart"), /wake/i);
-	assert.equal(hot.created.length, 2);
+	const archived = setup(["w1", "w2", "w3"]);
+	const parked = await archived.roster.manage("list");
+	assert.equal(parked.aliveCount, 0);
+	assert.deepEqual(parked.workers, ["w1", "w2", "w3"].map(workerId => ({ workerId, state: "released" })));
+	assert.deepEqual(archived.created, []);
+	assert.equal((await archived.roster.manage("wake", "w3")).workerId, "w3");
+	assert.deepEqual(archived.created.map(({ id }) => id), ["w3"]);
+	assert.deepEqual(archived.roster.liveIds(), ["w3"]);
+	assert.deepEqual(archived.ids, ["w1", "w2", "w3"]);
 });
 
 test("membership is read once, then updated in memory when allocating", async () => {
@@ -174,7 +170,7 @@ test("membership is read once, then updated in memory when allocating", async ()
 	const { roster } = state;
 	assert.deepEqual(roster.rows().map(({ workerId }) => workerId), ["w5", "w2"]);
 	assert.equal(roster.row("w2").state, "released");
-	await roster.restore();
+	await roster.manage("wake", "w5");
 	assert.deepEqual(roster.liveIds(), ["w5"]);
 	const created = await roster.manage("create");
 	assert.equal(created.workerId, "w6");
@@ -225,24 +221,35 @@ test("concurrent creates respect the six-process cap without allocating an extra
 	assert.equal(ids.length, 6);
 });
 
-test("crashed workers do not qualify as the live worker that must remain after release", async () => {
-	const { roster, created } = setup(["w1", "w2"]);
-	await roster.restore(["w1", "w2"]);
-	created[1].crash(false);
-	assert.equal(roster.row("w2").state, "crashed");
-	assert.equal((await roster.manage("list")).aliveCount, 2);
-	await assert.rejects(roster.manage("release", "w1"), /at least one live/);
-	created[0].crash();
-	await assert.rejects(roster.manage("release", "w2"), /at least one live/);
-	await roster.recover("w1", "restart");
-	created[1].crash();
-	await roster.manage("release", "w2");
-	assert.deepEqual(roster.liveIds(), ["w1"]);
+test("releasing the last worker leaves zero processes and permits an explicit wake or create", async () => {
+	const { roster, created, ids } = setup();
+	assert.equal((await roster.manage("create")).workerId, "w1");
+	const released = await roster.manage("release", "w1");
+	assert.equal(released.workerId, "w1");
+	assert.equal(released.aliveCount, 0);
+	assert.deepEqual(released.workers, [{ workerId: "w1", state: "released" }]);
+	assert.deepEqual(roster.liveIds(), []);
+	assert.deepEqual(roster.managers(), []);
+	assert.equal(created.length, 1, "release must not start a replacement");
+
+	const woke = await roster.manage("wake", "w1");
+	assert.equal(woke.workerId, "w1");
+	assert.equal(woke.aliveCount, 1);
+	assert.deepEqual(ids, ["w1"]);
+	assert.notEqual(created[0], created[1]);
+
+	assert.equal((await roster.manage("release", "w1")).aliveCount, 0);
+	const replacement = await roster.manage("create");
+	assert.equal(replacement.workerId, "w2");
+	assert.equal(replacement.aliveCount, 1);
+	assert.equal(roster.row("w1").state, "released");
+	assert.deepEqual(roster.liveIds(), ["w2"]);
 });
 
-test("leases exclude release, releasing excludes commands, and unrelated commands remain concurrent", async () => {
+test("leases exclude release on the same worker, but unrelated commands and recovery remain concurrent", async () => {
 	const { roster, created } = setup(["w1", "w2"]);
-	await roster.restore(["w1", "w2"]);
+	await roster.manage("wake", "w1");
+	await roster.manage("wake", "w2");
 	const send = gate();
 	const leased = roster.useWorker("w1", () => send.wait);
 	assert.equal(await roster.useWorker("w2", (worker) => worker.getSnapshot().sessionId), "w2");
@@ -266,27 +273,43 @@ test("leases exclude release, releasing excludes commands, and unrelated command
 	assert.equal((await roster.manage("list")).aliveCount, 2);
 	await assert.rejects(roster.useWorker("w1", () => assert.fail("releasing worker was used")), /releasing/);
 	await assert.rejects(roster.recover("w1", "reset"), /releasing/);
-	await assert.rejects(roster.recover("w2", "restart"), /at least one live/);
 	assert.equal(await roster.useWorker("w2", (worker) => worker.getSnapshot().sessionId), "w2");
-	stop.open();
-	await releasing;
-});
-
-test("a starting worker does not qualify as the live peer when releasing", async () => {
-	const { roster, created } = setup(["w1", "w2"]);
-	await roster.restore(["w1", "w2"]);
 	const ready = gate();
 	created[1].onRecover = () => ready.wait;
 	const recovery = roster.recover("w2", "restart");
-	assert.equal(roster.row("w2").state, "starting");
-	assert.equal((await roster.manage("list")).aliveCount, 2);
-	await assert.rejects(roster.manage("release", "w1"), /at least one live/);
-	const wakeWhileRestarting = await roster.manage("wake", "w2");
-	assert.equal(wakeWhileRestarting.workers.find(row => row.workerId === "w2")?.state, "starting");
-	assert.deepEqual(created[1].recoveryActions, ["restart"], "wake reports the existing transition without starting a second child");
-	ready.open();
-	await recovery;
-	assert.equal((await roster.manage("release", "w1")).aliveCount, 1);
+	try {
+		assert.deepEqual(roster.rows().map(({ state }) => state), ["releasing", "starting"]);
+		ready.open();
+		assert.equal(await recovery, "w2: restart");
+		assert.equal(roster.row("w1").state, "releasing");
+	} finally {
+		ready.open();
+		stop.open();
+		await Promise.all([releasing, recovery]);
+	}
+});
+
+test("release can finish while the only peer is recovering, and wake does not duplicate recovery", async () => {
+	const { roster, created } = setup(["w1", "w2"]);
+	await roster.manage("wake", "w1");
+	await roster.manage("wake", "w2");
+	const ready = gate();
+	created[1].onRecover = () => ready.wait;
+	const recovery = roster.recover("w2", "restart");
+	try {
+		assert.equal(roster.row("w2").state, "starting");
+		assert.equal((await roster.manage("list")).aliveCount, 2);
+		const wakeWhileRestarting = await roster.manage("wake", "w2");
+		assert.equal(wakeWhileRestarting.workers.find(row => row.workerId === "w2")?.state, "starting");
+		assert.deepEqual(created[1].recoveryActions, ["restart"], "wake reports the existing transition without starting a second child");
+		assert.equal((await roster.manage("release", "w1")).aliveCount, 1);
+		assert.deepEqual(roster.rows().map(({ state }) => state), ["released", "starting"]);
+		assert.deepEqual(roster.liveIds(), []);
+	} finally {
+		ready.open();
+		await recovery;
+	}
+	assert.deepEqual(roster.liveIds(), ["w2"]);
 });
 
 test("a disconnected child occupies a physical slot and recovery reserves a replacement slot", async () => {
@@ -327,7 +350,7 @@ test("a disconnected child occupies a physical slot and recovery reserves a repl
 
 test("failed wake of a crashed resident preserves its manager and advises explicit restart", async () => {
 	const { roster, created } = setup(["w1"]);
-	await roster.restore();
+	await roster.manage("wake", "w1");
 	const [resident] = roster.managers();
 	created[0].crash();
 	created[0].onRecover = async () => { throw new Error("Recovery failed"); };
@@ -363,26 +386,12 @@ test("startup failures keep diagnostics and reserve a slot until the disconnecte
 	assert.equal(roster.liveIds().length, 6);
 });
 
-test("an explicitly empty hot handoff neither allocates nor restarts a worker", async () => {
-	const fresh = setup();
-	assert.deepEqual(await fresh.roster.restoreDegraded([]), []);
-	assert.deepEqual(fresh.ids, []);
-
-	const { roster, created, ids } = setup(["w1"]);
-	await roster.restore();
-	created[0].crash();
-	assert.deepEqual(await roster.restoreDegraded([]), []);
-	assert.deepEqual(created[0].recoveryActions, []);
-	assert.deepEqual(roster.liveIds(), []);
-	assert.deepEqual(ids, ["w1"]);
-});
-
-test("degraded restore preserves healthy peers and allows explicit reset of the failed slot", async () => {
+test("a failed explicit wake preserves healthy peers and allows explicit reset of the failed slot", async () => {
 	const { roster } = setup(["w1", "w2"], (manager) => {
 		if (manager.id === "w1") manager.onStart = async () => { throw new Error("bad archive"); };
 	});
-	const failures = await roster.restoreDegraded(["w1", "w2"]);
-	assert.deepEqual(failures.map(({ workerId }) => workerId), ["w1"]);
+	await roster.manage("wake", "w2");
+	await assert.rejects(roster.manage("wake", "w1"), /w1.*bad archive/);
 	assert.match(roster.row("w1").startupError ?? "", /bad archive/);
 	assert.deepEqual(roster.liveIds(), ["w2"]);
 	assert.equal(await roster.recover("w1", "reset"), "w1: reset");
@@ -395,7 +404,7 @@ test("cancelling a queued create neither waits for the head nor reserves a slot"
 	const { roster, ids } = setup(["w1"], (manager) => {
 		manager.onStart = async () => { started.open(); await resume.wait; };
 	});
-	const head = roster.restore();
+	const head = roster.manage("wake", "w1");
 	await started.wait;
 	const controller = new AbortController();
 	const queued = roster.manage("create", undefined, controller.signal);
@@ -415,7 +424,7 @@ test("retirement immediately rejects queued work, suppresses callbacks, and reta
 			await boot.wait;
 		};
 	});
-	const restoring = roster.restore();
+	const waking = roster.manage("wake", "w1");
 	await booted.wait;
 	const queued = roster.manage("create");
 	const [manager] = roster.managers();
@@ -429,7 +438,7 @@ test("retirement immediately rejects queued work, suppresses callbacks, and reta
 	assert.deepEqual(roster.managers(), [manager]);
 	assert.deepEqual(ids, ["w1"]);
 	boot.open();
-	await assert.rejects(restoring, /retired/);
+	await assert.rejects(waking, /retired/);
 	assert.equal(observed.length, notifications);
 	assert.deepEqual(roster.managers(), [manager]);
 });
@@ -454,7 +463,7 @@ test("create forwards per-worker launch overrides to the factory and rejects ove
 		() => {},
 	);
 
-	await roster.restore();
+	await roster.manage("wake", "w1");
 	await roster.manage("create", undefined, undefined, { model: "provider/custom", thinking: "low" });
 	assert.deepEqual(seen, [
 		{ id: "w1", overrides: undefined },

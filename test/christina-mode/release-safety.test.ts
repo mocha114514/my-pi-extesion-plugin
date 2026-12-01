@@ -531,10 +531,10 @@ test("release drops the lease of a confirmed-dead crashed worker without respawn
 	assert.equal(exists(manager, "commit-seen"), false);
 });
 
-test("uncertain shutdown counts toward capacity but is not a healthy peer, and a later crash stays visible", async t => {
+test("uncertain shutdown blocks its own release and consumes capacity without blocking a peer's release", async t => {
 	const f = fixture(t);
 	const roster = new ChristinaRoster(f.store, f.make, () => {});
-	await roster.restore();
+	await roster.manage("create");
 	await roster.manage("create");
 	const worker = roster.getWorker("w1");
 	f.mark(worker, "uncertain");
@@ -543,7 +543,10 @@ test("uncertain shutdown counts toward capacity but is not a healthy peer, and a
 	assert.ok(new ChristinaLifecycleLock(file(worker, WORKER_LEASE_DIR)).activePid());
 	assert.deepEqual(roster.liveIds(), ["w2"]);
 	assert.equal((await roster.manage("list")).aliveCount, 2);
-	await assert.rejects(roster.manage("release", "w2"), /at least one live christina worker must remain/);
+	assert.equal((await roster.manage("release", "w2")).aliveCount, 1);
+	assert.equal(roster.row("w2").state, "released");
+	assert.deepEqual(roster.liveIds(), []);
+	await assert.rejects(roster.manage("release", "w1"), /shutdown is uncertain/);
 
 	const tools = new Map<string, { execute: (...args: unknown[]) => Promise<{ content: Array<{ text: string }> }> }>();
 	const capture: Pick<ExtensionAPI, "registerTool"> = {
@@ -566,7 +569,7 @@ test("uncertain shutdown counts toward capacity but is not a healthy peer, and a
 	assert.deepEqual(listJson.data.workers[0]?.nextAction, {
 		tool: "christina_control", args: { action: "restart", workerId: "w1" },
 	});
-	for (let i = 0; i < 4; i++) await roster.manage("create");
+	for (let i = 0; i < 5; i++) await roster.manage("create");
 	await assert.rejects(roster.manage("create"), /process limit \(6\)/);
 
 	f.mark(worker, "crash-now");
@@ -587,7 +590,7 @@ test("an idle or cold-start worker with an archive fence reports manual recovery
 	const cold = f.make(coldId);
 	setReleaseIdentityUnresolved(cold.dir, true);
 	const roster = new ChristinaRoster(f.store, id => id === coldId ? cold : f.make(id), () => {});
-	await roster.restore([idleId]);
+	await roster.manage("wake", idleId);
 	const idle = roster.getWorker(idleId);
 	assert.equal(idle.getSnapshot().archiveRecoveryBlocked, undefined);
 	setReleaseIdentityUnresolved(idle.dir, true);

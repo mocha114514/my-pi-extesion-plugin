@@ -12,7 +12,6 @@ import { ChristinaUnreadEvents, type ChristinaUnreadEvent, type ChristinaUnreadP
 import type { ChristinaWorkerHooks, ChristinaWorkerManager, WorkerLaunchOverrides } from "./worker/index.ts";
 
 const RELOADING = "Christina roster is reloading; retry once the session is ready.";
-type RestoreFailures = Awaited<ReturnType<ChristinaRoster["restoreDegraded"]>>;
 const MANAGER_UNREAD_HOOK = Symbol.for("mpep.christina-mode.unread-hook.v3");
 const RUN_COMPLETION_HOOK = Symbol.for("mpep.christina-mode.run-completion-hook.v2");
 const NOTICE_IMPORT_BATCHES = Symbol.for("mpep.christina-mode.notice-import-batches.v1");
@@ -60,10 +59,9 @@ export class FleetSession {
 	private unreadFailure?: string;
 	private forwardingUnread?: { manager: ChristinaWorkerManager; payload: ChristinaWorkerEventPayload };
 	private retired = false;
+	// Only a retained fleet from before explicit-only startup can have these.
 	private resumeRestore?: () => void;
-	private missedBindings?: Set<string>;
-	private restoringIds?: Set<string>;
-	private restoreTask?: Promise<RestoreFailures>;
+	private restoreTask?: Promise<unknown>;
 	private stopped?: Promise<void>;
 
 	readonly key: string;
@@ -86,8 +84,13 @@ export class FleetSession {
 	/** Preserve the live objects: running RPC callbacks and queued mutations
 	 * close over their identities. Never replace the worker or store prototypes. */
 	static adopt(fleet: FleetSession, _launchCwd?: string): FleetSession {
-		if (typeof fleet.restore !== "function") fleet.detach(); // Cancel the original abandonment timer.
 		if (Object.getPrototypeOf(fleet) !== FleetSession.prototype) {
+			fleet.detach(); // Also cancels the oldest runtime's abandonment timer.
+			// Replacing the roster prototype removes the automatic restore entry
+			// points. A predecessor task may still settle an already-dispatched
+			// start, but cannot allocate or start another slot through our roster.
+			void fleet.restoreTask?.catch(() => {});
+			fleet.restoreTask = undefined;
 			Object.setPrototypeOf(fleet, FleetSession.prototype);
 		}
 		fleet.reconcileManagers();
@@ -109,10 +112,7 @@ export class FleetSession {
 	}
 
 	private createManager(id: string, launchOverrides?: WorkerLaunchOverrides): ChristinaWorkerManager {
-		if (!this.binding) {
-			this.missedBindings?.add(id);
-			throw new Error(RELOADING);
-		}
+		if (!this.binding) throw new Error(RELOADING);
 		const wake = (payload: ChristinaWorkerEventPayload) => {
 			if (this.recordUnread(id, manager, payload)) this.deliverWorkerWake(id, manager, payload);
 		};
@@ -285,50 +285,6 @@ export class FleetSession {
 		this.bindingCommitted = false;
 	}
 
-	/** Both front ends share one restoration. A queued worker may reach the
-	 * factory between bindings; only that transient failure should be retried. */
-	restore(hot?: readonly string[]): Promise<RestoreFailures> {
-		if (this.restoreTask) return this.restoreTask;
-		this.restoringIds = hot === undefined ? undefined : new Set(hot);
-		this.restoreTask = (async () => {
-			const failures: RestoreFailures = [];
-			let targets = hot;
-			try {
-				while (!this.retired) {
-					if (!this.binding) await new Promise<void>(resolve => { this.resumeRestore = resolve; });
-					if (this.retired) break;
-					const missed = this.missedBindings = new Set<string>();
-					const attempt = await this.roster.restoreDegraded(targets, {
-						selected: ids => { this.restoringIds = new Set(ids); },
-						settled: id => { if (!missed.has(id)) this.restoringIds?.delete(id); },
-					});
-					targets = attempt.filter(({ workerId }) => missed.has(workerId)).map(({ workerId }) => workerId);
-					failures.push(...attempt.filter(({ workerId }) => !missed.has(workerId)));
-					if (!targets.length) return failures;
-				}
-				throw new Error("Christina roster was retired during restoration.");
-			} finally {
-				this.missedBindings = undefined;
-				// Do not turn a cold allocation failure before target selection into
-				// an explicitly empty hot handoff. A retry still needs the default slot.
-				this.restoringIds?.clear();
-			}
-		})();
-		return this.restoreTask;
-	}
-
-	get restoration(): Promise<RestoreFailures> | undefined { return this.restoreTask; }
-
-	acknowledgeRestoration(): void { this.restoreTask = undefined; }
-
-	/** Undefined means an in-flight cold start has not picked a target yet. */
-	handoffIds(): string[] | undefined {
-		const resident = this.roster.rows().filter(({ state }) => state === "live" || state === "starting")
-			.map(({ workerId }) => workerId);
-		if (!resident.length && this.restoreTask && !this.restoringIds) return undefined;
-		return [...new Set([...resident, ...(this.restoringIds ?? [])])];
-	}
-
 	takeNotices(): ChristinaNoticeEvent[] { return this.notices.splice(0); }
 
 	/** Transfer any notices already waiting for foreground compaction/tree navigation. */
@@ -350,6 +306,7 @@ export class FleetSession {
 		for (const manager of this.roster.managers()) binding.refresh?.(manager);
 		this.stageBinding(binding);
 		this.tryFlushUnread();
+		// Unblock an old, detached restore task so it can exit without retrying.
 		this.resumeRestore?.();
 		this.resumeRestore = undefined;
 		binding.changed();

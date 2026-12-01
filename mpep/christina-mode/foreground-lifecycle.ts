@@ -52,7 +52,6 @@ export interface ForegroundOwner {
 
 export interface ParkedFleet {
 	key: string;
-	ids?: string[];
 	notices: ChristinaNoticeEvent[];
 	stopped: Promise<void>;
 	// The predecessor did not record the manager. For its record only, the
@@ -513,13 +512,12 @@ export function retireFleet(fleet: FleetSession, sync: boolean, keepArchive = fa
 }
 
 /** A failed or abandoned hot handoff is not a real session exit. Keep its
- * archives and desired membership available for a later same-session reload. */
+ * archives and notices available without scheduling any worker restart. */
 export function parkFleet(fleet: FleetSession, owner: ForegroundOwner): Promise<void> {
 	adoptRetainedFleet(fleet);
 	const previous = pendingFleetHandoff(fleet.key, owner);
 	// An attempt that never committed does not replace the original intent.
 	// Preserve its notices as well as any newly buffered by this binding.
-	const ids = previous ? previous.ids : fleet.handoffIds();
 	const notices = [...(previous?.notices ?? []), ...fleet.takeNotices()];
 	const activation = owner.activation;
 	const { disposal, stopped } = retireFleet(fleet, false, true, owner);
@@ -527,7 +525,7 @@ export function parkFleet(fleet: FleetSession, owner: ForegroundOwner): Promise<
 	if (previous) forgetHandoff(previous);
 	if (state.lateReload) state.otherParkedFleets.add(state.lateReload);
 	state.lateReload = {
-		key: fleet.key, ids, notices, stopped,
+		key: fleet.key, notices, stopped,
 		noticeBatchId: previous?.noticeBatchId,
 		sessionManager: owner.sessionManager, sessionId: owner.sessionId,
 		activation: !activation?.key || activation.key === fleet.key ? activation : undefined,

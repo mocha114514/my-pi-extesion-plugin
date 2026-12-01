@@ -127,8 +127,8 @@ export class ChristinaRoster {
 			if (action === "list") return this.result();
 			return this.mutate(async () => {
 				this.assertCapacity();
-				const id = this.allocate();
-				await this.start(id, (manager) => manager.startReady(signal), launchOverrides);
+				const id = this.allocateSlot();
+				await this.startRequestedWorker(id, (manager) => manager.startReady(signal), launchOverrides);
 				return this.result(id);
 			}, signal);
 		}
@@ -141,37 +141,6 @@ export class ChristinaRoster {
 			else await this.wake(workerId, signal);
 			return this.result(workerId);
 		}, signal);
-	}
-
-	async restore(hot?: readonly string[]): Promise<void> {
-		const failures = await this.restoreDegraded(hot);
-		if (failures.length) throw new Error(failures.map(({ workerId, error }) => `${workerId}: ${error}`).join("; "));
-	}
-
-	/** Undefined selects the cold default; an explicit empty handoff stays empty. */
-	restoreDegraded(hot?: readonly string[], progress?: {
-		selected(ids: readonly string[]): void;
-		settled(id: string): void;
-	}): Promise<Array<{ workerId: string; error: string }>> {
-		const previous = hot === undefined ? undefined : [...new Set(hot)];
-		return this.mutate(async () => {
-			const targets = previous ?? [this.ids.has("w1") ? "w1" : this.ids.values().next().value ?? this.allocate()];
-			progress?.selected(targets);
-			const failures: Array<{ workerId: string; error: string }> = [];
-			for (const id of targets) {
-				this.assertActive();
-				try {
-					this.assertKnown(id);
-					await this.start(id, (manager) => manager.startReady());
-				} catch (error) {
-					failures.push({ workerId: id, error: errorMessage(error) });
-				} finally {
-					progress?.settled(id);
-				}
-			}
-			this.assertActive();
-			return failures;
-		});
 	}
 
 	/** Leases prevent release during a command without serializing commands, even on the same worker. */
@@ -197,19 +166,10 @@ export class ChristinaRoster {
 		if (signal?.aborted) throw new Error("Operation aborted.");
 		const prior = this.entries.get(id);
 		if (prior?.failedStart && !prior.manager && !prior.transition) {
-			return this.start(id, (manager) => manager.control(action, signal));
+			return this.startRequestedWorker(id, (manager) => manager.control(action, signal));
 		}
 		const entry = this.requireEntry(id);
 		this.assertCapacity(id);
-		// Releasing excludes the target from live peers immediately. Do not let
-		// a concurrent recovery stop its only remaining live peer from under it.
-		if (
-			[...this.entries.values()].some(({ transition }) => transition === "releasing") &&
-			this.isLive(entry) &&
-			!this.hasOtherLive(id)
-		) {
-			throw new Error(`Cannot ${action} '${id}' while releasing another worker: at least one live christina worker must remain.`);
-		}
 		// Admission and reservation are synchronous, but the command itself does not
 		// hold the global mutation queue or wait for a stalled command on this worker.
 		entry.transition = "starting";
@@ -230,7 +190,7 @@ export class ChristinaRoster {
 				// No yield between removing the confirmed-dead writer and reserving
 				// its exact existing slot. Cancellation after teardown is not rollback.
 				this.entries.delete(id);
-				return await this.start(id, current => current.control(action));
+				return await this.startRequestedWorker(id, current => current.control(action));
 			}
 			const result = await entry.manager.control(action, signal);
 			this.assertActive();
@@ -263,13 +223,6 @@ export class ChristinaRoster {
 		return !current.shutdownUncertain && current.alive && current.status !== "crashed" && current.status !== "starting" && entry.manager.hasLiveProcess();
 	}
 
-	private hasOtherLive(id: string): boolean {
-		for (const [peerId, peer] of this.entries) {
-			if (peerId !== id && this.isLive(peer)) return true;
-		}
-		return false;
-	}
-
 	private result(workerId?: string): RosterResult {
 		this.assertActive();
 		const workers = this.rows();
@@ -300,7 +253,7 @@ export class ChristinaRoster {
 		}
 	}
 
-	private allocate(): string {
+	private allocateSlot(): string {
 		const id = this.store.allocate();
 		if (this.ids.has(id)) throw new Error(`Christina worker ID '${id}' was already allocated.`);
 		this.ids.add(id);
@@ -365,7 +318,7 @@ export class ChristinaRoster {
 		}
 	}
 
-	private async start<T>(
+	private async startRequestedWorker<T>(
 		id: string,
 		operation: (manager: ChristinaWorkerManager) => Promise<T>,
 		launchOverrides?: WorkerLaunchOverrides,
@@ -427,7 +380,7 @@ export class ChristinaRoster {
 		if (entry?.manager?.hasLiveProcess()) return;
 		if (entry?.transition) throw new Error(`Christina worker '${id}' is ${entry.transition}; wait before waking it.`);
 		if (!entry?.manager) {
-			await this.start(id, (manager) => manager.startReady(signal));
+			await this.startRequestedWorker(id, (manager) => manager.startReady(signal));
 			return;
 		}
 		if (entry.failedStart) throw new Error(`Christina worker '${id}' is still cleaning up after a failed start; wait before waking it.`);
@@ -456,17 +409,12 @@ export class ChristinaRoster {
 			throw new Error(`Previous christina runtime for '${id}' cannot prove managed release. Explicitly restart this worker with christina_control before release.`);
 		}
 		if (active.leases > 0) throw new Error(`Christina worker '${id}' has an operation in progress.`);
-		// A physical child being stopped needs a stable live replacement, even if
-		// the target's RPC has already failed. Starting and crashed peers do not count.
 		const snapshot = active.manager.getSnapshot();
 		if (snapshot.shutdownUncertain) {
 			throw new Error(`Cannot release '${id}': shutdown is uncertain. Inspect christina_status and use christina_control({ action: "restart", workerId: ${JSON.stringify(id)} }) to recover before retrying.`);
 		}
 		if (snapshot.pendingApprovals?.length > 0) {
 			throw new Error(`Cannot release '${id}': a deletion approval is pending. Inspect christina_approval({ action: "list", workerId: ${JSON.stringify(id)} }) before retrying.`);
-		}
-		if (active.manager.hasLiveProcess() && !this.hasOtherLive(id)) {
-			throw new Error(`Cannot release '${id}': at least one live christina worker must remain. Use christina_worker({ action: "list" }) to inspect and recover or start another worker.`);
 		}
 		active.transition = "releasing";
 		this.notify();
