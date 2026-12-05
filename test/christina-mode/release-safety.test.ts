@@ -24,7 +24,15 @@ import type { WorkerActivity } from "../../mpep/christina-mode/worker/manager-ac
 import { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager.ts";
 import { META_FILE, WORKER_LEASE_DIR } from "../../mpep/christina-mode/worker/types.ts";
 
-test("legacy v1 release requests are handled with a matching refusal only", async () => {
+test("legacy v1 release requests are handled with a matching refusal only", async t => {
+	const inheritedKey = process.env[RELEASE_PUBLIC_KEY_ENV];
+	// Registering the guard must not bind the test process to the host's release key.
+	delete process.env[RELEASE_PUBLIC_KEY_ENV];
+	t.after(() => {
+		if (inheritedKey === undefined) delete process.env[RELEASE_PUBLIC_KEY_ENV];
+		else process.env[RELEASE_PUBLIC_KEY_ENV] = inheritedKey;
+	});
+
 	type Command = Parameters<ExtensionAPI["registerCommand"]>[1];
 	const commands = new Map<string, Command>();
 	const pi = {

@@ -199,7 +199,8 @@ function applyListPatch(): () => void {
 
 				const taskMarker = item.task ? `[${item.checked ? "x" : " "}] ` : "";
 				const marker = bullet + taskMarker;
-				const firstPrefix = indent + this.theme.listBullet(marker);
+				// Bullet styling can reset the enclosing quote color; restore it before the item text.
+				const firstPrefix = indent + this.theme.listBullet(marker) + (styleContext?.stylePrefix ?? "");
 				const continuationPrefix = indent + " ".repeat(visibleWidth(marker));
 				const itemWidth = Math.max(1, width - visibleWidth(firstPrefix));
 				let renderedAnyLine = false;

@@ -187,6 +187,12 @@ test("MCP ownership follows only the selected stdio transport across extension r
 	fs.writeFileSync(ownerFile, `
 		// MCP servers need attention
 		exports.startConnection = connection => connection.getClient();`);
+	const callerFile = join(chunks, "chunk-caller.js");
+	fs.writeFileSync(callerFile, `
+		exports.open = function (createDefaultTransport, connection) {
+			this.createTransport(createDefaultTransport);
+			return connection.connectOnce();
+		};`);
 
 	const children = new Set<ChildProcess>();
 	const keep = (child: ChildProcess) => {
@@ -205,6 +211,7 @@ test("MCP ownership follows only the selected stdio transport across extension r
 	const ownsMcpChild = installMcpOwnership(canonicalRoot, true);
 	const wrappedSpawn = Reflect.get(ChildProcess.prototype, "spawn");
 	const host = createRequire(entry);
+	assert.equal(host.cache[host.resolve(callerFile)], undefined, "a call site is not the connection implementation");
 	const reloadUrl = new URL("../../mpep/christina-mode/worker/release-mcp.ts?release-scope-unit", import.meta.url);
 	const { installMcpOwnership: reload } = await import(reloadUrl.href) as typeof import("../../mpep/christina-mode/worker/release-mcp.ts");
 	const reloaded = reload(canonicalRoot, true);

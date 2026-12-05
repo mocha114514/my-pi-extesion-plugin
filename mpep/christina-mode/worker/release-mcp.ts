@@ -91,6 +91,7 @@ function mcpSources(root: string, bundle: boolean | undefined) {
 	}
 	if (bundle !== false) {
 		const chunks = path.join(root, "dist", "bundle", "chunks");
+		const connectionFiles: string[] = [];
 		try {
 			for (const name of readdirSync(chunks)) {
 				if (!/^chunk-[\w-]+\.js$/.test(name)) continue;
@@ -99,11 +100,20 @@ function mcpSources(root: string, bundle: boolean | undefined) {
 					if (path.dirname(file) !== chunks) continue;
 					const code = readFileSync(file, "utf8");
 					if (code.includes("MCP stdio transport already started")) mark(file, "transport");
-					if (code.includes("connectOnce()") && code.includes("createDefaultTransport")) mark(file, "connection");
+					// Match the method body, not a call site. Pi 1.8 added protocol and timeout
+					// parameters without changing the default factory or how the connection calls it.
+					if (code.includes("createDefaultTransport") &&
+						/\bconnectOnce\s*\([^(){};]*\)\s*\{/.test(code) &&
+						/\bthis\.createTransport\s*\(/.test(code)) {
+						connectionFiles.push(file);
+					}
 					if (code.includes("MCP servers need attention") && code.includes("startConnection")) mark(file, "owner");
 				} catch { /* An unreadable chunk does not prove any ownership. */ }
 			}
 		} catch { /* Unbundled Pi does not have these chunks. */ }
+		// This only locates the implementation. Runtime ownership still needs the
+		// owner, connection and transport frames; ambiguous bundle matches prove nothing.
+		if (connectionFiles.length === 1) mark(connectionFiles[0], "connection");
 	}
 	return {
 		connections: [...known].filter(([, kinds]) => kinds.has("connection")).map(([file]) => file),
