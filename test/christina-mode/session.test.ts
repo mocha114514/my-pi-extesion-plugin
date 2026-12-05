@@ -10,7 +10,6 @@ import {
 	attachWorkerId,
 	CHRISTINA_PROTOCOL_SOURCE,
 	CHRISTINA_PROTOCOL_VERSION,
-	untrustedText,
 	type ChristinaWakeupBatchEnvelope,
 } from "../../mpep/christina-mode/protocol.ts";
 import { ReloadWatch } from "../../mpep/christina-mode/reload-watch.ts";
@@ -214,55 +213,75 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		const second = await host.identity("w2");
 		assert.notEqual(first.pid, second.pid);
 		const reports = ["w1", "w2"];
-		const receivedReport = (id: string) => notices.some((raw) => {
-			const batch = parseWakeupBatch(raw);
-			return batch.events.some((event) =>
-				"workerId" in event &&
-				event.workerId === id &&
-				event.eventType === "worker_finished" &&
-				Boolean(event.untrustedPreview?.text.includes(`report-${id}`)),
-			);
-		});
+		const completionsFor = (workerId: string) => notices.flatMap(raw => parseWakeupBatch(raw).events)
+			.filter(event => event.eventType === "worker_finished" && event.workerId === workerId && event.outputId);
+		const receivedReport = (workerId: string) => completionsFor(workerId)[0];
+		const readReport = async (workerId: string, outputId: string) => {
+			const result = await host.call("christina_status", { workerId, view: "output", outputId });
+			return JSON.parse(result.content[0].text).data.untrustedOutput.text;
+		};
 		await Promise.all(reports.map(workerId => host.call("christina_send", { workerId, message: `report-${workerId}` })));
 		for (let n = 0; n < 100 && !reports.every(receivedReport); n++) await delay(30);
 		assert.ok(reports.every(receivedReport), notices.join("\n"));
+		for (const id of reports) assert.equal(await readReport(id, receivedReport(id)!.outputId!), `report-${id}`);
+
+		// A second normal completion must not slide the deadline; an approval
+		// bypasses the window without flushing the low-priority batch early.
+		const manager = getSharedLifecycle().fleet!.roster.getWorker("w2");
+		const { hooks } = manager as unknown as { hooks: import("../../mpep/christina-mode/worker/types.ts").ChristinaWorkerHooks };
+		const noticeStart = notices.length;
+		t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+		try {
+			const finish = (summary: string) => hooks.onWakeup({ eventType: "worker_finished", elapsedSeconds: 0,
+				hasTextOutput: false, summary, nextActions: [] });
+			finish("batch-first");
+			t.mock.timers.tick(50);
+			finish("batch-second");
+			hooks.onWakeup({ eventType: "worker_awaiting_deletion_approval", requestId: "test-priority",
+				summary: "urgent-fixture", nextActions: [] });
+			t.mock.timers.tick(1);
+			assert.deepEqual(notices.slice(noticeStart).map(raw => parseWakeupBatch(raw).events.map(event => event.summary)), [["urgent-fixture"]]);
+			t.mock.timers.tick(48);
+			assert.equal(notices.length, noticeStart + 1);
+			t.mock.timers.tick(1);
+			assert.deepEqual(parseWakeupBatch(notices[noticeStart + 1]).events.map(event => event.summary), ["batch-first", "batch-second"]);
+		} finally { t.mock.timers.reset(); }
+
 		await host.manage("release", "w1");
 		await assert.rejects(() => host.call("christina_send", { workerId: "w1", message: "must not run" }), /wake/i);
 
 		await host.emit("before_agent_start", { systemPrompt: "test" });
+		const beforePreflight = completionsFor("w2").length;
 		await host.call("christina_send", { workerId: "w2", message: "during-preflight" });
 		await delay(550);
-		assert.ok(!notices.some(notice => notice.includes("during-preflight")));
+		assert.equal(completionsFor("w2").length, beforePreflight);
 		await host.emit("agent_start");
-		for (let n = 0; n < 50 && !notices.some(notice => notice.includes("during-preflight")); n++) await delay(30);
-		assert.equal(deliveries[notices.findIndex(notice => notice.includes("during-preflight"))]?.triggerTurn, true);
+		for (let n = 0; n < 50 && completionsFor("w2").length === beforePreflight; n++) await delay(30);
+		assert.equal(deliveries.at(-1)?.triggerTurn, true);
+		assert.equal(await readReport("w2", completionsFor("w2").at(-1)!.outputId!), "during-preflight");
 		await host.emit("input");
+		const beforeFailed = completionsFor("w2").length;
 		await host.call("christina_send", { workerId: "w2", message: "failed-preflight" });
-		for (let n = 0; n < 50 && !notices.some(notice => notice.includes("failed-preflight")); n++) await delay(30);
-		assert.equal(deliveries[notices.findIndex(notice => notice.includes("failed-preflight"))]?.triggerTurn, false);
+		for (let n = 0; n < 50 && completionsFor("w2").length === beforeFailed; n++) await delay(30);
+		assert.equal(deliveries.at(-1)?.triggerTurn, false);
+		assert.equal(await readReport("w2", completionsFor("w2").at(-1)!.outputId!), "failed-preflight");
 
+		const beforeReload = completionsFor("w2").length;
 		await host.call("christina_send", { workerId: "w2", message: "during-reload" });
 		await host.close("reload");
 		const reloaded = await open("reload", false, false, { deferStart: true });
 		await (await open("reload", false, false, independent)).close("quit");
 		await (await open("reload", false, false, { independent: true, expectInactive: true })).close("quit");
-		// Earlier host hooks can delay the matching runtime's session_start.
 		await delay(550);
-		assert.ok(!notices.some(notice => notice.includes("during-reload")));
+		assert.equal(completionsFor("w2").length, beforeReload);
 		await reloaded.start();
 		host = reloaded;
-		for (let n = 0; n < 50 && !notices.some(notice => notice.includes("during-reload")); n++) await delay(30);
-		assert.ok(notices.some((raw) => {
-			const batch = parseWakeupBatch(raw);
-			return batch.events.some((event) =>
-				"workerId" in event &&
-				event.workerId === "w2" &&
-				JSON.stringify(event).includes("during-reload"),
-			);
-		}));
+		for (let n = 0; n < 50 && completionsFor("w2").length === beforeReload; n++) await delay(30);
+		const hotOutputId = completionsFor("w2").at(-1)!.outputId!;
+		assert.equal(await readReport("w2", hotOutputId), "during-reload");
 		assert.match(await host.summary("w1"), /released/i);
 		assert.deepEqual(await host.identity("w2"), second, "hot reload retained the original live process");
-		const hotEvents = (await host.unread("w2")).filter(event => event.message.includes("during-reload"));
+		const hotEvents = (await host.unread("w2")).filter(event => event.message.includes(hotOutputId));
 		assert.equal(hotEvents.length, 1, "a hot replay must not record another event");
 		await host.manage("wake", "w1");
 		const resumed = await host.identity("w1");
@@ -276,17 +295,19 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		// Foreground compaction holds delivery even after a worker's notice becomes durable.
 		await host.emit("session_before_compact");
 		await host.call("christina_send", { workerId: "w2", message: "before-last-release" });
-		const readLastReport = async () => (await host.unread("w2")).filter(event => event.message.includes("before-last-release"));
+		const readLastReport = async () => (await host.unread("w2")).filter(event => {
+			const payload = JSON.parse(event.message);
+			return payload.eventType === "worker_finished" && payload.outputId && !completionsFor("w2").some(notice => notice.outputId === payload.outputId);
+		});
 		let lastReport = await readLastReport();
 		for (let n = 0; n < 50 && !lastReport.length; n++) {
 			await delay(30);
 			lastReport = await readLastReport();
 		}
 		assert.equal(lastReport.length, 1);
-		const deliveredLastReport = () => notices.flatMap(raw => parseWakeupBatch(raw).events).filter(event =>
-			"workerId" in event && event.workerId === "w2" && event.eventType === "worker_finished"
-			&& event.untrustedPreview?.text.includes("before-last-release"),
-		);
+		const lastOutputId = JSON.parse(lastReport[0].message).outputId;
+		const exactUnreadReport = async () => (await host.unread("w2")).filter(event => event.message.includes(lastOutputId));
+		const deliveredLastReport = () => completionsFor("w2").filter(event => event.outputId === lastOutputId);
 		assert.equal(deliveredLastReport().length, 0);
 		// The report is durable before the worker's idle probe finishes. Retry
 		// only the pre-dispatch busy refusal; release must still enforce it.
@@ -300,7 +321,8 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 			}
 		}
 		assert.deepEqual(await host.roster(), releasedPair);
-		assert.deepEqual(await readLastReport(), lastReport);
+		assert.deepEqual(await exactUnreadReport(), lastReport);
+		assert.equal(await readReport("w2", lastOutputId), "before-last-release");
 		assert.equal(deliveredLastReport().length, 0);
 		await host.emit("session_compact_failed"); // Clear the hold without emitting an unrelated success reminder.
 		for (let n = 0; n < 50 && !deliveredLastReport().length; n++) await delay(30);
@@ -309,12 +331,14 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		await host.close("reload");
 		host = await open("reload");
 		assert.deepEqual(await host.roster(), releasedPair, "retained reload must keep zero live workers");
-		assert.deepEqual(await readLastReport(), lastReport);
+		assert.deepEqual(await exactUnreadReport(), lastReport);
+		assert.equal(await readReport("w2", lastOutputId), "before-last-release");
 		await host.close("quit");
 		host = await open("startup");
 		assert.deepEqual(await host.roster(), releasedPair, "cold reopen must not start archived workers");
-		assert.deepEqual(await readLastReport(), lastReport);
-		assert.deepEqual((await host.unread("w2")).filter(event => event.message.includes("during-reload")), hotEvents);
+		assert.deepEqual(await exactUnreadReport(), lastReport);
+		assert.equal(await readReport("w2", lastOutputId), "before-last-release");
+		assert.deepEqual((await host.unread("w2")).filter(event => event.message.includes(hotOutputId)), hotEvents);
 		const noticesBeforeConsume = notices.length;
 		await host.call("christina_status", { workerId: "w2", view: "unread", consumeIds: [hotEvents[0].id] });
 		assert.ok(!(await host.unread("w2")).some(event => event.id === hotEvents[0].id));
@@ -351,13 +375,14 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 			await oldPrompt;
 			await host.emit("agent_start");
 			await host.emit("agent_settled");
+			const beforeOverlap = completionsFor("w2").length;
 			await host.call("christina_send", { workerId: "w2", message: "overlapping-preflight" });
 			await delay(250);
-			assert.ok(!notices.some(notice => notice.includes("overlapping-preflight")));
+			assert.equal(completionsFor("w2").length, beforeOverlap);
 			settlePrompt.get("new preflight")!();
 			await newPrompt;
-			for (let n = 0; n < 50 && !notices.some(notice => notice.includes("overlapping-preflight")); n++) await delay(30);
-			assert.ok(notices.some(notice => notice.includes("overlapping-preflight")));
+			for (let n = 0; n < 50 && completionsFor("w2").length === beforeOverlap; n++) await delay(30);
+			assert.equal(await readReport("w2", completionsFor("w2").at(-1)!.outputId!), "overlapping-preflight");
 		} finally { for (const resolve of settlePrompt.values()) resolve(); }
 
 		// An unavailable tool or a failed activation on reload is not a final exit.
@@ -365,9 +390,9 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		const parkedNotice = attachWorkerId("w1", {
 			eventType: "worker_finished",
 			elapsedSeconds: 1,
-			hasTextOutput: true,
+			hasTextOutput: false,
 			summary: "parked-pre-bind-notice",
-			untrustedPreview: untrustedText("parked-pre-bind-notice"),
+			nextActions: [{ tool: "christina_status", args: { workerId: "w1", view: "tree" } }],
 		});
 		shuttingDown.hold([parkedNotice]);
 		let confirmStop!: () => void;

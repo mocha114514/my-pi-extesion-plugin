@@ -30,7 +30,9 @@ export type NavigationResult = {
 
 const MAX_REQUEST_BYTES = 32 * 1024;
 const MAX_COMMAND_BYTES = MAX_REQUEST_BYTES + 4 * 1024;
-const MAX_RECEIPT_BYTES = 1024 * 1024;
+// Match the live receipt cache so large but retainable drafts and summaries can be paged.
+export const MAX_NAVIGATION_RECEIPT_BYTES = 16 * 1024 * 1024;
+const MAX_RECEIPT_BYTES = MAX_NAVIGATION_RECEIPT_BYTES;
 // Reserve room for leaf IDs and diagnostics even if hooks change the landing leaf.
 const MAX_EDITOR_JSON_BYTES = MAX_RECEIPT_BYTES - 16 * 1024;
 const MAX_NONCE_LENGTH = 128;

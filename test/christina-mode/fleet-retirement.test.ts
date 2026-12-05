@@ -13,7 +13,6 @@ import {
 	attachWorkerId,
 	buildRosterReadyEvent,
 	serializeChristinaJson,
-	untrustedText,
 	type ChristinaNoticeEvent,
 	type ChristinaWorkerEventPayload,
 } from "../../mpep/christina-mode/protocol.ts";
@@ -23,9 +22,9 @@ function samplePayload(text: string): ChristinaWorkerEventPayload {
 	return {
 		eventType: "worker_finished",
 		elapsedSeconds: 1,
-		hasTextOutput: true,
+		hasTextOutput: false,
 		summary: `Worker finished: ${text}`,
-		untrustedPreview: untrustedText(text),
+		nextActions: [],
 	};
 }
 import type { ChristinaWorkerHooks, ChristinaWorkerManager } from "../../mpep/christina-mode/worker/index.ts";

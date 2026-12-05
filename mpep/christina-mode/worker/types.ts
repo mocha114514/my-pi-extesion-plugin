@@ -7,6 +7,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { RpcUIResponder } from "../rpc-client.ts";
 import type { ChristinaWorkerEventPayload } from "../protocol.ts";
+import type { WorkerCompletionOutput } from "../output-store.ts";
 import type { DeleteApprovalRequest } from "../../shared/delete-approval.ts";
 import type { NavigationResult } from "./navigation.ts";
 
@@ -54,6 +55,7 @@ export interface PendingWorkerApproval {
 }
 
 export interface LateNavigationReceipt {
+	receiptId?: string;
 	receivedAt: number;
 	/** Worker-supplied data, including the draft (`editorText`) if present. */
 	result: NavigationResult;
@@ -132,8 +134,8 @@ export interface OwnerLock {
 export interface ChristinaWorkerHooks {
 	onWakeup(event: ChristinaWorkerEventPayload): void;
 	onStateChange(): void;
-	/** Record one terminal run synchronously. The returned callback notifies only; it must not record again. */
-	onRunCompletion?(event: ChristinaWorkerEventPayload): (() => void) | void;
+	/** Record a terminal task synchronously. Older managers omit output; the returned callback only notifies. */
+	onRunCompletion?(event: ChristinaWorkerEventPayload, output?: WorkerCompletionOutput): (() => void) | void;
 }
 
 export function canonicalizeFsPath(targetPath: string): string {

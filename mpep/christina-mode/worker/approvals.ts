@@ -16,8 +16,32 @@ import type { RpcUIResponder } from "../rpc-client.ts";
 import type { PendingApprovalEntry, PendingWorkerApproval } from "./types.ts";
 
 interface ApprovalEntry extends PendingApprovalEntry {
+	/** Stable text and the exclusive end of its contiguous delivered prefix. */
+	detailText?: string;
+	deliveredThrough: number;
 	/** Once set, the request still gates new work but is no longer decidable. */
 	inFlight?: WorkerApprovalDelivery;
+}
+
+export interface WorkerApprovalDetail {
+	approval: PendingWorkerApproval;
+	/** JSON of the exact request; offsets are UTF-16 indices into this text. */
+	text: string;
+	deliveredThrough: number;
+	/** Commit only after constructing the tool result. False means stale or noncontiguous. */
+	recordDelivery(offset: number, end: number): boolean;
+}
+
+export class ApprovalDetailsIncompleteError extends Error {
+	readonly requestId: string;
+	readonly nextOffset: number;
+
+	constructor(requestId: string, nextOffset: number) {
+		super(`Read the full details of approval request ${requestId} before approving or denying it. Continue at offset ${nextOffset}.`);
+		this.name = "ApprovalDetailsIncompleteError";
+		this.requestId = requestId;
+		this.nextOffset = nextOffset;
+	}
 }
 
 export type SubmittedWorkerApproval = PendingWorkerApproval & {
@@ -56,7 +80,30 @@ export class WorkerApprovalBroker {
 	}
 
 	list(): PendingWorkerApproval[] {
-		return [...this.pending.values()].filter(entry => !entry.inFlight).map(entry => entry.data);
+		return [...this.pending.values()].filter(entry => !entry.inFlight).map(entry => structuredClone(entry.data));
+	}
+
+	readDetail(requestId: string): WorkerApprovalDetail | undefined {
+		const entry = this.pending.get(requestId);
+		if (!entry || entry.inFlight) return;
+		const text = this.detailText(entry);
+		return {
+			approval: structuredClone(entry.data),
+			text,
+			deliveredThrough: entry.deliveredThrough,
+			recordDelivery: (offset, end) => {
+				if (this.pending.get(requestId) !== entry || entry.inFlight) return false;
+				// Replays may overlap the existing prefix, but a gap never counts as delivered.
+				if (!Number.isInteger(offset) || !Number.isInteger(end) ||
+					offset < 0 || end < offset || end > text.length || offset > entry.deliveredThrough) return false;
+				entry.deliveredThrough = Math.max(entry.deliveredThrough, end);
+				return true;
+			},
+		};
+	}
+
+	private detailText(entry: ApprovalEntry): string {
+		return entry.detailText ??= JSON.stringify(entry.data.request, null, 2);
 	}
 
 	/** Writes are non-retryable as soon as they start. Keep fenced writes
@@ -106,9 +153,9 @@ export class WorkerApprovalBroker {
 			requestedAt: Date.now(),
 			request,
 		};
-		this.pending.set(requestId, { data, respond });
+		this.pending.set(requestId, { data, respond, deliveredThrough: 0 });
 		this.pendingRevision++;
-		return data;
+		return structuredClone(data);
 	}
 
 	async decide(
@@ -117,6 +164,7 @@ export class WorkerApprovalBroker {
 		reason: string,
 		isWorkerAlive: boolean,
 		signal?: AbortSignal,
+		requireCompleteDetails = false,
 	): Promise<SubmittedWorkerApproval> {
 		if (signal?.aborted) throw new Error("Approval tool call was cancelled; no decision was submitted.");
 		if ((decision !== "approve" && decision !== "deny") || !reason.trim()) {
@@ -128,6 +176,9 @@ export class WorkerApprovalBroker {
 		}
 		if (entry.inFlight?.delivery === "submission_unknown") throw new Error(`Submission of approval request ${requestId} is unconfirmed; do not resend it.`);
 		if (entry.inFlight) throw new Error(`A decision for approval request ${requestId} is already being submitted.`);
+		if (requireCompleteDetails && entry.deliveredThrough !== this.detailText(entry).length) {
+			throw new ApprovalDetailsIncompleteError(requestId, entry.deliveredThrough);
+		}
 		const attempt = { requestId, decision, attemptedAt: Date.now() };
 		entry.inFlight = { ...attempt, delivery: "submitting" };
 		try {

@@ -3,14 +3,72 @@ import { dirname, join } from "node:path";
 import { AgentSession, getPackageDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 type Prompt = (...args: unknown[]) => Promise<unknown>;
-interface LiveSession { sessionManager: unknown; prompt: Prompt }
+interface LiveSession {
+	sessionManager: unknown;
+	prompt: Prompt;
+	isIdle: boolean;
+	sendCustomMessage?: unknown;
+	_runAgentPrompt?: unknown;
+	agent?: { state?: { systemPrompt: string } };
+}
 interface Observer { enter(): void; leave(): void }
+
+export interface LegacyPromptObservation {
+	stop(reload?: boolean): (() => void) | undefined;
+	recordPolicyInsertion(input: string, insertion: string): void;
+	sendWakeup(send: () => void): void;
+}
 
 const GATES_SLOT = Symbol.for("mpep.christina-mode.legacy-prompt-gates.v1");
 const globals = globalThis as unknown as Record<symbol, unknown>;
 const gates = (globals[GATES_SLOT] ??= new WeakMap<LiveSession, PromptGate>()) as WeakMap<LiveSession, PromptGate>;
 const GENERATIONS_SLOT = Symbol.for("mpep.christina-mode.legacy-prompt-gate-generations.v1");
 const generations = (globals[GENERATIONS_SLOT] ??= new WeakMap<LiveSession, Set<PromptGate>>()) as WeakMap<LiveSession, Set<PromptGate>>;
+
+interface PolicyInsertion { input: string; insertion: string }
+const INSERTIONS_SLOT = Symbol.for("mpep.christina-mode.legacy-policy-insertions.v1");
+const insertions = (globals[INSERTIONS_SLOT] ??= new WeakMap<LiveSession, PolicyInsertion>()) as WeakMap<LiveSession, PolicyInsertion>;
+
+function supportsStalePolicyRemoval(session: LiveSession): boolean {
+	const { sendCustomMessage, _runAgentPrompt } = session;
+	if (typeof sendCustomMessage !== "function" || typeof _runAgentPrompt !== "function") return false;
+	const send = Function.prototype.toString.call(sendCustomMessage);
+	const run = Function.prototype.toString.call(_runAgentPrompt);
+	// Check the captured host, not just the imported SDK: a bundled host may
+	// actually run a different implementation. Leave unknown paths untouched.
+	return /else\s+if\s*\(options\?\.triggerTurn\)\s*\{\s*await this\._runAgentPrompt\(appMessage\);?\s*\}/.test(send)
+		&& /finally\s*\{\s*this\._systemPromptOverride\s*=\s*(?:undefined|void 0)\s*;/.test(run)
+		&& Object.hasOwn(session, "_systemPromptOverride");
+}
+
+function stripStalePolicy(session: LiveSession): (() => void) | undefined {
+	const recorded = insertions.get(session);
+	if (!recorded || !session.isIdle) return;
+	const override = Object.getOwnPropertyDescriptor(session, "_systemPromptOverride");
+	if (!override || !("value" in override) || override.value !== undefined) return;
+	const state = session.agent?.state;
+	const prompt = state && Object.getOwnPropertyDescriptor(state, "systemPrompt");
+	if (!state || !prompt?.writable || typeof prompt.value !== "string") return;
+
+	// Match at the exact insertion boundary recorded in before_agent_start.
+	// Other handlers can prepend or append text, including their own copy of
+	// the policy. If the boundary disappeared or became ambiguous, do nothing.
+	const { input, insertion } = recorded;
+	const anchor = input + insertion;
+	const text: string = prompt.value;
+	const match = text.indexOf(anchor);
+	if (match < 0 || text.indexOf(anchor, match + 1) >= 0) return;
+	const start = match + input.length;
+	const cleaned = text.slice(0, start) + text.slice(start + insertion.length);
+	state.systemPrompt = cleaned;
+	insertions.delete(session);
+	return () => {
+		if (session.isIdle && state.systemPrompt === cleaned && !insertions.has(session)) {
+			state.systemPrompt = text;
+			insertions.set(session, recorded);
+		}
+	};
+}
 
 type PreflightCallback = (...result: unknown[]) => void;
 type PromptOptions = { preflightResult?: PreflightCallback };
@@ -161,7 +219,7 @@ class PromptGate {
  * AgentSession driving this context's SessionManager. */
 export function observeLegacyPrompt(
 	ctx: ExtensionContext, enter: () => void, leave: () => void,
-): ReturnType<PromptGate["observe"]> | undefined {
+): LegacyPromptObservation | undefined {
 	const prototypes: object[] = [AgentSession.prototype];
 	try {
 		if (dirname(process.argv[1] ?? "").endsWith("bundle")) {
@@ -184,7 +242,28 @@ export function observeLegacyPrompt(
 			try { ctx.isIdle(); } finally { Object.defineProperty(proto, "isIdle", descriptor); }
 			const session = capture.live;
 			if (!session || typeof session.prompt !== "function") continue;
-			return PromptGate.observeSession(session, { enter, leave });
+			const detach = PromptGate.observeSession(session, { enter, leave });
+			let active = true;
+			return {
+				stop(reload) {
+					active = false;
+					return detach(reload);
+				},
+				recordPolicyInsertion(input, insertion) {
+					if (active && insertion) insertions.set(session, { input, insertion });
+				},
+				sendWakeup(send) {
+					let restore: (() => void) | undefined;
+					try {
+						if (active && supportsStalePolicyRemoval(session)) restore = stripStalePolicy(session);
+					} catch { /* Unknown host internals must not prevent wakeup delivery. */ }
+					try { send(); }
+					catch (error) {
+						try { restore?.(); } catch { /* Preserve the dispatch error. */ }
+						throw error;
+					}
+				},
+			};
 		} catch { /* Do not compromise a third-party or frozen session object. */ }
 	}
 	return undefined;

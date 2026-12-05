@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { NavigationReceiptStore } from "../../mpep/christina-mode/navigation-receipts.ts";
 import type { ChristinaRpcClient } from "../../mpep/christina-mode/rpc-client.ts";
 import type { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager.ts";
 import {
@@ -8,6 +9,7 @@ import {
 	encodeNavigationCommand,
 	NAVIGATION_CAPABILITY,
 	NAVIGATION_COMMAND,
+	NAVIGATION_PREFIX,
 	registerWorkerNavigation,
 } from "../../mpep/christina-mode/worker/navigation.ts";
 import { WorkerMutationQueue } from "../../mpep/christina-mode/worker/manager-queue.ts";
@@ -33,6 +35,7 @@ async function managerFixture(client: Record<string, unknown>): Promise<Christin
 		compaction: { pending: undefined },
 		activeRequests: 0,
 		mutations: new WorkerMutationQueue(),
+		navigationReceipts: new NavigationReceiptStore(),
 		hooks: { onStateChange() {} },
 	});
 }
@@ -61,6 +64,33 @@ test("navigation refuses a stale tree or outstanding RPC after preflight without
 	assert.equal(fenced.outcome, "busy");
 	assert.match(fenced.message ?? "", /outstanding RPC commands/);
 	assert.deepEqual(callOrder, ["commands", "state", "outstanding"]);
+});
+
+test("manager exposes a correlated receipt and expires it on a generation change", async () => {
+	const result = { outcome: "noop", targetId, sessionId: newSession, editorText: "historical draft" } as const;
+	const internals = (worker: ChristinaWorkerManager) => worker as unknown as {
+		client: ChristinaRpcClient;
+		handleUIRequest(client: ChristinaRpcClient, message: Record<string, unknown>, respond: () => Promise<boolean>): boolean;
+		advanceGeneration(): void;
+	};
+	const worker = await managerFixture({
+		getCommands: async () => ({ commands: [{ name: NAVIGATION_COMMAND, source: "extension", description: NAVIGATION_CAPABILITY }] }),
+		sendWithTimeout: async () => ({ sessionId: newSession }),
+		hasOutstandingRemoteCommands: () => false,
+		async prompt(command: string) {
+			const nonce = command.slice(command.indexOf(" ") + 1, command.indexOf(":"));
+			const payload = Buffer.from(JSON.stringify(result)).toString("base64url");
+			const { client } = internals(worker);
+			assert.ok(internals(worker).handleUIRequest(client, {
+				method: "notify", message: `${NAVIGATION_PREFIX}${nonce}:${payload}`,
+			}, async () => false));
+		},
+	});
+	const receipt = await worker.navigate({ targetId, expectedSessionId: newSession, expectedInstanceId: instanceId });
+	assert.ok(receipt.receiptId);
+	assert.deepEqual(worker.readNavigationReceipt(receipt.receiptId), result);
+	internals(worker).advanceGeneration();
+	assert.equal(worker.readNavigationReceipt(receipt.receiptId), undefined);
 });
 
 test("a legacy handler with the current command name never receives a v2 request or fences the slot", async () => {

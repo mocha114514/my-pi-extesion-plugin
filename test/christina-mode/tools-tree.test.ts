@@ -3,8 +3,9 @@ import { createHash, createHmac } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import test from "node:test";
-import { formatLatestTurns, formatNodeDetail, formatTreeIndex } from "../../mpep/christina-mode/tree.ts";
+import { buildNodePageData, buildTreeIndexData, formatNodeDetail, formatTreeIndex, formatTreeToolPage } from "../../mpep/christina-mode/tree.ts";
 
+import { pageUtf16Text } from "../../mpep/christina-mode/history-text-page.ts";
 import { ChristinaRpcClient } from "../../mpep/christina-mode/rpc-client.ts";
 import { openTreeChannel, TREE_CHANNEL_PREFIX, type VerifiedTree } from "../../mpep/christina-mode/worker/tree-protocol.ts";
 
@@ -27,16 +28,19 @@ test("inspection follow-ups keep the worker, outline filter, and page size", () 
 		{ role: "assistant", content: "Done" },
 	];
 	const tree = [node(entryId, messages[0]!, [node("tool", messages[1]!, [node("leaf", messages[2]!)])])];
-	const first = JSON.parse(formatTreeIndex(workerId, tree, "leaf", true, 0, 1));
+	const snapshot = { tree, leafId: "leaf", sessionId: oldSession, instanceId: oldInstance };
+	const first = formatTreeToolPage(workerId, snapshot, { includeTools: true, limit: 1 }).data;
 	assert.deepEqual(first.pagination, {
 		hasMore: true,
 		nextOffset: 1,
 		nextAction: {
 			tool: "christina_status",
-			args: { workerId, view: "tree", includeTools: true, offset: 1, limit: 1 },
+			args: { workerId, view: "tree", includeTools: true, offset: 1, limit: 1, treeRevision: first.treeRevision },
 		},
 	});
-	const withTools = JSON.parse(formatTreeIndex(workerId, tree, "leaf", true, 1, 1));
+	const withTools = formatTreeToolPage(workerId, snapshot, {
+		includeTools: true, offset: 1, limit: 1, treeRevision: first.treeRevision,
+	}).data;
 	assert.equal(withTools.entries.some((entry: { entryId: string; role?: string }) => entry.entryId === "tool" && entry.role === "toolResult"), true);
 	const withoutTools = JSON.parse(formatTreeIndex(workerId, tree, "leaf", false, 1, 1));
 	assert.equal(withoutTools.entries.some((entry: { entryId: string }) => entry.entryId === "tool"), false);
@@ -47,17 +51,11 @@ test("inspection follow-ups keep the worker, outline filter, and page size", () 
 	assert.ok(nodePage.page.nextOffset > 0 && nodePage.page.nextOffset <= 500);
 	assert.deepEqual(nodePage.page.nextAction, {
 		tool: "christina_status",
-		args: { workerId, view: "node", entryId, offset: nodePage.page.nextOffset },
+		args: { workerId, view: "node", entryId, offset: nodePage.page.nextOffset, nodeRevision: nodePage.nodeRevision },
 	});
-
-	const latest = JSON.parse(formatLatestTurns(workerId, messages, 2, 250));
-	assert.ok(latest.omittedEarlierChars > 0);
-	assert.deepEqual(latest.nextActions, [
-		{ tool: "christina_status", args: { workerId, view: "tree" } },
-	]);
 });
 
-test("node and latest inspection describe attachments without exposing payloads", () => {
+test("node inspection describes attachments without exposing payloads", () => {
 	const image = { type: "image", data: "RAW_BASE64_SENTINEL", mimeType: "image/png" };
 	const other = { type: "audio", data: "RAW_AUDIO_SENTINEL" };
 	const messages = [
@@ -75,17 +73,7 @@ test("node and latest inspection describe attachments without exposing payloads"
 	assert.match(bodies[2].content, /\[Non-text content omitted\]/);
 	assert.match(bodies[3].content, /assistant caption\n\[Image omitted\]/);
 
-	const rawLatest = formatLatestTurns("w1", messages);
-	const latest = JSON.parse(rawLatest);
-	assert.equal(latest.messages[0].role, "user");
-	assert.equal(latest.messages[0].content, "[Image omitted]");
-	assert.equal(latest.messages[1].role, "toolResult");
-	assert.equal(latest.messages[1].content, "[Image omitted]\ntool caption");
-	assert.equal(latest.messages[2].role, "custom");
-	assert.equal(latest.messages[2].content, "[Non-text content omitted]");
-	assert.equal(latest.messages[3].role, "worker");
-	assert.equal(latest.messages[3].content, "assistant caption\n[Image omitted]");
-	assert.doesNotMatch([...rawBodies, rawLatest].join("\n"), /RAW_BASE64_SENTINEL|RAW_AUDIO_SENTINEL/);
+	assert.doesNotMatch(rawBodies.join("\n"), /RAW_BASE64_SENTINEL|RAW_AUDIO_SENTINEL/);
 });
 
 test("context_edit preserves provenance while hiding attachment bytes and Bash shows real result fields", () => {
@@ -129,10 +117,10 @@ test("context_edit preserves provenance while hiding attachment bytes and Bash s
 	const rawToolBody = formatNodeDetail("w1", tree, "tool");
 	const toolBody = JSON.parse(rawToolBody);
 	assert.match(toolBody.content, /\[Image omitted\]/);
-	assert.doesNotMatch([rawRevised, rawShell, rawToolBody, formatLatestTurns("w1", [bash, tool])].join("\n"), /CONTEXT_IMAGE_PAYLOAD|BASH_BASE64_PAYLOAD/);
+	assert.doesNotMatch([rawRevised, rawShell, rawToolBody].join("\n"), /CONTEXT_IMAGE_PAYLOAD|BASH_BASE64_PAYLOAD/);
 });
 
-test("tree and node render persisted system updates without adding them to latest conversation turns", () => {
+test("tree and node render persisted system updates", () => {
 	const system = {
 		role: "system", content: `base instructions ${"x".repeat(100)}`, sections: { environment: "local environment" },
 		toolsAdded: [{ name: "initial_lookup", description: "HIDDEN_INITIAL_DESCRIPTION" }],
@@ -173,11 +161,6 @@ test("tree and node render persisted system updates without adding them to lates
 	assert.match(detail.content, /\[Base64 data omitted\][\s\S]*\[Image omitted\]/);
 	assert.doesNotMatch(rawDetail, /RAW_SCHEMA_PASSWORD|REMOVED_FIELDS|ENCODED_SCHEMA_EXAMPLE|ATTACHMENT_SCHEMA_EXAMPLE/);
 	assert.doesNotMatch(rawOutline, /Historical description|RAW_SCHEMA_PASSWORD|constrainedSampling|HIDDEN_INITIAL_DESCRIPTION/);
-
-	const rawLatest = formatLatestTurns("w1", [system, user, update, assistant], 1);
-	const latest = JSON.parse(rawLatest);
-	assert.deepEqual(latest.messages.map((m: { role: string }) => m.role), ["user", "worker"]);
-	assert.doesNotMatch(rawLatest, /base instructions|revised workspace/);
 });
 
 test("outline previews find meaningful text past long whitespace without false truncation", () => {
@@ -198,6 +181,100 @@ test("outline previews find meaningful text past long whitespace without false t
 	assert.equal(outline.entries[2].preview, `${"x".repeat(86)}...`);
 	assert.equal(outline.entries[3].preview, "[Base64 data omitted]");
 	assert.doesNotMatch(rawOutline, /RAW_BASE64/);
+});
+
+test("tree tool enforces the final JSON byte cap while retaining the leaf and exact continuation", () => {
+	const wide = '\u202e"'.repeat(80);
+	const roots = Array.from({ length: 105 }, (_, index) => ({
+		...node(String(index), { role: "user", content: wide }),
+		label: wide,
+	}));
+	const leaf = node("leaf", { role: "toolResult", toolName: wide.repeat(1_000), content: "current leaf" });
+	const snapshot = { tree: [...roots, leaf], leafId: "leaf", sessionId: oldSession, instanceId: oldInstance };
+	assert.equal(buildTreeIndexData("w1", snapshot.tree, "leaf").entries.length, 100);
+
+	const reviewed: string[] = [];
+	let offset = 0;
+	let treeRevision: string | undefined;
+	do {
+		const { text, data } = formatTreeToolPage("w1", snapshot, { offset, treeRevision });
+		assert.ok(Buffer.byteLength(text) <= 24 * 1024);
+		assert.deepEqual(JSON.parse(text).data, data);
+		assert.equal(data.sessionId, oldSession);
+		assert.equal(data.instanceId, oldInstance);
+		assert.equal(data.leafId, "leaf");
+		assert.equal(data.offset, offset);
+		assert.equal((data.leafEntry ?? data.entries.find((row) => row.isLeaf))?.entryId, "leaf");
+		assert.ok(data.entries.length > 0);
+		reviewed.push(...data.entries.map(({ entryId }) => entryId));
+		treeRevision ??= data.treeRevision;
+		assert.equal(data.treeRevision, treeRevision);
+		if (!data.pagination.hasMore) break;
+		const next = data.pagination.nextOffset!;
+		assert.equal(next, offset + data.entries.length);
+		assert.deepEqual(data.pagination.nextAction?.args, {
+			workerId: "w1", view: "tree", includeTools: false, offset: next, limit: 100, treeRevision,
+		});
+		offset = next;
+	} while (offset < snapshot.tree.length);
+	assert.ok(offset > 0, "the escaped rows need more than one page");
+	assert.deepEqual(reviewed, snapshot.tree.map(({ entry }) => entry.id));
+});
+
+test("tree continuations reject changed snapshots, filters and invalid offsets", () => {
+	const root = node("root", { role: "user", content: "start" });
+	const leaf = node("last", { role: "assistant", content: "a".repeat(300) });
+	const snapshot = { tree: [root, leaf], leafId: "last", sessionId: oldSession, instanceId: oldInstance };
+	const { data } = formatTreeToolPage("w1", snapshot, { limit: 1 });
+	const cursor = { offset: 1, limit: 1, treeRevision: data.treeRevision };
+	for (const altered of [
+		{ ...snapshot, leafId: null },
+		{ ...snapshot, instanceId: newInstance },
+		{ ...snapshot, sessionId: newSession },
+		{ ...snapshot, tree: [leaf, root] },
+		{ ...snapshot, tree: [root, node("last", { role: "assistant", content: "a".repeat(299) + "b" })] },
+	]) {
+		assert.throws(() => formatTreeToolPage("w1", altered, cursor), /tree revision changed/);
+	}
+	assert.throws(() => formatTreeToolPage("w1", snapshot, { ...cursor, includeTools: true }), /tree revision changed/);
+	assert.throws(() => formatTreeToolPage("w1", snapshot, { offset: 1 }), /requires.*treeRevision/);
+	assert.throws(() => formatTreeToolPage("w1", snapshot, { ...cursor, offset: 3 }), /past the end/);
+	assert.throws(() => formatTreeToolPage("w1", snapshot, { ...cursor, offset: 0.5 }), /exact offset/);
+});
+
+test("node continuations reject stale revisions and do not depend on hidden attachment bytes", () => {
+	const make = (data: string, caption: string) => [node("example", {
+		role: "user",
+		content: [{ type: "image", data }, { type: "text", text: caption }],
+	})];
+	const caption = "😀" + "\x00".repeat(500) + " end";
+	const original = make("raw original", caption);
+	const first = buildNodePageData("w1", original, "example", 0, 500);
+	const page = first.page!;
+	const revision = first.nodeRevision!;
+	const offset = page.nextOffset!;
+	assert.ok(offset > 0);
+	const second = buildNodePageData("w1", make("raw changed", caption), "example", offset, 500, revision);
+	const whole = buildNodePageData("w1", original, "example");
+	assert.equal(second.page?.offset, offset);
+	assert.equal(second.nodeRevision, revision);
+	assert.equal(first.content! + second.content!, whole.content!.slice(0, second.page?.end));
+	assert.throws(() => buildNodePageData("w1", make("raw original", caption + "!"), "example", offset, 500, revision), /node revision changed/);
+	assert.throws(() => buildNodePageData("w1", original, "example", offset, 500), /requires.*nodeRevision/);
+	assert.throws(() => buildNodePageData("w1", original, "example", page.totalLength + 1, 500, revision), /past the end/);
+	assert.throws(() => buildNodePageData("w1", original, "example", first.content!.indexOf("😀") + 1, 500, revision), /surrogate pair/);
+});
+
+test("raw output pages preserve exact UTF-16 positions across the default limit", () => {
+	const text = "x".repeat(65_535) + "😀tail\ud800";
+	const first = pageUtf16Text(text, 0);
+	assert.equal(first.end, 65_535);
+	const second = pageUtf16Text(text, first.nextOffset!);
+	assert.equal(second.nextOffset, undefined);
+	assert.equal(first.text + second.text, text);
+	for (const badOffset of [-1, 0.5, Number.NaN, 65_536, text.length + 1]) {
+		assert.throws(() => pageUtf16Text(text, badOffset), /exact UTF-16 position/);
+	}
 });
 
 const tree = [{ entry: { id: targetId, type: "message", message: { role: "user", content: "same draft" } }, children: [] }];
@@ -222,7 +299,9 @@ test("one worker observation attests the actual session of byte-identical forks"
 	const channel = await openTreeChannel(() => snapshot);
 	t.after(() => channel.close());
 	f.announce(channel);
-	assert.deepEqual(await f.fetchTree(), snapshot);
+	const verified = await f.fetchTree();
+	assert.deepEqual(verified, snapshot);
+	assert.equal(formatTreeToolPage("w1", verified).data.treeRevision, formatTreeToolPage("w1", snapshot).data.treeRevision);
 	// No get_state sampling and no second read of tree ownership.
 	snapshot = { ...snapshot, sessionId: newSession, instanceId: newInstance };
 	assert.deepEqual(await f.fetchTree(), snapshot);

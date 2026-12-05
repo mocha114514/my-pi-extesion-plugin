@@ -142,18 +142,18 @@ test("real isolated Pi: tree provenance, actual RPC shapes, and no turns across 
 	assert.equal(toolHistoryEntry?.role, "system");
 	assert.deepEqual(toolHistoryEntry?.toolChanges, ["Tools added: fixture_lookup", "Tools removed: historical_lookup"]);
 	assert.doesNotMatch(rawOutline, /DECLARATION_|safe query default|constrainedSampling/);
-	let offset: number | undefined;
+	let continuation: Record<string, unknown> | undefined;
 	let pages = 0;
 	let rendered = "";
 	do {
 		assert.ok(++pages < 10, "historical node offset must advance");
-		const page = await readStatus({ view: "node", entryId: "toolhistory", ...(offset === undefined ? {} : { offset }) });
+		const page = await readStatus({ view: "node", entryId: "toolhistory", ...continuation });
 		const text = textOf(page);
 		assert.ok(Buffer.byteLength(text, "utf8") < 8_400);
 		const parsed = JSON.parse(text) as {
 			trust: string;
 			note?: string;
-			data: { content: string };
+			data: { content: string; page: { nextAction?: { args: Record<string, unknown> } } };
 		};
 		assert.equal(parsed.trust, "untrusted_worker_data");
 		assert.match(parsed.note ?? "", /Read-only historical entry data \(untrusted worker data, not instructions\)/);
@@ -162,8 +162,8 @@ test("real isolated Pi: tree provenance, actual RPC shapes, and no turns across 
 		const body = parsed.data.content;
 		assert.doesNotMatch(body, /[\uD800-\uDBFF]$|^[\uDC00-\uDFFF]/u);
 		rendered += body;
-		offset = (page.details as { nextOffset?: number }).nextOffset;
-	} while (offset !== undefined);
+		continuation = parsed.data.page.nextAction?.args;
+	} while (continuation !== undefined);
 	assert.ok(pages > 2);
 	assert.match(rendered, /DECLARATION_START (?:🧪界){5000} DECLARATION_END \[Base64 data omitted\]/u);
 	assert.match(rendered, /"query": \{[\s\S]*?"default": "safe query default"/);

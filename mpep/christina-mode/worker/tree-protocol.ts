@@ -23,6 +23,7 @@ type RecordLike = Record<string, unknown>;
 export type TreeChannel = { port: number; token: string };
 export type VerifiedTree = { sessionId: string; instanceId: string; leafId: string | null; tree: unknown[] };
 type WireNode = { entry: RecordLike; label?: string; labelTimestamp?: string; children: WireNode[] };
+const snapshotDigests = new WeakMap<VerifiedTree, string>();
 
 export class TreeInspectionError extends Error {}
 
@@ -162,6 +163,17 @@ function* wire(snapshot: VerifiedTree): Generator<string> {
 		}
 		yield "\n";
 	}
+}
+
+/** Use the authenticated wire digest, without reserializing real worker snapshots. */
+export function verifiedTreeDigest(snapshot: VerifiedTree): string {
+	const verified = snapshotDigests.get(snapshot);
+	if (verified !== undefined) return verified;
+	// In-process callers and fixtures may supply a plain snapshot. Hash the same
+	// wire representation incrementally, without copying the tree into a buffer.
+	const hash = createHash("sha256");
+	for (const part of wire(snapshot)) hash.update(part);
+	return hash.digest("hex");
 }
 
 function prepareTree(snapshot: VerifiedTree): { digest: string; bytes: number; chunks: Buffer[] } {
@@ -346,6 +358,7 @@ export async function readTreeChannel(channel: TreeChannel, signal?: AbortSignal
 		if (!result || bytes !== manifest.bytes || recordBytes || hash.digest("hex") !== manifest.digest) {
 			throw new TreeInspectionError("Worker tree transfer was incomplete or changed during inspection.");
 		}
+		snapshotDigests.set(result, manifest.digest);
 		return result;
 	} finally {
 		clearTimeout(timer);

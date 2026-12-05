@@ -22,7 +22,6 @@ import {
 	isChristinaWorkerEventPayload,
 	isChristinaWorkerNoticeEvent,
 	serializeChristinaJson,
-	untrustedText,
 	type ChristinaToolErrorEnvelope,
 	type ChristinaWakeupBatchEnvelope,
 	type ChristinaWorkerEventPayload,
@@ -41,8 +40,9 @@ test("wakeup batch formatting wraps worker and roster_ready events into a single
 		elapsedSeconds: 3,
 		hasTextOutput: true,
 		summary: "Worker finished in 3s.",
-		untrustedPreview: untrustedText("hello\x1b[0m"),
-		nextActions: [{ tool: "christina_status", args: { workerId: "w1", view: "latest" } }],
+		outputId: "report-one",
+		totalLength: 9,
+		nextActions: [{ tool: "christina_status", args: { workerId: "w1", view: "output", outputId: "report-one" } }],
 	};
 	const workerEvent = attachWorkerId("w1", workerPayload);
 	const readyEvent = buildRosterReadyEvent(["w1", "w2"], [{ workerId: "w3", error: "boom" }]);
@@ -66,8 +66,9 @@ test("wakeup batch formatting wraps worker and roster_ready events into a single
 	assert.equal(parsed.events[1]?.eventType, "worker_finished");
 	if (parsed.events[1]?.eventType === "worker_finished") {
 		assert.equal(parsed.events[1].workerId, "w1");
-		assert.equal(parsed.events[1].untrustedPreview?.trust, "untrusted_worker_data");
-		assert.equal(parsed.events[1].untrustedPreview?.text, "hello\x1b[0m");
+		assert.equal(parsed.events[1].outputId, "report-one");
+		assert.equal(parsed.events[1].totalLength, 9);
+		assert.equal(Object.hasOwn(parsed.events[1], "untrustedPreview"), false);
 	}
 });
 

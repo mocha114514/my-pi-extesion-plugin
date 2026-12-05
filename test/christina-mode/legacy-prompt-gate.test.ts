@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AgentSession, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { AgentSession, VERSION, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { observeLegacyPrompt } from "../../mpep/christina-mode/legacy-prompt-gate.ts";
 
 // Exercise the installed host's actual isIdle getter and the caller's pending promise.
@@ -25,7 +25,7 @@ test("prompt gate tracks the owning session through asynchronous failure and res
 		fail(new Error("preflight error"));
 		await assert.rejects(running, /preflight error/);
 		assert.deepEqual(changes, ["enter", "leave"]);
-	} finally { detach(); }
+	} finally { detach.stop(); }
 	assert.equal(session.prompt, original);
 	assert.equal(Object.getOwnPropertyDescriptor(session, "prompt")?.writable, false);
 });
@@ -60,7 +60,7 @@ test("prompt options retain their prototype and non-enumerable and inherited get
 	const detach = observeLegacyPrompt(ctx, () => reads.push("enter"), () => reads.push("leave"));
 	assert.ok(detach);
 	try { await session.prompt("sample", options); }
-	finally { detach(); }
+	finally { detach.stop(); }
 	assert.deepEqual(reads, ["enter", "inherited", "own", "leave", "callback from inherited: true"]);
 });
 
@@ -78,7 +78,7 @@ test("observer failures cannot interrupt the prompt or mask its rejection", asyn
 	);
 	assert.ok(detach);
 	try { await assert.rejects(session.prompt("sample"), /host rejected prompt/); }
-	finally { detach(); }
+	finally { detach.stop(); }
 	assert.equal(session.prompt, original);
 });
 
@@ -93,7 +93,7 @@ test("a reload observes a replacement prompt instead of subscribing to the detac
 	const ctx = { sessionManager: manager, isIdle: () => session.isIdle } as ExtensionContext;
 	const before = observeLegacyPrompt(ctx, () => {}, () => {})!;
 	const old = session.prompt("old");
-	const unpin = before(true)!;
+	const unpin = before.stop(true)!;
 	const replacement = () => deferred("new");
 	session.prompt = replacement;
 	const events: string[] = [];
@@ -109,7 +109,7 @@ test("a reload observes a replacement prompt instead of subscribing to the detac
 		stop.get("new")!();
 		await next;
 		assert.deepEqual(events, ["enter", "leave"]);
-	} finally { detach(); unpin(); for (const resolve of stop.values()) resolve(); }
+	} finally { detach.stop(); unpin(); for (const resolve of stop.values()) resolve(); }
 	assert.equal(session.prompt, replacement);
 });
 
@@ -129,7 +129,7 @@ test("reload keeps a single gate across overlapping prompt preflights without ho
 	const first = observeLegacyPrompt(ctx, () => events.push("old enter"), () => events.push("old leave"))!;
 	const wrapper = session.prompt;
 	const beforeReload = session.prompt("old", { preflightResult: (ok: boolean) => events.push(`old callback: ${ok}`) });
-	const unpin = first(true)!;
+	const unpin = first.stop(true)!;
 	const duringReload = session.prompt("during reload");
 	const second = observeLegacyPrompt(ctx, () => events.push("new enter"), () => events.push("new leave"))!;
 	unpin();
@@ -142,6 +142,40 @@ test("reload keeps a single gate across overlapping prompt preflights without ho
 	assert.deepEqual(events, ["old enter", "new enter", "old callback: true", "new leave"]);
 	finish.get("during reload")!();
 	await duringReload;
-	second();
+	second.stop();
 	assert.equal(session.prompt, original);
+});
+
+test("stale policy cleanup falls back for unrecognized layout, live override, and ambiguous insertion", {
+	skip: VERSION !== "0.85.1",
+}, () => {
+	const manager = {};
+	const session = Object.create(AgentSession.prototype, {
+		sessionManager: { value: manager },
+		agent: { value: { state: { systemPrompt: "prefixbase\n\npolicysuffix" } } },
+		_systemPromptOverride: { value: "live", writable: true },
+	});
+	const ctx = { sessionManager: manager, isIdle: () => session.isIdle } as ExtensionContext;
+	const observation = observeLegacyPrompt(ctx, () => {}, () => {})!;
+	const state = session.agent.state;
+	const original = state.systemPrompt;
+	try {
+		observation.recordPolicyInsertion("base", "\n\npolicy");
+		observation.sendWakeup(() => assert.equal(state.systemPrompt, original));
+		session._systemPromptOverride = undefined;
+		Object.defineProperty(session, "sendCustomMessage", { configurable: true, value() {} });
+		observation.sendWakeup(() => assert.equal(state.systemPrompt, original));
+		Reflect.deleteProperty(session, "sendCustomMessage");
+
+		state.systemPrompt = original.repeat(2);
+		observation.sendWakeup(() => assert.equal(state.systemPrompt, original.repeat(2)));
+		state.systemPrompt = original;
+		assert.throws(() => observation.sendWakeup(() => {
+			assert.equal(state.systemPrompt, "prefixbasesuffix");
+			throw new Error("dispatch failed");
+		}), /dispatch failed/);
+		assert.equal(state.systemPrompt, original, "a dispatch that threw before starting a turn is rolled back");
+		state.systemPrompt += "\n\npolicy"; // A second extension added identical text at a different boundary.
+		observation.sendWakeup(() => assert.equal(state.systemPrompt, "prefixbasesuffix\n\npolicy"));
+	} finally { observation.stop(); }
 });

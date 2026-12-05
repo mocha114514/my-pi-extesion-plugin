@@ -23,8 +23,8 @@ import { encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
 const ctx = {} as ExtensionContext;
 type RegisteredTool = Parameters<ExtensionAPI["registerTool"]>[0];
 type WorkerStub = Partial<Pick<ChristinaWorkerManager,
-	"sendInstruction" | "getSnapshot" | "fetchMessages" | "fetchTree" |
-	"control" | "navigate" | "listApprovals" | "decideApproval"
+	"sendInstruction" | "getSnapshot" | "fetchTree" |
+	"control" | "navigate" | "readNavigationReceipt" | "listApprovals" | "readApprovalDetail" | "decideInspectedApproval"
 >> & { listApprovalDeliveries?(): WorkerApprovalDelivery[] };
 const TOOL_NAMES = ["christina_worker", "christina_send", "christina_status", "christina_control", "christina_approval"];
 
@@ -57,6 +57,8 @@ function fixture(options: {
 	recover?: ChristinaToolsHost["recover"];
 	listUnreadPage?: ChristinaToolsHost["listUnreadPage"];
 	consumeUnread?: ChristinaToolsHost["consumeUnread"];
+	getOutput?: ChristinaToolsHost["getOutput"];
+	getLatestOutput?: ChristinaToolsHost["getLatestOutput"];
 } = {}) {
 	const registrations: Array<RegisteredTool & { exposure?: string }> = [];
 	const lookups: string[] = [];
@@ -100,6 +102,8 @@ function fixture(options: {
 		},
 		listUnreadPage: options.listUnreadPage,
 		consumeUnread: options.consumeUnread,
+		getOutput: options.getOutput,
+		getLatestOutput: options.getLatestOutput,
 		getLaunchOptions: options.getLaunchOptions,
 		manage: options.manage ?? (async (context, action) => {
 			assert.equal(context, ctx);
@@ -279,7 +283,7 @@ test("uses roster status and delegates restart and reset to capacity-checked rec
 	assert.doesNotMatch(textOf(archived), /process_alive|private/);
 	assert.deepEqual(lookups, ["row:w1"]);
 	await expectToolError(execute("christina_status", { workerId: "w1", view: "latest" }), {
-		tool: "christina_status", workerId: "w1", message: /released/,
+		tool: "christina_status", workerId: "w1", code: "invalid_arguments", message: /Unknown christina_status view/,
 	});
 	await expectToolError(execute("christina_control", { workerId: "w1", action: "restart" }), {
 		tool: "christina_control", workerId: "w1", message: /released/,
@@ -301,7 +305,7 @@ test("uses roster status and delegates restart and reset to capacity-checked rec
 		tool: "christina_control", workerId: "w2", message: /Worker process limit reached/,
 	});
 	assert.deepEqual(lookups, [
-		"row:w1", "lease:w1", "recover:w1:restart",
+		"row:w1", "recover:w1:restart",
 		"row:w2", "recover:w2:restart", "row:w2", "recover:w2:reset",
 	]);
 });
@@ -324,7 +328,6 @@ test("leases the worker for send, inspection, and normal control while preservin
 				assert.deepEqual(args, ["abort_retry", signal]);
 				return "Retry aborted.";
 			},
-			fetchMessages: async () => [],
 			fetchTree: async (receivedSignal) => {
 				assert.equal(receivedSignal, signal);
 				return {
@@ -358,12 +361,6 @@ test("leases the worker for send, inspection, and normal control while preservin
 	assert.match(sendTool.renderCall!(args, theme, callContext).render(80).join("\n"), /christina_send.*w8.*followUp.*continue/);
 	assert.match(sendTool.renderResult!(sent, { expanded: false, isPartial: false }, theme, callContext).render(80).join("\n"), /"workerId":"w8"/);
 
-	const latest = await execute("christina_status", { workerId: "w8", view: "latest", limit: 1 });
-	assert.deepEqual(latest.details, { workerId: "w8", view: "latest", count: 0 });
-	const latestJson = parseSuccess(latest);
-	assert.equal(latestJson.trust, "untrusted_worker_data");
-	assert.deepEqual(latestJson.data.messages, []);
-
 	const tree = await execute("christina_status", { workerId: "w8", view: "tree", includeTools: true }, signal);
 	assert.deepEqual(tree.details, { workerId: "w8", view: "tree", sessionId: "s8", instanceId: "instance-8", leafId: "entry" });
 	const treeJson = parseSuccess(tree);
@@ -373,7 +370,7 @@ test("leases the worker for send, inspection, and normal control while preservin
 	assert.equal(treeJson.data.entries[0].entryId, "entry");
 	assert.equal(treeJson.data.entries[0].preview, "fixture message body");
 
-	const node = await execute("christina_status", { workerId: "w8", view: "node", entryId: "entry", offset: 2 }, signal);
+	const node = await execute("christina_status", { workerId: "w8", view: "node", entryId: "entry" }, signal);
 	assert.deepEqual(node.details, { workerId: "w8", view: "node", entryId: "entry", sessionId: "s8" });
 	const nodeJson = parseSuccess(node);
 	assert.equal(nodeJson.trust, "untrusted_worker_data");
@@ -396,17 +393,17 @@ test("leases the worker for send, inspection, and normal control while preservin
 	assert.deepEqual(navJson.data.untrustedBranchSummary, {
 		id: "summary",
 		trust: "untrusted_worker_data",
-		text: "branch text",
+		text: "branch text", totalLength: 11, truncated: false,
 	});
 	assert.deepEqual(nav.details, {
 		workerId: "w9", action: "navigate", outcome: "navigated", targetId: "entry",
-		sessionId: "s9", newLeafId: "summary", summaryId: "summary",
+		sessionId: "s9", newLeafId: "summary", summaryId: "summary", instanceId: "instance-9",
 	});
 
 	const stopped = await execute("christina_control", { workerId: "w8", action: "abort_retry" }, signal);
 	assert.deepEqual(stopped.details, { workerId: "w8", action: "abort_retry", status: "running" });
 	assert.equal(parseSuccess(stopped).data.message, "Retry aborted.");
-	assert.deepEqual(lookups, ["lease:w8", "lease:w8", "lease:w8", "lease:w8", "lease:w8", "lease:w9", "lease:w8"]);
+	assert.deepEqual(lookups, ["lease:w8", "lease:w8", "lease:w8", "lease:w8", "lease:w9", "lease:w8"]);
 	assert.equal(leased.size, 0);
 });
 
@@ -452,11 +449,10 @@ test("lists navigation maintenance and reports RPC disconnect separately from pr
 	] });
 	const listed = await execute("christina_worker", { action: "list" });
 	const listJson = parseSuccess(listed);
-	assert.equal(listJson.data.workers[0].navigation, "pending");
-	assert.equal(listJson.data.workers[1].navigation, "unknown");
-	assert.equal(listJson.data.workers[2].shutdownUncertain, true);
-	const { workers } = listed.details as { workers: { navigation?: string }[] };
-	assert.deepEqual(workers.slice(0, 2).map((row) => row.navigation), ["pending", "unknown"]);
+	const byId = Object.fromEntries(listJson.data.workers.map((row: ChristinaRosterRow) => [row.workerId, row]));
+	assert.equal(byId.pending.navigation, "pending");
+	assert.equal(byId.unknown.navigation, "unknown");
+	assert.equal(byId.disconnected.shutdownUncertain, true);
 	assert.doesNotMatch(textOf(listed), /startup fixture error|private/);
 
 	const disconnected = parseSuccess(await execute("christina_status", { workerId: "disconnected" }));
@@ -465,7 +461,7 @@ test("lists navigation maintenance and reports RPC disconnect separately from pr
 	assert.equal(disconnected.data.snapshot.connection, "rpc_disconnected_process_alive");
 
 	const failedStart = parseSuccess(await execute("christina_status", { workerId: "failed-start" }));
-	assert.equal(failedStart.data.startupError, "startup fixture error");
+	assert.equal(failedStart.data.untrustedStartupError.text, "startup fixture error");
 });
 
 test("a release in progress wins over the temporary archive fence and shutdown uncertainty", async () => {
@@ -499,7 +495,7 @@ test("a release in progress wins over the temporary archive fence and shutdown u
 		assert.match(listedJson.data.workers[1].guidance, /Release is in progress\. Wait for it to settle/);
 		assert.equal(listedJson.data.workers[1].shutdownUncertain, undefined);
 		assert.equal(listedJson.data.workers[1].archiveRecoveryBlocked, undefined);
-		assert.deepEqual((listed.details as { workers: unknown[] }).workers[1], { workerId: "w2", state: "releasing", status: "crashed" });
+		assert.deepEqual((listed.details as { workers: unknown[] }).workers[1], listedJson.data.workers[1]);
 
 		const status = await execute("christina_status", { workerId: "w2" });
 		const statusJson = parseSuccess(status);
@@ -525,8 +521,8 @@ test("reports archive recovery blocks and compaction settlement without treating
 	] });
 	const listedJson = parseSuccess(await execute("christina_worker", { action: "list" }));
 	assert.equal(listedJson.data.workers[0].archiveRecoveryBlocked, true);
-	assert.equal(listedJson.data.workers[1].compactionPending, true);
-	assert.equal(listedJson.data.workers[3].compactionPending, undefined);
+	assert.equal(listedJson.data.workers[2].compactionPending, true);
+	assert.equal(listedJson.data.workers[1].compactionPending, undefined);
 
 	const blocked = await execute("christina_status", { workerId: "blocked" });
 	const blockedJson = parseSuccess(blocked);
@@ -540,7 +536,7 @@ test("reports archive recovery blocks and compaction settlement without treating
 	assert.deepEqual((pending.details as { compaction: unknown }).compaction, { pending: true });
 
 	const settledJson = parseSuccess(await execute("christina_status", { workerId: "settled" }));
-	assert.deepEqual(settledJson.data.snapshot.compaction, { pending: false, lastOutcome: "ok" });
+	assert.deepEqual(settledJson.data.snapshot.compaction, { pending: false, lastOutcome: { trust: "untrusted_worker_data", text: "ok", truncated: false, totalLength: 2 } });
 });
 
 test("unread tool pages the real archived fleet across acknowledgments, new arrivals, and a large Unicode body", async (t) => {
@@ -614,7 +610,7 @@ test("unread tool pages the real archived fleet across acknowledgments, new arri
 		});
 	}
 	await expectToolError(execute("christina_status", { ...args, view: "summary", consumeIds: ["event-0"] }), {
-		tool: "christina_status", workerId: w1, code: "invalid_arguments", message: /only accepted with view='unread'/,
+		tool: "christina_status", workerId: w1, code: "invalid_arguments", message: /not accepted for this status view/,
 	});
 	await expectToolError(execute("christina_status", { ...args, consumeIds: ["event-0"] }, AbortSignal.abort()), {
 		tool: "christina_status", workerId: w1, code: "aborted", message: /abort/i,
@@ -673,80 +669,44 @@ test("unread tool pages the real archived fleet across acknowledgments, new arri
 	});
 });
 
-test("summary shows a late receipt as history without replaying draft or summary text", async () => {
-	const { execute } = fixture({ rows: [{
-		workerId: "w1", state: "live", snapshot: {
-			...snapshot(),
-			lateNavigation: {
-				receivedAt: 42,
-				result: {
-					outcome: "navigated", targetId: "target", sessionId: "earlier-session", oldLeafId: "before", newLeafId: null,
-					editorText: "private draft", summary: { id: "summary", text: "private branch summary" },
-				},
-			},
-		},
-	}] });
-	const result = await execute("christina_status", { workerId: "w1" });
-	const json = parseSuccess(result);
-	assert.equal(json.data.lateNavigation.historical, true);
-	assert.equal(json.data.lateNavigation.outcome, "navigated");
-	assert.equal(json.data.lateNavigation.newLeafId, null);
-	assert.deepEqual(json.data.lateNavigation.draftAction, {
-		tool: "christina_status", args: { workerId: "w1", view: "draft", receiptAt: 42 },
-	});
-	assert.deepEqual(json.data.lateNavigation.branchSummaryAction, {
-		tool: "christina_status", args: { workerId: "w1", view: "branch_summary", receiptAt: 42 },
-	});
-	assert.doesNotMatch(JSON.stringify(result), /private draft|private branch summary/);
-	assert.equal((result.details as { lateNavigation: { receivedAt: number } }).lateNavigation.receivedAt, 42);
-
-	const draft = await execute("christina_status", { workerId: "w1", view: "draft", receiptAt: 42 });
-	const draftJson = parseSuccess(draft);
-	assert.equal(draftJson.trust, "untrusted_worker_data");
-	assert.equal(draftJson.data.sessionId, "earlier-session");
-	assert.equal(draftJson.data.entryId, "target");
-	assert.equal(draftJson.data.content, "private draft");
-	assert.doesNotMatch(JSON.stringify(draft.details), /private draft/);
-	await expectToolError(execute("christina_status", { workerId: "w1", view: "draft", receiptAt: 41 }), {
-		tool: "christina_status", workerId: "w1", message: /No matching late navigation draft/,
-	});
-});
-
-test("paginates late summary and draft directly from the matching receipt without splitting UTF-16 pairs", async () => {
-	const text = `${"x".repeat(7_999)}😀 remainder`;
-	const { execute, lookups } = fixture({ rows: [{
-		workerId: "w1", state: "live", snapshot: {
-			...snapshot(),
-			lateNavigation: {
-				receivedAt: 42,
-				result: {
-					outcome: "navigated", targetId: "target", sessionId: "earlier-session",
-					editorText: text, summary: { id: "historical-summary", text },
-				},
-			},
-		},
-	}] });
-	for (const [view, entryId] of [["draft", "target"], ["branch_summary", "historical-summary"]]) {
-		const args = { workerId: "w1", view, receiptAt: 42 };
-		const first = await execute("christina_status", args);
-		const firstJson = parseSuccess(first);
-		const { nextOffset } = first.details as { nextOffset: number };
-		assert.equal(nextOffset, 7_999);
-		assert.deepEqual(firstJson.data.page.nextAction, {
-			tool: "christina_status", args: { workerId: "w1", view, receiptAt: 42, offset: 7_999 },
-		});
-		const second = await execute("christina_status", { ...args, offset: nextOffset });
-		const secondJson = parseSuccess(second);
-		assert.deepEqual(second.details, { ...args, sessionId: "earlier-session", entryId, offset: 7_999, nextOffset: undefined });
-		assert.equal(secondJson.data.content, "😀 remainder");
-		assert.equal(`${firstJson.data.content}${secondJson.data.content}`, text);
-		const insidePair = await execute("christina_status", { ...args, offset: 8_000 });
-		assert.deepEqual(insidePair, second);
-		await expectToolError(execute("christina_status", { ...args, receiptAt: 41 }), {
-			tool: "christina_status", workerId: "w1", message: /No matching late navigation/,
-		});
+test("late receipts expose a metadata pointer and losslessly page either part by receipt ID", async () => {
+	const text = "x".repeat(7_399) + "🔑" + "\n\u202e".repeat(2_000);
+	const receipt = {
+		outcome: "navigated" as const, targetId: "target", sessionId: "s-before",
+		editorText: text, summary: { id: "summary", text },
+	};
+	const row: ChristinaRosterRow = {
+		workerId: "w1", state: "live",
+		snapshot: { ...snapshot(), lateNavigation: { receiptId: "r42", receivedAt: 42, result: receipt } },
+	};
+	const { execute } = fixture({ rows: [row], workers: { w1: {
+		readNavigationReceipt: id => id === "r42" ? receipt : undefined,
+	} } });
+	const summary = await execute("christina_status", { workerId: "w1" });
+	const status = parseSuccess(summary).data.lateNavigation;
+	assert.equal(status.receiptId, "r42");
+	assert.equal(status.receivedAt, 42);
+	assert.doesNotMatch(textOf(summary), /xxxxxx/);
+	for (const [hint, entryId] of [[status.draftAction, "target"], [status.branchSummaryAction, "summary"]]) {
+		let args = hint.args;
+		let reconstructed = "";
+		let first = true;
+		while (args) {
+			const page = parseSuccess(await execute("christina_status", args));
+			assert.equal(page.trust, "untrusted_worker_data");
+			assert.equal(page.data.entryId, entryId);
+			const chunk = page.data.untrustedReceiptText.text;
+			if (first) assert.equal(page.data.page.nextOffset, 7_399);
+			first = false;
+			reconstructed += chunk;
+			args = page.data.page.nextAction?.args;
+		}
+		assert.equal(reconstructed, text);
 	}
-	assert.ok(lookups.every(lookup => lookup === "row:w1"), "historical text does not depend on the current tree");
+	row.state = "released";
+	await expectToolError(execute("christina_status", status.draftAction.args), {
+		workerId: "w1", message: /expired.*tree\/node/,
+	});
 });
 
 test("propagates actionable navigation errors but keeps an unknown outcome inspectable", async () => {
@@ -762,15 +722,13 @@ test("propagates actionable navigation errors but keeps an unknown outcome inspe
 	const navigate = (workerId: string) => execute("christina_control", {
 		workerId, action: "navigate", targetId: "entry", expectedSessionId: "session", expectedInstanceId: "instance",
 	});
-	await expectToolError(navigate("busy"), {
-		tool: "christina_control", workerId: "busy", message: /wait until the worker is idle/,
-	});
-	await expectToolError(navigate("not_found"), {
-		tool: "christina_control", workerId: "not_found", message: /Refresh the session tree.*expectedSessionId.*expectedInstanceId/,
-	});
-	await expectToolError(navigate("error"), {
-		tool: "christina_control", workerId: "error", message: /Worker switched sessions.*before choosing whether to retry/,
-	});
+	for (const [outcome, guidance] of [["busy", /wait until the worker is idle/],
+		["not_found", /Refresh the session tree.*expectedSessionId.*expectedInstanceId/],
+		["error", /Inspect summary and refresh the tree/]] as const) {
+		const { data } = parseSuccess(await navigate(outcome));
+		assert.equal(data.outcome, outcome);
+		assert.match(data.guidance, guidance);
+	}
 	const unknown = await navigate("unknown");
 	const unknownJson = parseSuccess(unknown);
 	assert.equal(unknownJson.data.outcome, "unknown");
@@ -784,11 +742,11 @@ test("approval list exposes uncertainty separately from pending requests", async
 	const { execute } = fixture({ workers: { w1: { listApprovals: () => [], listApprovalDeliveries: () => [delivery] } } });
 	const result = await execute("christina_approval", { workerId: "w1", action: "list" });
 	const json = parseSuccess(result);
-	assert.equal(json.trust, "plugin_data");
+	assert.equal(json.trust, "untrusted_worker_data");
 	assert.deepEqual(json.data.pending, []);
 	assert.deepEqual(json.data.submitting, []);
 	assert.deepEqual(json.data.recentDeliveries, [delivery]);
-	assert.deepEqual(result.details, { action: "list", pending: [], deliveries: [delivery], workerId: "w1" });
+	assert.deepEqual(result.details, { action: "list", pending: [], submitting: [], recentDeliveries: [delivery], workerId: "w1" });
 });
 
 test("approval submission is queryable but no longer decidable while the local write is in progress", async () => {
@@ -807,9 +765,11 @@ test("approval submission is queryable but no longer decidable while the local w
 	const { execute } = fixture({ workers: { w1: {
 		listApprovals: () => broker.list(),
 		listApprovalDeliveries: () => broker.listDeliveries(),
-		decideApproval: (id, decision, reason, signal) => broker.decide(id, decision, reason, true, signal),
+		readApprovalDetail: id => broker.readDetail(id),
+		decideInspectedApproval: (id, decision, reason, signal) => broker.decide(id, decision, reason, true, signal, true),
 	} } });
 	const args = { workerId: "w1", requestId: pending.requestId, reason: "synthetic fixture" };
+	await execute("christina_approval", { workerId: "w1", action: "list" });
 	const first = execute("christina_approval", { ...args, action: "deny" });
 	const listed = await execute("christina_approval", { workerId: "w1", action: "list" });
 	const listedJson = parseSuccess(listed);
@@ -817,10 +777,10 @@ test("approval submission is queryable but no longer decidable while the local w
 	assert.equal(listedJson.data.submitting.length, 1);
 	assert.equal(listedJson.data.submitting[0].requestId, pending.requestId);
 	assert.equal(listedJson.data.submitting[0].delivery, "submitting");
-	const details = listed.details as { pending: unknown[]; deliveries: WorkerApprovalDelivery[] };
+	const details = listed.details as { pending: unknown[]; submitting: WorkerApprovalDelivery[] };
 	assert.deepEqual(details.pending, []);
-	assert.equal(details.deliveries[0]?.delivery, "submitting");
-	assert.equal(details.deliveries[0]?.requestId, pending.requestId);
+	assert.equal(details.submitting[0]?.delivery, "submitting");
+	assert.equal(details.submitting[0]?.requestId, pending.requestId);
 	assert.equal(broker.size, 1);
 	await expectToolError(execute("christina_approval", { ...args, action: "approve" }), {
 		tool: "christina_approval", workerId: "w1", message: /already being submitted/,
@@ -843,7 +803,8 @@ test("approval lists and decisions never cross worker boundaries, even with the 
 		};
 		return {
 			listApprovals: () => [pending],
-			decideApproval: async (requestId, decision, reason, signal) => {
+			readApprovalDetail: () => undefined,
+			decideInspectedApproval: async (requestId, decision, reason, signal) => {
 				assert.equal(signal, decisionSignal);
 				decisions.push([workerId, requestId, decision, reason]);
 				return { ...pending, delivery: "submitted_not_acknowledged" };
@@ -865,7 +826,7 @@ test("approval lists and decisions never cross worker boundaries, even with the 
 	assert.equal(decisionJson.workerId, "w2");
 	assert.equal(decisionJson.data.decision, "deny");
 	assert.equal(decisionJson.data.requestId, "shared");
-	assert.equal(decisionJson.data.command, "synthetic-command-w2");
+	assert.equal(decisionJson.data.command, undefined, "the command is not repeated at decision time");
 	assert.equal(decisionJson.data.delivery, "submitted_not_acknowledged");
 	assert.deepEqual(lookups, ["lease:w2", "lease:w2"]);
 });
@@ -953,7 +914,7 @@ test("christina_worker list displays configured launch option tables and create 
 		default: "high",
 		available: ["high", "medium", "low"],
 	});
-	assert.deepEqual((listed.details as { launchOptions?: unknown }).launchOptions, options);
+	assert.deepEqual((listed.details as { launchOptions?: unknown }).launchOptions, listJson.data.launchOptions);
 
 	const defaultCreated = parseSuccess(await execute("christina_worker", { action: "create" }));
 	assert.equal(defaultCreated.data.launchOverrides, undefined);
@@ -999,4 +960,180 @@ test("christina_worker list displays configured launch option tables and create 
 	await expectToolError(unconfigured.execute("christina_worker", { action: "create", thinking: "low" }), {
 		tool: "christina_worker", code: "invalid_arguments", message: /no thinking levels are configured in christina-mode\.md/,
 	});
+});
+
+
+test("output is scoped, paginates exact UTF-16 text, and never echoes it in summary", async () => {
+	const body = "x".repeat(65_535) + "🔑" + "last\u0000";
+	const exact = "x".repeat(65_534) + "🧪";
+	const latest = { outputId: "first", completedAt: 12, totalLength: body.length };
+	const { execute, lookups } = fixture({
+		rows: [{ workerId: "w1", state: "released" }],
+		getLatestOutput: () => latest,
+		getOutput: (_context, workerId, outputId) => workerId === "w1" && ["first", "exact"].includes(outputId)
+			? { outputId, completedAt: 12, text: outputId === "first" ? body : exact } : undefined,
+	});
+	const summary = parseSuccess(await execute("christina_status", { workerId: "w1" }));
+	assert.equal(summary.data.latestOutput.totalLength, body.length);
+	assert.equal(Object.hasOwn(summary.data, "untrustedLatestCompletedOutput"), false);
+	const args = summary.data.latestOutput.nextAction.args;
+	const first = parseSuccess(await execute("christina_status", args));
+	assert.equal(first.trust, "untrusted_worker_data");
+	assert.equal(first.data.untrustedOutput.text.length, 65_535);
+	assert.equal(first.data.page.nextOffset, 65_535);
+	const rest = parseSuccess(await execute("christina_status", first.data.page.nextAction.args));
+	assert.equal(first.data.untrustedOutput.text + rest.data.untrustedOutput.text, body);
+	assert.equal(rest.data.page.nextOffset, undefined);
+	const boundary = parseSuccess(await execute("christina_status", { ...args, outputId: "exact" }));
+	assert.equal(boundary.data.untrustedOutput.text, exact);
+	assert.equal(boundary.data.page.truncated, false);
+	for (const offset of [-1, 1.5, 65_536, body.length + 1]) {
+		await expectToolError(execute("christina_status", { ...args, offset }), { code: "invalid_arguments", message: /Offset/ });
+	}
+	for (const extra of [{ includeTools: false }, { entryId: "other" }, { receiptAt: 1 }, { other: 1 }]) {
+		await expectToolError(execute("christina_status", { ...args, ...extra }), { code: "invalid_arguments", message: /not accepted/ });
+	}
+	await expectToolError(execute("christina_status", { ...args, workerId: "w2" }), { message: /No persisted report/ });
+	assert.deepEqual(lookups, ["row:w1"], "reports never lease a live worker");
+});
+
+test("summary bounds diagnostic text and excludes completed body", async () => {
+	const diagnostic = "🔑".repeat(700) + "x";
+	const { execute } = fixture({ rows: [{ workerId: "w1", state: "live", snapshot: {
+		...snapshot("retrying"), lastStderr: diagnostic, lastError: diagnostic, activeTool: diagnostic,
+		retryAttempt: 3, retryReason: diagnostic, recentItems: [{ type: "event", text: diagnostic }],
+	} }] });
+	const result = await execute("christina_status", { workerId: "w1" });
+	const data = parseSuccess(result).data.snapshot;
+	for (const [value, limit] of [[data.untrustedStderrTail, 1200], [data.untrustedLastError, 1200],
+		[data.activeTool, 240], [data.retry.reason, 600], [data.untrustedRecentActivity[0], 240]]) {
+		assert.ok(value.text.length <= limit);
+		assert.equal(value.totalLength, diagnostic.length);
+		assert.equal(value.truncated, true);
+		assert.doesNotMatch(value.text, /[\uD800-\uDFFF]/u);
+		if (value === data.untrustedStderrTail || value === data.retry.reason) assert.match(value.guidance, /runtime diagnostic/);
+		else assert.equal(value.nextAction.args.view, "tree");
+	}
+	assert.doesNotMatch(textOf(result), /private final output/);
+});
+
+test("sorted roster pages stay within 16 KiB and preserve oversized configuration candidates", async () => {
+	const rows = Array.from({ length: 95 }, (_, i) => ({ workerId: "w" + (95 - i), state: "released" as const }));
+	const huge = "\n🔑".repeat(9_000);
+	const { execute } = fixture({ rows, getLaunchOptions: () => ({ models: [huge, "small"], thinkings: ["high"] }) });
+	let args: Record<string, unknown> | undefined = { action: "list" };
+	const ids: string[] = [];
+	const chunks: string[] = [];
+	const options: string[] = [];
+	let pages = 0;
+	while (args) {
+		assert.ok(++pages < 20);
+		const result = await execute("christina_worker", args);
+		assert.ok(Buffer.byteLength(textOf(result)) <= 16 * 1024);
+		const { data } = parseSuccess(result);
+		assert.equal(data.limit, 3);
+		assert.ok(data.workers.length <= 32);
+		ids.push(...data.workers.map((row: ChristinaRosterRow) => row.workerId));
+		if (data.optionTextPage) chunks.push(data.optionTextPage.text);
+		options.push(...data.launchOptions.models.available, ...data.launchOptions.thinkings.available);
+		args = data.pagination?.nextAction.args;
+	}
+	assert.deepEqual(ids, rows.map(row => row.workerId).sort());
+	assert.equal(chunks.join(""), huge);
+	assert.deepEqual(options, ["small", "high"]);
+	await expectToolError(execute("christina_worker", { action: "create", limit: 2 }), { code: "invalid_arguments", message: /only accepted with list/ });
+});
+
+test("long deletion details require contiguous actual delivery before either decision", async () => {
+	const broker = new WorkerApprovalBroker();
+	const request = { toolCallId: "long", toolName: "fixture", cwd: "/fixture", command: "synthetic " + "\n🚧".repeat(8_000), reasons: ["fixture"], arguments: { exact: "body" } };
+	let writes = 0;
+	const pending = broker.tryCaptureDeletePrompt({ method: "select", options: ["deny", "approve"], title: encodeDeleteRequest(request) }, async () => { writes++; return true; })!;
+	const { execute } = fixture({ workers: { w1: {
+		listApprovals: () => broker.list(), listApprovalDeliveries: () => broker.listDeliveries(),
+		readApprovalDetail: id => broker.readDetail(id),
+		decideInspectedApproval: (id, decision, reason, signal) => broker.decide(id, decision, reason, true, signal, true),
+	} } });
+	const list = parseSuccess(await execute("christina_approval", { workerId: "w1", action: "list" }));
+	assert.equal(list.data.pending[0].request, undefined);
+	let args: Record<string, unknown> | undefined = list.data.pending[0].nextAction.args;
+	const tryDecision = (action: string) => execute("christina_approval", { workerId: "w1", requestId: pending.requestId, action, reason: "fixture" });
+	for (const action of ["approve", "deny"]) await expectToolError(tryDecision(action), { message: /Read the full details/ });
+	await expectToolError(execute("christina_approval", { ...args, offset: 1 }), { message: /Invalid approval detail offset/ });
+	let text = "";
+	while (args) {
+		const result = await execute("christina_approval", args);
+		assert.ok(Buffer.byteLength(textOf(result)) <= 16 * 1024);
+		const { data } = parseSuccess(result);
+		text += data.untrustedRequestText;
+		args = data.page.nextAction?.args;
+		if (args) await expectToolError(tryDecision("deny"), { message: /Read the full details/ });
+	}
+	assert.ok(text === JSON.stringify(request, null, 2), "the exact request is reconstructed without omission");
+	assert.equal(writes, 0);
+	await tryDecision("deny");
+	assert.equal(writes, 1);
+});
+
+test("sync navigation fits 16 KiB and continues both receipt parts without another mutation", async () => {
+	const draft = "original historical draft\n".repeat(900) + "🔑";
+	const summary = "\u202e\n中文".repeat(3_000);
+	const receipt = {
+		outcome: "navigated" as const, receiptId: "sync-receipt", targetId: "entry", sessionId: "session",
+		oldLeafId: "old", newLeafId: "landed", warnings: ["The landing leaf was checked."],
+		editorText: draft, summary: { id: "branch-summary", text: summary },
+	};
+	let mutations = 0;
+	const { execute } = fixture({ rows: [{ workerId: "w1", state: "live" }], workers: { w1: {
+		navigate: async () => { mutations++; return receipt; },
+		readNavigationReceipt: id => id === receipt.receiptId ? receipt : undefined,
+	} } });
+	const result = await execute("christina_control", { workerId: "w1", action: "navigate", targetId: "entry",
+		expectedSessionId: "session", expectedInstanceId: "instance" });
+	assert.ok(Buffer.byteLength(textOf(result)) <= 16 * 1024);
+	const { data } = parseSuccess(result);
+	assert.equal(data.sessionId, "session");
+	assert.equal(data.instanceId, "instance");
+	assert.equal(data.newLeafId, "landed");
+	assert.deepEqual(data.warnings, receipt.warnings);
+	assert.equal(data.receiptId, receipt.receiptId);
+	for (const [first, expected] of [[data.untrustedEditorDraft, draft], [data.untrustedBranchSummary, summary]]) {
+		assert.ok(first.text.length > 0);
+		assert.equal(first.truncated, true);
+		let text = first.text;
+		let args = first.page.nextAction.args;
+		while (args) {
+			const page = parseSuccess(await execute("christina_status", args)).data;
+			text += page.untrustedReceiptText.text;
+			args = page.page.nextAction?.args;
+		}
+		assert.equal(text, expected);
+	}
+	assert.equal(mutations, 1);
+});
+
+test("approval roster pages are bounded and account for every pending request", async () => {
+	const broker = new WorkerApprovalBroker();
+	const expected = Array.from({ length: 37 }, (_, i) => broker.tryCaptureDeletePrompt({
+		method: "select", options: ["deny", "approve"], title: encodeDeleteRequest({
+			toolCallId: "pending-" + i, toolName: "fixture", cwd: "/fixture",
+			command: "fixture " + "x".repeat(3_500), reasons: ["fixture"], arguments: {},
+		}),
+	}, async () => true)!.requestId).sort();
+	const { execute } = fixture({ workers: { w1: {
+		listApprovals: () => broker.list(), readApprovalDetail: id => broker.readDetail(id),
+	} } });
+	const seen: string[] = [];
+	let args: Record<string, unknown> | undefined = { workerId: "w1", action: "list" };
+	let pages = 0;
+	while (args) {
+		assert.ok(++pages < 10);
+		const result = await execute("christina_approval", args);
+		assert.ok(Buffer.byteLength(textOf(result)) <= 16 * 1024);
+		const { data } = parseSuccess(result);
+		assert.ok(data.pending.length > 0 && data.pending.length <= 10);
+		seen.push(...data.pending.map((entry: { requestId: string }) => entry.requestId));
+		args = data.pagination?.nextAction.args;
+	}
+	assert.deepEqual(seen, expected);
 });

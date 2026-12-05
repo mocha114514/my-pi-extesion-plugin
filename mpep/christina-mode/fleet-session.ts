@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { dirname } from "node:path";
 import {
 	attachWorkerId,
 	isChristinaWorkerNoticeEvent,
@@ -6,14 +7,15 @@ import {
 	type ChristinaNoticeEvent,
 	type ChristinaWorkerEventPayload,
 } from "./protocol.ts";
+import { ChristinaOutputStore, type WorkerCompletionOutput, type WorkerOutput, type WorkerOutputSummary } from "./output-store.ts";
 import { ChristinaRoster } from "./roster.ts";
 import { ChristinaRosterStore } from "./roster-store.ts";
 import { ChristinaUnreadEvents, type ChristinaUnreadEvent, type ChristinaUnreadPageOptions } from "./unread-events.ts";
 import type { ChristinaWorkerHooks, ChristinaWorkerManager, WorkerLaunchOverrides } from "./worker/index.ts";
 
 const RELOADING = "Christina roster is reloading; retry once the session is ready.";
-const MANAGER_UNREAD_HOOK = Symbol.for("mpep.christina-mode.unread-hook.v3");
-const RUN_COMPLETION_HOOK = Symbol.for("mpep.christina-mode.run-completion-hook.v2");
+const MANAGER_UNREAD_HOOK = Symbol.for("mpep.christina-mode.unread-hook.v4");
+const RUN_COMPLETION_HOOK = Symbol.for("mpep.christina-mode.run-completion-hook.v3");
 const NOTICE_IMPORT_BATCHES = Symbol.for("mpep.christina-mode.notice-import-batches.v1");
 const UNREAD_RETRY_MS = 250;
 
@@ -114,7 +116,8 @@ export class FleetSession {
 	private createManager(id: string, launchOverrides?: WorkerLaunchOverrides): ChristinaWorkerManager {
 		if (!this.binding) throw new Error(RELOADING);
 		const wake = (payload: ChristinaWorkerEventPayload) => {
-			if (this.recordUnread(id, manager, payload)) this.deliverWorkerWake(id, manager, payload);
+			const notice = this.forwardingUnread?.payload === payload ? payload : this.withoutOutputReference(payload);
+			if (this.recordUnread(id, manager, notice)) this.deliverWorkerWake(id, manager, notice);
 		};
 		Object.defineProperty(wake, MANAGER_UNREAD_HOOK, { value: true });
 		const manager = this.binding.make(id, {
@@ -133,17 +136,18 @@ export class FleetSession {
 	}
 
 	private runCompletionHook(id: string, getManager: () => ChristinaWorkerManager): NonNullable<ChristinaWorkerHooks["onRunCompletion"]> {
-		const settle = (payload: ChristinaWorkerEventPayload) => {
+		const settle = (payload: ChristinaWorkerEventPayload, completion?: WorkerCompletionOutput) => {
 			const manager = getManager();
 			if (this.retired || !this.roster.owns(id, manager)) return;
-			this.saveWorkerUnread(id, payload);
+			const notice = this.withStoredOutput(id, payload, completion);
+			this.saveWorkerUnread(id, notice);
 			// The idle probe can finish after a reload or another run. Deliver to the
 			// current binding (or buffer), without calling the combined wakeup hook.
 			let delivered = false;
 			return () => {
 				if (delivered) return;
 				delivered = true;
-				this.deliverWorkerWake(id, manager, payload);
+				this.deliverWorkerWake(id, manager, notice);
 			};
 		};
 		Object.defineProperty(settle, RUN_COMPLETION_HOOK, { value: true });
@@ -162,15 +166,73 @@ export class FleetSession {
 			const wake = hooks.onWakeup;
 			if (!wake || Object.hasOwn(wake, MANAGER_UNREAD_HOOK)) continue;
 			const wrapped = (payload: ChristinaWorkerEventPayload) => {
-				if (!this.recordUnread(workerId, manager, payload)) return;
+				const notice = this.withoutOutputReference(payload);
+				if (!this.recordUnread(workerId, manager, notice)) return;
 				const enclosing = this.forwardingUnread;
-				this.forwardingUnread = { manager, payload };
-				try { wake.call(hooks, payload); }
+				this.forwardingUnread = { manager, payload: notice };
+				try { wake.call(hooks, notice); }
 				finally { this.forwardingUnread = enclosing; }
 			};
 			Object.defineProperty(wrapped, MANAGER_UNREAD_HOOK, { value: true });
 			hooks.onWakeup = wrapped;
 		}
+	}
+
+	private outputStorage(): ChristinaOutputStore {
+		// A retained predecessor store keeps its original lease and prototype.
+		const archive = this.store.archiveDirectory;
+		if (archive) return new ChristinaOutputStore(archive);
+		this.store.assertOpen();
+		return new ChristinaOutputStore(dirname((this.store as unknown as { dir: string }).dir));
+	}
+
+	getOutput(workerId: string, outputId: string): WorkerOutput | undefined {
+		this.roster.row(workerId);
+		return this.outputStorage().getOutput(workerId, outputId);
+	}
+
+	getLatestOutput(workerId: string): WorkerOutputSummary | undefined {
+		this.roster.row(workerId);
+		return this.outputStorage().getLatestOutput(workerId);
+	}
+
+	private withoutOutputReference<T extends ChristinaWorkerEventPayload>(payload: T): T {
+		if (payload.eventType !== "worker_finished") return payload;
+		// A retained manager may still report a preview without supplying source text.
+		// Never turn that preview, or a reference from another archive, into an output ID.
+		const legacy = payload as T & { outputId?: string; totalLength?: number; untrustedPreview?: unknown };
+		const { outputId, totalLength, untrustedPreview, ...event } = legacy;
+		if (!payload.hasTextOutput && outputId === undefined && totalLength === undefined && untrustedPreview === undefined) return payload;
+		return {
+			...event,
+			summary: payload.hasTextOutput
+				? `Worker finished in ${payload.elapsedSeconds}s. No full report is available for this completion; inspect the session tree and nodes.`
+				: payload.summary,
+			nextActions: (payload.nextActions ?? []).filter(action => !Object.hasOwn(action.args ?? {}, "outputId")),
+		} as T;
+	}
+
+	private withStoredOutput(id: string, payload: ChristinaWorkerEventPayload, completion?: WorkerCompletionOutput): ChristinaWorkerEventPayload {
+		if (payload.eventType === "worker_finished" && payload.hasTextOutput && completion) {
+			try {
+				const { outputId, totalLength } = this.outputStorage().persist(id, completion);
+				const reference = { outputId, totalLength };
+				return {
+					...payload, ...reference,
+					nextActions: [
+						{ tool: "christina_status", args: { workerId: id, view: "output", outputId } },
+						...payload.nextActions,
+					],
+				};
+			} catch (error) {
+				const detail = `Failed to save christina worker ${id} output: ${error instanceof Error ? error.message : String(error)}`;
+				try {
+					if (this.binding?.reportUnreadError) this.binding.reportUnreadError(detail);
+					else process.emitWarning(detail);
+				} catch { /* The terminal event still needs to reach the owner. */ }
+			}
+		}
+		return this.withoutOutputReference(payload);
 	}
 
 	private unreadStorage(): ChristinaUnreadEvents {
@@ -214,7 +276,20 @@ export class FleetSession {
 				? sourceWorkerId
 				: this.store.importedWorkerId?.(sourceKey, sourceWorkerId);
 			if (!workerId || !known.has(workerId)) return { index, sourceWorkerId, status: "unmapped" };
-			const remapped = workerId === sourceWorkerId ? notice : { ...notice, workerId };
+			let remapped = workerId === sourceWorkerId ? notice : { ...notice, workerId };
+			if (remapped.eventType === "worker_finished") {
+				const { outputId } = remapped;
+				let output: WorkerOutput | undefined;
+				if (outputId) {
+					try { output = this.outputStorage().getOutput(workerId, outputId); }
+					catch { /* An unavailable report does not block importing the notice itself. */ }
+				}
+				if (!output) remapped = this.withoutOutputReference(remapped);
+				else if (workerId !== sourceWorkerId) {
+					remapped = { ...remapped, nextActions: remapped.nextActions.map(action =>
+						action.args?.workerId === sourceWorkerId ? { ...action, args: { ...action.args, workerId } } : action) };
+				}
+			}
 			const eventId = "handoff-" + createHash("sha256")
 				.update(JSON.stringify([sourceKey, batch.id, index, sourceWorkerId]))
 				.digest("hex");
@@ -285,7 +360,10 @@ export class FleetSession {
 		this.bindingCommitted = false;
 	}
 
-	takeNotices(): ChristinaNoticeEvent[] { return this.notices.splice(0); }
+	takeNotices(): ChristinaNoticeEvent[] {
+		return this.notices.splice(0).map(notice =>
+			notice.eventType === "worker_finished" && !notice.outputId ? this.withoutOutputReference(notice) : notice);
+	}
 
 	/** Transfer any notices already waiting for foreground compaction/tree navigation. */
 	hold(notices: readonly ChristinaNoticeEvent[]): void { this.notices.push(...notices); }

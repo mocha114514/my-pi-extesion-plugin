@@ -12,6 +12,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ChristinaConfig } from "../config.ts";
+import { NavigationReceiptStore, type NavigationResultWithReceipt } from "../navigation-receipts.ts";
 import { workerDir } from "../paths.ts";
 import { untrustedText } from "../protocol.ts";
 import { ChristinaRosterStore } from "../roster-store.ts";
@@ -21,7 +22,8 @@ import {
 	type DeleteApprovalDecision,
 } from "../../shared/delete-approval.ts";
 import { WorkerActivity } from "./manager-activity.ts";
-import { WorkerApprovalBroker, type SubmittedWorkerApproval } from "./approvals.ts";
+import { decodeWorkerTaskBoundary, TASK_BOUNDARY_PREFIX } from "./task-boundaries.ts";
+import { WorkerApprovalBroker, type SubmittedWorkerApproval, type WorkerApprovalDetail } from "./approvals.ts";
 import { planWorkerLaunch } from "./manager-launch.ts";
 import { createLaunchDefaults, type WorkerLaunchOverrides } from "./launch-settings.ts";
 import { cleanupPreservedEphemeralWorkerDir } from "./disposal.ts";
@@ -73,7 +75,6 @@ import {
 	sanitizeControlText,
 	truncateLine,
 	WORKER_LEASE_DIR,
-	type LateNavigationReceipt,
 	type ModelDescriptor,
 	type PendingWorkerApproval,
 	type ChristinaWorkerHooks,
@@ -109,9 +110,9 @@ export class ChristinaWorkerManager {
 		workerId: () => this.workerId,
 		statusCall: view => this.statusCall(view),
 		restartCall: () => this.controlCall("restart"),
-		recordRunCompletion: event => {
+		recordRunCompletion: (event, output) => {
 			// Record once via the split hook when available so notification never duplicates persistence.
-			if (this.hooks.onRunCompletion) return this.hooks.onRunCompletion(event);
+			if (this.hooks.onRunCompletion) return this.hooks.onRunCompletion(event, output);
 			return () => this.hooks.onWakeup(event);
 		},
 		hooks: { onStateChange: () => this.hooks.onStateChange(), onWakeup: event => this.hooks.onWakeup(event) },
@@ -143,7 +144,7 @@ export class ChristinaWorkerManager {
 	private navigation?: NavigationDispatch;
 	private navigationRun = 0;
 	private navigationGeneration = 0;
-	private lateNavigation?: { generation: number; receipt: LateNavigationReceipt };
+	private readonly navigationReceipts = new NavigationReceiptStore<ChristinaRpcClient>();
 	// Same process and session ID do not imply the same branch for a stats request already in flight.
 	private approvals = new WorkerApprovalBroker();
 	private readonly compaction = new WorkerCompaction();
@@ -243,7 +244,7 @@ export class ChristinaWorkerManager {
 		);
 	}
 
-	private statusCall(view: "summary" | "latest" = "summary"): string {
+	private statusCall(view: "summary" | "tree" = "summary"): string {
 		return `christina_status({ workerId: "${this.workerId}", view: "${view}" })`;
 	}
 
@@ -548,6 +549,7 @@ export class ChristinaWorkerManager {
 
 	/** Save the exact verified RPC identity; never turn Pi's planned lazy filename into a pin. */
 	private refreshIdentity(state: Record<string, unknown>, notify = true): boolean {
+		this.observeNavigationSession(state.sessionId);
 		if (typeof state.sessionFile !== "string" || !state.sessionFile || releaseIdentityUnresolved(this.dir)) return false;
 		if (state.sessionId === this.meta.sessionId && this.meta.sessionFile && isSamePath(this.meta.sessionFile, state.sessionFile)) return false;
 		try {
@@ -614,6 +616,12 @@ export class ChristinaWorkerManager {
 		}
 		if (this.disposed || this.client !== client) return false;
 		if (message.method === "notify" && typeof message.message === "string" &&
+			message.message.startsWith(TASK_BOUNDARY_PREFIX)) {
+			const boundary = decodeWorkerTaskBoundary(message.message);
+			if (boundary) this.activity.handleTaskBoundary(boundary);
+			return true;
+		}
+		if (message.method === "notify" && typeof message.message === "string" &&
 			message.message.startsWith(RELEASE_PREFIX)) {
 			const attempt = this.idleRelease;
 			const body = message.message.slice(RELEASE_PREFIX.length);
@@ -674,6 +682,7 @@ export class ChristinaWorkerManager {
 
 	private handleRpcExit(client: ChristinaRpcClient, code: number | null): void {
 		if (this.disposed || this.client !== client) return;
+		this.navigationReceipts.clear();
 		const release = this.idleRelease;
 		if (release && !release.disturbed && this.approvals.size === 0 && drainedReleaseExit(client, code, release)) return;
 		this.navigation?.retire();
@@ -717,6 +726,7 @@ export class ChristinaWorkerManager {
 	}
 
 	private clearTimersAndDetach(): ChristinaRpcClient | undefined {
+		this.navigationReceipts.clear();
 		this.navigation?.retire();
 		this.activity.clearTimers();
 		this.cancelPendingApprovals();
@@ -1006,6 +1016,7 @@ export class ChristinaWorkerManager {
 	}
 
 	private advanceGeneration(): number {
+		this.navigationReceipts.clear();
 		this.generationAbort.abort(new Error("Worker was restarted, reset, or disposed while the operation was waiting."));
 		this.generationAbort = new AbortController();
 		return ++this.generation;
@@ -1090,7 +1101,22 @@ export class ChristinaWorkerManager {
 			this.activity.activeTools.size > 0;
 	}
 
-	async navigate(input: NavigationInput, signal?: AbortSignal): Promise<NavigationResult> {
+	private observeNavigationSession(sessionId: unknown): void {
+		const client = this.client;
+		if (!this.disposed && client?.alive && typeof sessionId === "string" && sessionId) {
+			this.navigationReceipts.bind(client, this.generation, sessionId);
+		}
+	}
+
+	private canReadNavigationReceipts(): boolean {
+		return !this.disposed && !this.idleRelease && !this.idleShutdownUncertain && Boolean(this.client?.alive);
+	}
+
+	readNavigationReceipt(receiptId: string): NavigationResult | undefined {
+		return this.canReadNavigationReceipts() ? this.navigationReceipts.read(receiptId) : undefined;
+	}
+
+	async navigate(input: NavigationInput, signal?: AbortSignal): Promise<NavigationResultWithReceipt> {
 		this.assertAcceptingWork();
 		signal = this.operationSignal(signal);
 		const { expectedSessionId: suppliedSessionId, expectedInstanceId: suppliedInstanceId, ...options } = input;
@@ -1144,6 +1170,7 @@ export class ChristinaWorkerManager {
 					cmd.description === NAVIGATION_CAPABILITY)) {
 					throw new Error("Idle-only navigation protocol is unavailable or incompatible; no request was sent. Use an explicit restart to upgrade the worker.");
 				}
+				this.observeNavigationSession(state.sessionId);
 				if (this.navigationBusy() || state.isStreaming || state.isCompacting || Number(state.pendingMessageCount) > 0) {
 					const result = refusal("busy", "Worker has active or queued work; navigation did not run.");
 					op.finish(result);
@@ -1171,6 +1198,8 @@ export class ChristinaWorkerManager {
 	}
 
 	private async finishNavigation(client: ChristinaRpcClient, op: NavigationDispatch, result: NavigationResult): Promise<void> {
+		const late = op.phase === "unknown";
+		const receiptId = this.navigationReceipts.record(client, this.generation, result, late);
 		try {
 			// A terminal 'unknown' receipt means the handler finished but could not attest its
 			// final position. It invalidates branch data, unlike a timeout with no receipt at all.
@@ -1178,24 +1207,31 @@ export class ChristinaWorkerManager {
 			if (refreshBranch) {
 				this.activity.invalidateBranch(client, this.activity.runGeneration === this.navigationRun && !this.navigationBusy());
 			}
-			if (op.phase === "unknown") {
-				// The original caller already received an unknown outcome. Publish all terminal
-				// outcomes and retain the actual receipt without injecting the draft as instructions.
-				this.lateNavigation = {
-					generation: this.generation,
-					receipt: { receivedAt: Date.now(), result },
-				};
+			if (late && receiptId) {
+				// The caller previously received uncertainty. Publish only a reference;
+				// the historical draft and summary stay in the scoped receipt store.
 				this.hooks.onStateChange();
+				const parts: string[] = [];
+				if (result.editorText !== undefined) parts.push("draft");
+				if (result.summary) parts.push("branch_summary");
 				this.hooks.onWakeup({
 					eventType: "worker_late_navigation_receipt",
 					outcome: result.outcome,
-					summary: `Late navigation receipt received (outcome: ${result.outcome}). Inspect status for the result and any returned draft before deciding what to do next.`,
-					nextActions: [{ tool: "christina_status", args: { workerId: this.workerId } }],
+					summary: `Late navigation receipt ${receiptId} received (outcome: ${result.outcome}). Inspect worker status for the result and historical-text references.`,
+					nextActions: [
+						{ tool: "christina_status", args: { workerId: this.workerId } },
+						...parts.map(part => ({
+							tool: "christina_status" as const,
+							args: { workerId: this.workerId, view: "navigation_receipt", receiptId, part },
+						})),
+					],
 				});
 			}
 			if (refreshBranch) await this.refreshStateFromRpc(client, { includeStats: true, requireIdle: true });
 		} finally {
-			op.finish(result);
+			const retained = receiptId && this.canReadNavigationReceipts() && this.navigationReceipts.has(receiptId);
+			const returned: NavigationResultWithReceipt = retained ? { ...result, receiptId } : result;
+			op.finish(returned);
 		}
 	}
 
@@ -1383,18 +1419,53 @@ export class ChristinaWorkerManager {
 		return this.approvals.listDeliveries();
 	}
 
-	async decideApproval(
+	readApprovalDetail(requestId: string, signal?: AbortSignal): WorkerApprovalDetail | undefined {
+		const client = this.client;
+		const broker = this.approvals;
+		const generation = this.generation;
+		const isCurrent = () => !signal?.aborted && !this.disposed && !this.startupPromise && !this.idleRelease &&
+			client?.alive && this.client === client && this.generation === generation && this.approvals === broker;
+		if (!isCurrent()) return;
+		const detail = broker.readDetail(requestId);
+		return detail && {
+			...detail,
+			recordDelivery: (offset, end) => Boolean(isCurrent() && detail.recordDelivery(offset, end)),
+		};
+	}
+
+	/** The foreground tool must prove complete delivery for both approval and denial. */
+	decideInspectedApproval(
 		requestId: string,
 		decision: DeleteApprovalDecision["decision"],
 		reason: string,
 		signal?: AbortSignal,
+	): Promise<SubmittedWorkerApproval> {
+		return this.submitApproval(requestId, decision, reason, signal, true);
+	}
+
+	decideApproval(
+		requestId: string,
+		decision: DeleteApprovalDecision["decision"],
+		reason: string,
+		signal?: AbortSignal,
+	): Promise<SubmittedWorkerApproval> {
+		return this.submitApproval(requestId, decision, reason, signal, false);
+	}
+
+	private async submitApproval(
+		requestId: string,
+		decision: DeleteApprovalDecision["decision"],
+		reason: string,
+		signal: AbortSignal | undefined,
+		requireCompleteDetails: boolean,
 	): Promise<SubmittedWorkerApproval> {
 		this.assertAcceptingWork();
 		const client = this.client;
 		const generation = this.generation;
 		const isCurrent = () => !this.disposed && this.client === client && this.generation === generation;
 		try {
-			const submitted = await this.approvals.decide(requestId, decision, reason, Boolean(client?.alive), signal);
+			const ready = client?.alive && (!requireCompleteDetails || !this.startupPromise);
+			const submitted = await this.approvals.decide(requestId, decision, reason, Boolean(ready), signal, requireCompleteDetails);
 			if (isCurrent()) this.activity.touchHeartbeat();
 			return submitted;
 		} finally {
@@ -1416,6 +1487,7 @@ export class ChristinaWorkerManager {
 			if (this.client !== client || !client.alive) {
 				throw new Error("Worker changed while reading the tree. Read the current tree again.");
 			}
+			this.observeNavigationSession(tree.sessionId);
 			return tree;
 		});
 	}
@@ -1429,14 +1501,14 @@ export class ChristinaWorkerManager {
 
 	getSnapshot(): WorkerSnapshot {
 		const now = Date.now();
-		const lateNavigation = this.lateNavigation;
+		const lateNavigation = this.canReadNavigationReceipts() ? this.navigationReceipts.latestLate() : undefined;
 		return {
 			status: this.status,
 			navigation: this.navigation?.phase,
 			compaction: this.compaction.snapshot(),
 			// The durable fence also blocks reopening before a cold start changes status.
 			...(releaseIdentityUnresolved(this.dir) ? { archiveRecoveryBlocked: true as const } : {}),
-			lateNavigation: lateNavigation?.generation === this.generation ? structuredClone(lateNavigation.receipt) : undefined,
+			lateNavigation,
 			alive: Boolean(this.client?.alive),
 			physicalAlive: this.hasLiveProcess(),
 			...(this.idleShutdownUncertain ? { shutdownUncertain: true } : {}),

@@ -62,7 +62,8 @@ export type ChristinaWorkerEventPayload =
 		elapsedSeconds: number;
 		hasTextOutput: boolean;
 		summary: string;
-		untrustedPreview?: ChristinaUntrustedText;
+		outputId?: string;
+		totalLength?: number;
 		nextActions: ChristinaToolHint[];
 	}
 	| {

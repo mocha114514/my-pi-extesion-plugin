@@ -42,7 +42,9 @@ for (const [locale, template, other] of [["en", en, zh], ["zh-CN", zh, en]] as c
 		assert.match(config.christinaPrompt, /未选中的事件仍保留|Unselected events remain unread/);
 		assert.match(config.christinaPrompt, /"node".*entryId.*(?:脱敏后的工具声明|redacted tool declarations).*(?:只显示名称|names only).*nextOffset.*offset/);
 		assert.match(config.christinaPrompt, /通知不保证启动新回合|notification does not guarantee a new turn/);
-		assert.match(config.christinaPrompt, /"branch_summary".*receiptAt/);
+		assert.match(config.christinaPrompt, /"navigation_receipt".*receiptId.*"draft".*"branch_summary".*nextOffset/);
+		assert.match(config.christinaPrompt, /"output".*outputId.*65,536.*nextOffset/);
+		assert.doesNotMatch(config.christinaPrompt, /receiptAt|"latest"|^\s*- `"(?:draft|branch_summary)"`[:：]/m);
 		assert.match(config.remindPrompt, /workerId/);
 		assert.equal(config.christinaPrompt, builtIn.christinaPrompt);
 		assert.equal(config.remindPrompt, builtIn.remindPrompt);

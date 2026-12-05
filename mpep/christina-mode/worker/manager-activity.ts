@@ -4,7 +4,9 @@ import {
 	untrustedText,
 	type ChristinaWorkerEventPayload,
 } from "../protocol.ts";
-import { extractTextBlocks } from "../tree.ts";
+import type { WorkerCompletionOutput } from "../output-store.ts";
+import { terminalStopError, WorkerTasks, type CompletedWorkerTask } from "./manager-tasks.ts";
+import type { WorkerTaskBoundary } from "./task-boundaries.ts";
 import {
 	HEARTBEAT_TICK_MS, MAX_ACTIVITY_ITEMS, MAX_SETTLE_RETRIES, RPC_PROBE_INTERVAL_MS, SETTLE_CONFIRM_MS,
 	sanitizeControlText, truncateLine, type ChristinaWorkerHooks, type WorkerActivityItem, type WorkerMeta, type WorkerStatus,
@@ -37,32 +39,6 @@ function formatToolCallSummary(toolName: string, args: Record<string, unknown>):
 		default:
 			return toolName;
 	}
-}
-
-function extractFinalAssistantText(messages: unknown): string {
-	if (!Array.isArray(messages)) return "";
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const record = messages[i] as Record<string, unknown> | undefined;
-		if (!record || record.role !== "assistant") continue;
-		const text = extractTextBlocks(record.content);
-		if (text.trim()) return text;
-	}
-	return "";
-}
-
-function terminalStopError(messages: unknown): string | undefined {
-	if (!Array.isArray(messages)) return undefined;
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const record = messages[i] as Record<string, unknown> | undefined;
-		if (!record || record.role !== "assistant") continue;
-		if (record.stopReason === "error") {
-			return typeof record.errorMessage === "string" && record.errorMessage.trim()
-				? record.errorMessage.trim()
-				: "provider error (no errorMessage reported)";
-		}
-		return undefined;
-	}
-	return undefined;
 }
 
 function isStateBusy(state: Record<string, unknown>): boolean {
@@ -109,9 +85,9 @@ export interface WorkerActivityPort {
 	promptDispatch(): { abort(reason: Error): void } | undefined;
 	stallTimeoutSeconds(): number;
 	workerId(): string;
-	statusCall(view?: "summary" | "latest"): string;
+	statusCall(view?: "summary" | "tree"): string;
 	restartCall(): string;
-	recordRunCompletion(event: ChristinaWorkerEventPayload): (() => void) | void;
+	recordRunCompletion(event: ChristinaWorkerEventPayload, output?: WorkerCompletionOutput): (() => void) | void;
 	hooks: ChristinaWorkerHooks;
 }
 
@@ -141,6 +117,7 @@ export class WorkerActivity {
 	private receivedSettlement = false;
 	private runSettlement?: RunSettlement;
 	private readonly completionWakeups: Array<() => void> = [];
+	private readonly tasks = new WorkerTasks();
 	runGeneration = 0;
 	pendingStatsHydration = false;
 	private statsHydrationRetries = 0;
@@ -174,6 +151,7 @@ export class WorkerActivity {
 		this.receivedSettlement = false;
 		this.runSettlement = undefined;
 		this.completionWakeups.length = 0;
+		this.tasks.clear();
 		this.runStartedAt = undefined;
 		this.activeTools.clear();
 		this.notifiedExtensionErrors.clear();
@@ -401,6 +379,7 @@ export class WorkerActivity {
 				this.notifiedExtensionErrors.clear();
 				this.touchHeartbeat();
 				this.runStartedAt = Date.now();
+				this.tasks.agentStarted(this.runStartedAt);
 				this.sawAgentEnd = false;
 				this.abortRequested = false;
 				this.receivedSettlement = false;
@@ -438,6 +417,7 @@ export class WorkerActivity {
 				this.touchHeartbeat();
 				const msg = event.message as Record<string, unknown> | undefined;
 				if (msg && msg.role === "assistant") {
+					this.tasks.assistant(msg);
 					this.turns += 1;
 					const usage = msg.usage as Record<string, unknown> | undefined;
 					if (usage) {
@@ -546,6 +526,7 @@ export class WorkerActivity {
 				this.touchHeartbeat();
 				this.activeTools.clear();
 				this.lastMessages = event.messages;
+				this.tasks.agentEnded(event.messages);
 				this.sawAgentEnd = true;
 				this.updateUsageFromMessages(event.messages);
 				this.port.cancelPendingApprovals();
@@ -661,25 +642,50 @@ export class WorkerActivity {
 		}
 	}
 
+	handleTaskBoundary(input: WorkerTaskBoundary): void {
+		const completedAt = Date.now();
+		const previous = this.tasks.boundary(input, completedAt);
+		if (!previous) return;
+		this.runStartedAt = completedAt;
+		this.currentTextItem = "";
+		this.touchHeartbeat();
+		// The next user task already started. Its eventual quiescence must not
+		// gate visibility of the preceding task's conclusive result.
+		try { this.recordTask(previous, completedAt, previous.aborted)?.(); }
+		catch { /* A notification cannot affect the new task. */ }
+	}
+
 	private recordSettlement(client: ChristinaRpcClient, reportedAborted: boolean): void {
 		if (this.receivedSettlement) return;
 		this.receivedSettlement = true;
-		const error = terminalStopError(this.lastMessages);
-		const aborted = reportedAborted || this.abortRequested;
-		this.runSettlement = { aborted, error };
-		const elapsedSec = this.runStartedAt === undefined ? 0 : Math.max(1, Math.round((Date.now() - this.runStartedAt) / 1000));
-		this.finalOutput = extractFinalAssistantText(this.lastMessages);
+		const task = this.tasks.settled();
+		const aborted = reportedAborted || this.abortRequested || task.aborted;
+		this.runSettlement = { aborted, error: task.error };
+		this.finalOutput = task.text;
+		// Record now; a stalled probe or the next run can defer quiescence indefinitely.
+		try {
+			const wake = this.recordTask(task, Date.now(), aborted);
+			if (wake) this.completionWakeups.push(wake);
+		} finally {
+			this.scheduleSettleConfirm(client);
+		}
+	}
+
+	private recordTask(task: CompletedWorkerTask, completedAt: number, aborted: boolean): (() => void) | void {
+		const { error, startedAt, text, sessionId } = task;
+		const elapsedSec = startedAt === undefined ? 0 : Math.max(1, Math.round((completedAt - startedAt) / 1000));
+		const output = !error && !aborted && text.trim() ? { text, sessionId, completedAt } : undefined;
 		const workerId = this.port.workerId();
 		let event: ChristinaWorkerEventPayload;
 		if (error) {
 			event = {
 				eventType: "worker_stopped_with_error",
 				elapsedSeconds: elapsedSec,
-				summary: `Worker stopped with error after ${elapsedSec}s. Inspect status or latest turns and inform the user.`,
+				summary: `Worker stopped with error after ${elapsedSec}s. Inspect status or the session tree and nodes and inform the user.`,
 				untrustedError: untrustedText(sanitizeControlText(error, 240)),
 				nextActions: [
 					{ tool: "christina_status", args: { workerId } },
-					{ tool: "christina_status", args: { workerId, view: "latest" } },
+					{ tool: "christina_status", args: { workerId, view: "tree" } },
 				],
 			};
 		} else if (aborted) {
@@ -690,38 +696,22 @@ export class WorkerActivity {
 				nextActions: [{ tool: "christina_status", args: { workerId } }],
 			};
 		} else {
-			const hasTextOutput = Boolean(this.finalOutput);
-			const sanitizedPreview = hasTextOutput ? sanitizeControlText(this.finalOutput, 220) : undefined;
+			const hasTextOutput = Boolean(output);
 			event = {
 				eventType: "worker_finished",
 				elapsedSeconds: elapsedSec,
 				hasTextOutput,
 				summary: hasTextOutput
 					? `Worker finished in ${elapsedSec}s. Read the full report and explain it clearly to the user.`
-					: `Worker finished in ${elapsedSec}s without assistant text output. Inspect latest turns to review tool or turn results.`,
-				...(sanitizedPreview !== undefined
-					? {
-						untrustedPreview: untrustedText(sanitizedPreview, {
-							truncated: this.finalOutput.length > 220,
-							totalLength: this.finalOutput.length,
-						}),
-					}
-					: {}),
+					: `Worker finished in ${elapsedSec}s without assistant text output. Inspect the session tree and nodes to review tool or turn results.`,
 				nextActions: [
-					{ tool: "christina_status", args: { workerId, view: "latest" } },
+					{ tool: "christina_status", args: { workerId, view: "tree" } },
 					{ tool: "christina_status", args: { workerId } },
 				],
 			};
 		}
 
-		// This event closes the logical run (unlike agent_end inside retry loops).
-		// Record now; a queue, stalled probe or next run can defer quiescence indefinitely.
-		try {
-			const wake = this.port.recordRunCompletion(event);
-			if (wake) this.completionWakeups.push(wake);
-		} finally {
-			this.scheduleSettleConfirm(client);
-		}
+		return this.port.recordRunCompletion(event, output);
 	}
 
 	get settlementPending(): boolean { return this.runSettlement !== undefined; }
@@ -846,6 +836,7 @@ export class WorkerActivity {
 		this.invalidateSettlement();
 		this.runSettlement = undefined;
 		this.completionWakeups.length = 0;
+		this.tasks.clear();
 		this.clearCompactionTimer();
 		if (this.heartbeatTimer) {
 			clearInterval(this.heartbeatTimer);

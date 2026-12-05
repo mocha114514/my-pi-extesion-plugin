@@ -68,6 +68,7 @@ import {
 import { recordEphemeralRosterCleanupOnExit, recoverEphemeralRosterCleanup } from "./worker/disposal.ts";
 import { registerWorkerNavigation } from "./worker/navigation.ts";
 import { registerWorkerReleaseGuard } from "./worker/release-guard.ts";
+import { registerWorkerTaskBoundaries } from "./worker/task-boundaries.ts";
 
 export { resolveInitialChristinaEnabled } from "./foreground-session-state.ts";
 
@@ -266,6 +267,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		registeredWorkerApis.add(pi as unknown as object);
 		registerWorkerNavigation(pi);
 		registerWorkerReleaseGuard(pi);
+		registerWorkerTaskBoundaries(pi);
 		const trustedCwd = process.env[CHRISTINA_TRUSTED_CWD_ENV];
 		if (trustedCwd && trustedCwd.length > 0) {
 			// Scope inherited foreground project trust strictly to the exact
@@ -418,7 +420,9 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	let compactionInFlight = false;
 	let treeNavInFlight = false;
 	const heldNotices: ChristinaNoticeEvent[] = [];
+	let normalNoticeDeadline: number | undefined;
 	let flushTimer: ReturnType<typeof setTimeout> | undefined;
+	let scheduledFlushAt = 0;
 	let treeNavSafetyTimer: ReturnType<typeof setTimeout> | undefined;
 
 	const LEGACY_WAKE_POLICY_RE = /^(?:<christina-mode-wakeup-policy>\n[\s\S]*?\n<\/christina-mode-wakeup-policy>\n\n)+/;
@@ -429,23 +433,46 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	let flushPassively = false;
 	let observedPreflight = false;
 	let stopObservingLegacy: ReturnType<typeof observeLegacyPrompt>;
-	const scheduleFlushHeldNotices = (delay = 25) => {
-		if (flushTimer || !heldNotices.length || compactionInFlight || treeNavInFlight || promptPreflightTimer || observedPreflight) return;
+	const isNormalNotice = (notice: ChristinaNoticeEvent) => notice.eventType === "worker_finished" ||
+		(notice.eventType === "worker_late_navigation_receipt" && (notice.outcome === "navigated" || notice.outcome === "noop")) ||
+		notice.eventType === "worker_transcript_recovery";
+	const scheduleFlushHeldNotices = (retryDelay?: number) => {
+		if (!heldNotices.length || compactionInFlight || treeNavInFlight || promptPreflightTimer || observedPreflight) return;
+		const now = Date.now();
+		// Urgent events can advance the timer without moving the existing normal deadline.
+		const urgent = heldNotices.some(notice => !isNormalNotice(notice));
+		const due = retryDelay === undefined ? (urgent ? now : normalNoticeDeadline ?? now) : now + retryDelay;
+		if (flushTimer && scheduledFlushAt <= due) return;
+		if (flushTimer) clearTimeout(flushTimer);
+		scheduledFlushAt = due;
 		flushTimer = setTimeout(() => {
 			flushTimer = undefined;
 			if (!activeInSession || compactionInFlight || treeNavInFlight || promptPreflightTimer || observedPreflight) return;
-			const batch = heldNotices.splice(0);
+			const includeNormal = normalNoticeDeadline === undefined || Date.now() >= normalNoticeDeadline;
+			const batch = heldNotices.splice(0).filter(notice => {
+				if (includeNormal || !isNormalNotice(notice)) return true;
+				heldNotices.push(notice);
+				return false;
+			});
+			if (!batch.length) { scheduleFlushHeldNotices(); return; }
+			if (includeNormal) normalNoticeDeadline = undefined;
 			try {
 				const passive = flushPassively || Boolean(globals[COMPACT_PENDING_SLOT]);
-				pi.sendMessage(
-					{ customType: NOTICE_TYPE, display: false, content: formatWakeupBatchJson(batch) },
-					passive ? { triggerTurn: false } : { triggerTurn: true, deliverAs: "steer" },
-				);
+				const message = { customType: NOTICE_TYPE, display: false, content: formatWakeupBatchJson(batch) };
+				if (passive) {
+					pi.sendMessage(message, { triggerTurn: false });
+				} else {
+					const trigger = () => pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" });
+					if (stopObservingLegacy) stopObservingLegacy.sendWakeup(trigger);
+					else trigger();
+				}
 			} catch {
 				heldNotices.unshift(...batch);
-				scheduleFlushHeldNotices(1000);
+				scheduleFlushHeldNotices(1_000);
+				return;
 			}
-		}, delay);
+			scheduleFlushHeldNotices();
+		}, Math.max(0, due - now));
 		flushTimer.unref?.();
 	};
 
@@ -475,6 +502,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	const sendWakeup = (notice: ChristinaNoticeEvent) => {
 		if (!activeInSession) return;
 		heldNotices.push(notice);
+		if (isNormalNotice(notice)) normalNoticeDeadline ??= Date.now() + 100;
 		scheduleFlushHeldNotices();
 	};
 
@@ -538,6 +566,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		promptPreflightTimer = undefined;
 		flushPassively = false;
 		heldNotices.length = 0;
+		normalNoticeDeadline = undefined;
 	};
 
 	const ownsContext = (ctx: ExtensionContext): boolean => {
@@ -571,6 +600,9 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		}),
 		listUnreadPage: (ctx, id, options) => sessionFleet(ctx).listUnreadPage(id, options),
 		consumeUnread: (ctx, id, ids) => sessionFleet(ctx).consumeUnread(id, ids),
+		getOutput: (ctx, id, outputId) => sessionFleet(ctx).getOutput(id, outputId),
+		getLatestOutput: (ctx, id) => sessionFleet(ctx).getLatestOutput(id),
+		listScope: (ctx) => sessionFleet(ctx).key,
 	};
 	const christinaTools = registerChristinaTools(pi, christinaHost, { supportsToolExposure: runtimeCaps.supportsToolExposure });
 
@@ -1325,8 +1357,10 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		promptHookActiveForRun = true;
 		const resumeNotice = pendingResumeNotice;
 		pendingResumeNotice = undefined;
+		const insertion = `\n\n${currentConfig.christinaPrompt}`;
+		stopObservingLegacy?.recordPolicyInsertion(event.systemPrompt, insertion);
 		return {
-			systemPrompt: `${event.systemPrompt}\n\n${currentConfig.christinaPrompt}`,
+			systemPrompt: event.systemPrompt + insertion,
 			...(resumeNotice ? {
 				message: {
 					customType: NOTICE_TYPE,
@@ -1504,8 +1538,8 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		try {
 			if (reason === "reload") {
 				claimed.legacyFallbackPending = !stopObservingLegacy && Boolean(promptPreflightTimer || flushPassively);
-				claimed.releasePromptGate = stopObservingLegacy?.(true);
-			} else stopObservingLegacy?.();
+				claimed.releasePromptGate = stopObservingLegacy?.stop(true);
+			} else stopObservingLegacy?.stop();
 		} catch { /* Host prompt restoration must not retain foreground ownership. */ }
 		stopObservingLegacy = undefined;
 		observedPreflight = false;

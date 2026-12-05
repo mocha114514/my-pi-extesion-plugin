@@ -28,3 +28,20 @@ export function pageHistoryText(
 	const end = codePointBoundary(text, lower);
 	return { offset, end, nextOffset: end < text.length ? end : undefined, text: text.slice(offset, end) };
 }
+
+/** Check a resume position without clamping it or rounding across a code point. */
+export function isUtf16Offset(text: string, offset: number): boolean {
+	return Number.isSafeInteger(offset) && offset >= 0 && offset <= text.length && codePointBoundary(text, offset) === offset;
+}
+
+/** Page raw text by UTF-16 code units without cutting a surrogate pair. */
+export function pageUtf16Text(text: string, offset: number, limit = 65_536) {
+	if (!isUtf16Offset(text, offset)) {
+		throw new RangeError("Offset must be an exact UTF-16 position within the text and must not split a surrogate pair.");
+	}
+	if (!Number.isSafeInteger(limit) || limit < 2) {
+		throw new RangeError("Text page limit must be an integer of at least two UTF-16 code units.");
+	}
+	const end = codePointBoundary(text, offset + Math.min(limit, text.length - offset));
+	return { offset, end, nextOffset: end < text.length ? end : undefined, text: text.slice(offset, end) };
+}

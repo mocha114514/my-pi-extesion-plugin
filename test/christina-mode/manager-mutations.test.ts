@@ -17,16 +17,17 @@ import type { WorkerActivity } from "../../mpep/christina-mode/worker/manager-ac
 import { COMPACT_COMMAND, type WorkerCompaction } from "../../mpep/christina-mode/worker/manager-compact.ts";
 import { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager.ts";
 import { NAVIGATION_CAPABILITY, NAVIGATION_COMMAND, NAVIGATION_PREFIX } from "../../mpep/christina-mode/worker/navigation.ts";
+import { TASK_BOUNDARY_PREFIX } from "../../mpep/christina-mode/worker/task-boundaries.ts";
 import { MAX_SETTLE_RETRIES, CHRISTINA_COMPACT_PREFIX, SETTLE_CONFIRM_MS, type ChristinaWorkerHooks } from "../../mpep/christina-mode/worker/types.ts";
 import { encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
 
-function managed(t: TestContext, hooks?: ChristinaWorkerHooks) {
+function managed(t: TestContext, hooks?: ChristinaWorkerHooks, storageKey = "manager-mutation") {
 	const dir = mkdtempSync(join(tmpdir(), "christina-manager-mutation-"));
-	const isolateAgentDir = hooks === undefined;
+	const isolateAgentDir = storageKey === "manager-mutation";
 	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 	if (isolateAgentDir) process.env.PI_CODING_AGENT_DIR = join(dir, "agent");
 	const notices: ChristinaWorkerEventPayload[] = [];
-	const worker = new ChristinaWorkerManager("manager-mutation", "manager-mutation", dir, dir, {
+	const worker = new ChristinaWorkerManager("manager-mutation", storageKey, dir, dir, {
 		remindIntervalPercent: 0, stallTimeoutSeconds: 0, christinaPrompt: "", remindPrompt: "", filePath: "",
 	}, undefined, "off", undefined, true, hooks ?? { onWakeup: event => notices.push(event), onStateChange() {} });
 	const state = worker as unknown as {
@@ -361,9 +362,11 @@ test("each terminal run is recorded once even when a follow-up outruns the idle 
 	process.env.PI_CODING_AGENT_DIR = join(root, "agent");
 	const notified: ChristinaNoticeEvent[] = [];
 	let f!: ReturnType<typeof managed>;
+	let workerHooks!: ChristinaWorkerHooks;
 	const fleet = FleetSession.open("settle", false, root, { cwd: root }, {
 		make(_id, hooks) {
-			f = managed(t, hooks);
+			workerHooks = hooks;
+			f = managed(t, hooks, "settle");
 			// The real parser is attached to an in-memory wire, not an OS process.
 			t.mock.method(f.worker, "startReady", async () => {});
 			t.mock.method(f.worker, "hasLiveProcess", () => true);
@@ -388,7 +391,9 @@ test("each terminal run is recorded once even when a follow-up outruns the idle 
 	endRun(f, "first result");
 	f.inject({ type: "agent_settled" });
 	assert.equal(saved().length, 1);
-	assert.match(saved()[0]!, /first result/);
+	const firstId = JSON.parse(saved()[0]!).outputId;
+	assert.equal(fleet.getOutput("w1", firstId)?.text, "first result");
+	assert.doesNotMatch(saved()[0]!, /first result/);
 	assert.deepEqual(notified, []);
 	assert.equal(f.worker.getSnapshot().status, "running");
 
@@ -403,7 +408,10 @@ test("each terminal run is recorded once even when a follow-up outruns the idle 
 	endRun(f, "second result");
 	const recorded = saved();
 	assert.equal(recorded.length, 2);
-	assert.match(recorded[1]!, /second result/);
+	const secondId = JSON.parse(recorded[1]!).outputId;
+	assert.notEqual(secondId, firstId);
+	assert.equal(fleet.getOutput("w1", secondId)?.text, "second result");
+	assert.doesNotMatch(recorded[1]!, /second result/);
 	t.mock.timers.tick(SETTLE_CONFIRM_MS);
 	f.reply(1, {});
 	await tick();
@@ -412,6 +420,78 @@ test("each terminal run is recorded once even when a follow-up outruns the idle 
 	assert.deepEqual(saved(), recorded, "late delivery must not record the same run again");
 	assert.equal(f.worker.getSnapshot().status, "idle");
 	assert.equal(f.worker.getSnapshot().finalOutput, "second result");
+	assert.equal(fleet.getLatestOutput("w1")?.outputId, secondId);
+
+	f.state.client.gracefulStop = async () => f.disconnect();
+	f.state.spawnProcess = async () => true;
+	assert.match(await f.worker.control("reset"), /started fresh session/);
+	assert.equal(fleet.getOutput("w1", firstId), undefined);
+	assert.equal(fleet.getOutput("w1", secondId), undefined);
+	assert.equal(fleet.getLatestOutput("w1"), undefined);
+	assert.deepEqual(saved(), recorded, "reset still leaves the unread history intact");
+
+	// A retained pre-upgrade manager only supplies the old event, not its full report.
+	const retiredReport = {
+		eventType: "worker_finished" as const, hasTextOutput: true, elapsedSeconds: 1, summary: "Read the full report",
+		untrustedPreview: { text: "retired report preview" }, nextActions: [],
+	};
+	workerHooks.onRunCompletion?.(retiredReport)?.();
+	const legacy = JSON.parse(saved().at(-1)!);
+	assert.equal(legacy.outputId, undefined);
+	assert.equal(legacy.untrustedPreview, undefined);
+	assert.match(legacy.summary, /no full report is available/i);
+	assert.equal(fleet.getLatestOutput("w1"), undefined);
+});
+
+test("follow-up boundaries persist separate results within one agent_settled, without giving steers or failed tasks IDs", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const recorded: Array<{ event: ChristinaWorkerEventPayload; text?: string; sessionId?: string }> = [];
+	const f = managed(t, {
+		onStateChange() {}, onWakeup() {},
+		onRunCompletion(event, output) { recorded.push({ event, text: output?.text, sessionId: output?.sessionId }); },
+	});
+	const sessionId = f.worker.getSnapshot().sessionId;
+	const boundary = (kind: "start" | "followUp", id: string) => f.inject({
+		type: "extension_ui_request", id, method: "notify", message: TASK_BOUNDARY_PREFIX + JSON.stringify({ kind, sessionId }),
+	});
+	const assistant = (text: string, stopReason = "stop", errorMessage?: string) => ({
+		role: "assistant", content: [{ type: "text", text }], stopReason, errorMessage,
+	});
+	const first = assistant("First draft");
+	const afterSteer = assistant("First final\n🔬");
+	const empty = assistant("");
+	const errored = assistant("Unfinished but nonempty", "error", "provider failed");
+	f.inject({ type: "agent_start" });
+	boundary("start", "initial");
+	f.inject({ type: "turn_end", message: first });
+	f.inject({ type: "message_start", message: { role: "user", content: "steer" } });
+	f.inject({ type: "turn_end", message: afterSteer });
+	assert.equal(recorded.length, 0);
+	boundary("followUp", "empty");
+	assert.equal(recorded[0]?.text, "First final\n🔬");
+	assert.equal(recorded[0]?.sessionId, sessionId);
+	f.inject({ type: "turn_end", message: { role: "assistant", stopReason: "toolUse", content: [
+		{ type: "text", text: "intermediate narration must not be archived" }, { type: "toolCall", id: "fixture" },
+	] } });
+	f.inject({ type: "turn_end", message: empty });
+	boundary("followUp", "failed");
+	f.inject({ type: "turn_end", message: errored });
+	f.inject({ type: "agent_end", messages: [first, afterSteer, empty, errored] });
+	f.inject({ type: "agent_settled" });
+	f.inject({ type: "agent_settled" });
+	assert.deepEqual(recorded.map(({ event, text }) => [event.eventType, text]), [
+		["worker_finished", "First final\n🔬"], ["worker_finished", undefined], ["worker_stopped_with_error", undefined],
+	]);
+	assert.equal(recorded[1]?.event.eventType === "worker_finished" && recorded[1].event.hasTextOutput, false);
+
+	f.inject({ type: "agent_start" });
+	boundary("start", "abort");
+	const partial = assistant("partial");
+	f.inject({ type: "turn_end", message: partial });
+	f.inject({ type: "agent_end", messages: [partial] });
+	f.inject({ type: "agent_settled", aborted: true });
+	assert.equal(recorded.at(-1)?.event.eventType, "worker_aborted");
+	assert.equal(recorded.at(-1)?.text, undefined);
 });
 
 test("a navigation receipt re-arms settlement of a target hook run already ended", async t => {
@@ -437,7 +517,9 @@ test("a navigation receipt re-arms settlement of a target hook run already ended
 	f.reply(2, { disposition: "handled" });
 	f.reply(3, {});
 	f.reply(4, {});
-	assert.deepEqual(await navigation, result);
+	const { receiptId, ...received } = await navigation;
+	assert.ok(receiptId);
+	assert.deepEqual(received, result);
 	assert.equal(f.worker.getSnapshot().status, "running", "the pre-receipt sample is stale");
 
 	t.mock.timers.tick(SETTLE_CONFIRM_MS);
@@ -446,24 +528,26 @@ test("a navigation receipt re-arms settlement of a target hook run already ended
 	await tick();
 	assert.equal(f.worker.getSnapshot().status, "idle");
 	assert.equal(f.worker.getSnapshot().finalOutput, "target branch result");
-	assert.equal(
-		f.notices.filter(event => event.eventType === "worker_finished" && event.untrustedPreview?.text.includes("target branch result")).length,
-		1,
-	);
+	assert.equal(f.notices.filter(event => event.eventType === "worker_finished" && event.hasTextOutput).length, 1);
+	assert.doesNotMatch(JSON.stringify(f.notices), /target branch result/);
 });
 
-test("a slash identity read crossed by new run activity re-reads on the same writer", async t => {
-	t.mock.timers.enable({ apis: ["setTimeout"] });
+test("a slash identity read crossed by new run activity re-reads on the same writer", { timeout: 5_000 }, async t => {
 	const f = managed(t);
 	assert.equal(f.state.acquireOwnership().ok, true);
 	const original = f.worker.getSnapshot().sessionId;
 	const stateFor = (sessionId: string) => ({ sessionId, sessionFile: join(f.worker.dir, `${sessionId}.jsonl`) });
+	const readStarted = Promise.withResolvers<void>();
+	const getState = f.state.client.getState.bind(f.state.client);
+	t.mock.method(f.state.client, "getState", () => {
+		readStarted.resolve();
+		return getState();
+	});
 	const slash = f.worker.sendInstruction("/switch", "prompt");
 	await tick();
+	assert.equal(f.requests[0]?.type, "prompt");
 	f.reply(0, { disposition: "handled" });
-	await tick();
-	t.mock.timers.tick(25);
-	await tick();
+	await readStarted.promise;
 	assert.equal(f.requests[1]?.type, "get_state");
 	f.inject({ type: "agent_start" });
 	f.reply(1, stateFor("obsolete"));
