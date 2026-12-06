@@ -11,8 +11,12 @@ export interface ReleaseProcesses {
 	managed: number[];
 	/** Direct children, even if they are outside the managed group. */
 	direct: number[];
-	/** Other live members of a separate stdio transport process group. */
-	transportGroupWork?: number[];
+	/** Verified child-to-parent edges within the release scope. */
+	parents?: ReadonlyMap<number, number>;
+	/** Separate group members mapped to their live direct leader, if there is one. */
+	transportGroupWork?: ReadonlyMap<number, number | undefined>;
+	/** Direct console processes that failed the dedicated console check. */
+	unexemptable?: number[];
 }
 
 export function probePosixReleaseProcesses(
@@ -43,29 +47,47 @@ export function probePosixReleaseProcesses(
 	}
 	const live = [...rows.values()].filter(row => !row.zombie && row.pid !== writerPid && row.pid !== scannerPid);
 	const direct = live.filter(row => row.ppid === writerPid);
-	// Only a visibility-checked table may retire a detached transport group.
+	const managed = pgid === undefined ? [] : live.filter(row => row.pgid === pgid && row.pid !== anchor).map(row => row.pid);
+	const parentScope = new Set([...managed, ...direct.map(row => row.pid)]);
+	const managedSet = new Set(managed);
+	// Remember observed transport groups even if their leader has exited.
 	const groups = new Set(kind === "diagnostic" ? undefined : posixGroups?.(rows));
-	for (const row of direct) if (row.pgid === row.pid && row.pgid !== pgid) groups.add(row.pgid);
-	const transportGroupWork = live.filter(row => groups.has(row.pgid) && row.pid !== row.pgid).map(row => row.pid);
+	const leaders = new Set(direct.filter(row => row.pgid === row.pid && row.pgid !== pgid).map(row => row.pid));
+	for (const leader of leaders) groups.add(leader);
+	const transportGroupWork = new Map<number, number | undefined>();
+	const parents = new Map<number, number>();
+	for (const { pid, ppid, pgid: group } of live) {
+		if (pid !== group && groups.has(group)) transportGroupWork.set(pid, leaders.has(group) ? group : undefined);
+		if (ppid !== writerPid && parentScope.has(ppid) && (managedSet.has(pid) || transportGroupWork.has(pid))) {
+			parents.set(pid, ppid);
+		}
+	}
 	return {
-		managed: pgid === undefined ? [] : live.filter(row => row.pgid === pgid && row.pid !== anchor).map(row => row.pid),
+		managed,
 		direct: direct.map(row => row.pid),
-		...(transportGroupWork.length ? { transportGroupWork } : {}),
+		...(parents.size ? { parents } : {}),
+		...(transportGroupWork.size ? { transportGroupWork } : {}),
 	};
 }
 
 function windowsChildQuery(parent: number, managed: WindowsProcessInstances): string {
-	// Read command lines only for relevant conhosts. Bracket the second
-	// CIM lookup with full-resolution native process creation times: its
-	// executable and command must belong to one known process instance.
+	// Bracket the shared CIM snapshot with native creation times. Read
+	// command lines only for relevant conhosts, in a separately pinned lookup.
 	return [
 		"$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)",
 		"function Get-ChristinaStart($id) { (Get-Process -Id $id).StartTime.ToFileTimeUtc().ToString([Globalization.CultureInfo]::InvariantCulture) }",
 		`$managed = @(${[...managed.keys()].join(",")})`,
-		`$p=@(Get-CimInstance Win32_Process -Filter "ParentProcessId = ${parent} OR Name = 'conhost.exe'" ` +
-			"-Property ProcessId,ParentProcessId,Name | Where-Object { " +
-			`$_.ParentProcessId -eq ${parent} -or $_.ParentProcessId -eq $PID -or $_.ProcessId -in $managed } | ForEach-Object {`,
-		"  $row=@{ProcessId=$_.ProcessId; ParentProcessId=$_.ParentProcessId}",
+		"function Read-ChristinaStarts {",
+		"  $starts = @{}; foreach ($id in $managed) { try { $starts[[int]$id] = Get-ChristinaStart $id } catch { } }; return $starts",
+		"}",
+		"$before = Read-ChristinaStarts",
+		`$filter = "ParentProcessId = ${parent} OR Name = 'conhost.exe'"`,
+		"foreach ($id in $managed) { $filter += ' OR ProcessId = ' + $id }",
+		"$rows = @(Get-CimInstance Win32_Process -Filter $filter -Property ProcessId,ParentProcessId,Name)",
+		"$after = Read-ChristinaStarts",
+		`$p=@($rows | Where-Object { $_.ParentProcessId -eq ${parent} -or $_.ParentProcessId -eq $PID -or $_.ProcessId -in $managed } | ForEach-Object {`,
+		"  $id=[int]$_.ProcessId; $row=@{ProcessId=$id; ParentProcessId=$_.ParentProcessId; Name=$_.Name}",
+		"  if ($before.ContainsKey($id) -and $before[$id] -ceq $after[$id]) { $row.Started=$before[$id] }",
 		"  if ($_.Name -eq 'conhost.exe') { try {",
 		"    $id=$_.ProcessId; $start=Get-ChristinaStart $id",
 		"    $c=Get-CimInstance Win32_Process -Filter ('ProcessId = {0}' -f $id) -Property ParentProcessId,Name,ExecutablePath,CommandLine",
@@ -90,8 +112,14 @@ export function probeWindowsReleaseProcesses(
 	const host = path.win32.join(systemRoot, "System32", "conhost.exe").toLowerCase();
 	const prefix = `\\??\\${host} `;
 	const direct: number[] = [];
+	const unexemptable: number[] = [];
+	const parents = new Map<number, number>();
 	const managed = new Map(after);
 	const seen = new Set<number>();
+	const stableJobStart = (pid: number) => {
+		const instance = after.get(pid);
+		return instance !== undefined && before.get(pid) === instance && /^[1-9]\d{0,18}$/.test(instance) ? instance : undefined;
+	};
 	let scannerSeen = false;
 	for (const row of rows) {
 		const pid = row?.ProcessId;
@@ -118,12 +146,31 @@ export function probeWindowsReleaseProcesses(
 			// old console's parent relationship or exemption.
 			continue;
 		}
-		// A direct child can qualify for the MCP exception. Do not grant that
-		// exception to a newly observed/reused Job PID based on an old CIM row.
-		if (parent === writerPid && (instance === undefined || instance === before.get(pid))) direct.push(pid);
+		const consoleHost = (typeof row.Name === "string" && row.Name.toLowerCase() === "conhost.exe") ||
+			(typeof row.ExecutablePath === "string" && row.ExecutablePath.toLowerCase() === host);
+		if (parent === writerPid) {
+			// Keep the existing direct-child proof, but never use an anomalous
+			// console process as the root of an exemption.
+			if (instance === undefined || instance === before.get(pid)) {
+				direct.push(pid);
+				if (consoleHost) unexemptable.push(pid);
+			}
+		} else if (!consoleHost) {
+			const started = stableJobStart(pid);
+			const parentStarted = stableJobStart(parent);
+			// Windows can leave a stale PPID after the parent exits. A replacement
+			// that started at or after the child cannot prove this edge.
+			if (started !== undefined && row.Started === started && parentStarted !== undefined &&
+				BigInt(parentStarted) < BigInt(started)) parents.set(pid, parent);
+		}
 	}
 	if (!scannerSeen) return;
-	return { managed: [...managed.keys()], direct };
+	for (const [pid, parent] of parents) if (!managed.has(parent)) parents.delete(pid);
+	return {
+		managed: [...managed.keys()], direct,
+		...(parents.size ? { parents } : {}),
+		...(unexemptable.length ? { unexemptable } : {}),
+	};
 }
 
 export function probeReleaseProcesses(posixGroups?: McpChildOwnership["posixGroups"]): ReleaseProcesses | undefined {
@@ -156,14 +203,35 @@ export function probeReleaseProcesses(posixGroups?: McpChildOwnership["posixGrou
 
 export function classifyReleaseProcesses(processes: ReleaseProcesses | undefined, ownsMcpChild: (pid: number) => boolean): ChildStatus {
 	if (!processes) return "unverified";
-	if (processes.transportGroupWork?.length) return "children";
+	if (processes.unexemptable?.length) return "children";
 	const direct = new Set(processes.direct);
-	for (const pid of new Set([...processes.managed, ...direct])) {
-		// Only an exact directly owned MCP transport is exempt. Other Job or
-		// group members, including MCP grandchildren, are not implicitly owned.
-		if (!direct.has(pid) || !ownsMcpChild(pid)) return "children";
+	const exempt = new Set([...direct].filter(pid => ownsMcpChild(pid) === true));
+	if (exempt.size !== direct.size) return "children";
+
+	// A recorded detached group must still have its live, owned direct leader.
+	// A member can seed traversal, but cannot itself become a group leader.
+	for (const [pid, leader] of processes.transportGroupWork ?? []) {
+		if (leader === undefined || !direct.has(leader) || !exempt.has(leader)) return "children";
+		exempt.add(pid);
 	}
-	return "clear";
+
+	const managed = new Set(processes.managed);
+	const children = new Map<number, number[]>();
+	for (const [pid, parent] of processes.parents ?? []) {
+		if (!managed.has(pid) || direct.has(pid)) continue;
+		const siblings = children.get(parent);
+		if (siblings) siblings.push(pid);
+		else children.set(parent, [pid]);
+	}
+	const pending = [...exempt];
+	for (let i = 0; i < pending.length; i++) {
+		for (const pid of children.get(pending[i]) ?? []) {
+			if (exempt.has(pid)) continue;
+			exempt.add(pid);
+			pending.push(pid);
+		}
+	}
+	return processes.managed.every(pid => exempt.has(pid)) ? "clear" : "children";
 }
 
 /** Synchronous final process check used by the worker's graceful release guard. */

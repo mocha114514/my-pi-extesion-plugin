@@ -22,6 +22,15 @@ async function eventually(condition: () => boolean): Promise<void> {
 	assert.ok(condition());
 }
 
+function pidExited(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return false;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ESRCH";
+	}
+}
+
 function fixture(t: TestContext, extensionCode: string, prepare?: (root: string, agent: string) => void) {
 	const root = fs.mkdtempSync(path.join(tmpdir(), "mpep-release-real-pi-"));
 	const agent = path.join(root, "agent");
@@ -239,26 +248,19 @@ const { spawn } = require("node:child_process");
 const managed = process.env.RELEASE_MCP_FIXTURE === "managed";
 const at = name => path.join(process.cwd(), name);
 fs.writeFileSync(at(managed ? "managed.pid" : "ordinary.pid"), String(process.pid));
-if (managed && fs.existsSync(at("start-group-work"))) {
-	// Stay in the transport group, with no pipe tying the group's lifetime to the transport.
-	const work = spawn(process.execPath, ["-e", [
-		'const fs = require("node:fs");',
-		'fs.writeFileSync("group-work-ready", "");',
-		'const deadline = Date.now() + 15000;',
-		'const wait = setInterval(() => { if (Date.now() > deadline || fs.existsSync("stop-group-work")) clearInterval(wait); }, 20);',
-	].join(" ")], { stdio: "ignore" });
-	work.once("exit", () => fs.writeFileSync(at("group-work-done"), ""));
-}
-if (managed && process.platform !== "win32") {
+
+if (managed) {
 	const watch = setInterval(() => {
 		if (!fs.existsSync(at("start-orphan-work"))) return;
 		clearInterval(watch);
+		// Detach on Windows to survive the transport's libuv cleanup, while
+		// remaining in Christina's Job. On POSIX keep the transport's group.
 		const work = spawn(process.execPath, ["-e", [
 			'const fs = require("node:fs");',
 			'fs.writeFileSync("orphan-ready", String(process.pid));',
 			'const deadline = Date.now() + 15000;',
 			'const wait = setInterval(() => { if (Date.now() > deadline || fs.existsSync("stop-orphan-work")) clearInterval(wait); }, 20);',
-		].join(" ")], { stdio: "ignore" });
+		].join(" ")], { detached: process.platform === "win32", windowsHide: true, stdio: "ignore" });
 		work.unref();
 		const untilReady = setInterval(() => { if (fs.existsSync(at("orphan-ready"))) process.exit(0); }, 20);
 		setTimeout(() => clearInterval(untilReady), 5000).unref();
@@ -271,12 +273,15 @@ input.on("line", line => {
 	if (req.id === undefined) return;
 	let result = {};
 	if (req.method === "initialize") result = { protocolVersion: req.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1.0.0" } };
-	if (req.method === "tools/list") result = { tools: [] };
+	if (req.method === "tools/list") {
+		result = { tools: [] };
+		if (managed) fs.writeFileSync(at("managed-ready"), "");
+	}
 	console.log(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }));
 });
 `;
 
-test("real Pi release recognizes built-in MCP reconnect but refuses transport group work and same-argv children", {
+test("real Pi release recognizes built-in MCP reconnect but refuses orphaned and same-argv children", {
 	skip: !hasCli || !hasBuiltInMcp(),
 }, async t => {
 	const f = fixture(t, `
@@ -318,55 +323,72 @@ test("real Pi release recognizes built-in MCP reconnect but refuses transport gr
 		assert.deepEqual(JSON.parse(fs.readFileSync(f.at("mcp-after-reload"), "utf8")), [true, true]);
 	};
 	await verifyOwnership();
-	const posix = process.platform !== "win32";
-	if (posix) fs.writeFileSync(f.at("start-group-work"), "");
-	let reconnected: number;
+	const readPid = () => Number(fs.readFileSync(f.at("managed.pid"), "utf8"));
+	await client.prompt("/mcp reconnect fixture");
+	await eventually(() => readPid() > 0 && readPid() !== pid);
+	const reconnected = readPid();
+	await verifyOwnership();
+	const gone = (pid: number) => {
+		if (process.platform === "win32") return pidExited(pid);
+		const table = readPosixProcessTable();
+		const row = table?.rows.get(pid);
+		return table !== undefined && (!row || row.zombie);
+	};
+	let orphan: number;
+	fs.writeFileSync(f.at("start-orphan-work"), "");
 	try {
-		await client.prompt("/mcp reconnect fixture");
-		const readPid = () => Number(fs.readFileSync(f.at("managed.pid"), "utf8"));
-		await eventually(() => readPid() > 0 && readPid() !== pid);
-		reconnected = readPid();
-		await verifyOwnership();
-		if (posix) {
-			await eventually(() => fs.existsSync(f.at("group-work-ready")));
-			await assert.rejects(manager.releaseIdle(), /still has live child processes/);
-		}
+		await eventually(() => (fs.statSync(f.at("orphan-ready"), { throwIfNoEntry: false })?.size ?? 0) > 0 && gone(reconnected));
+		orphan = Number(fs.readFileSync(f.at("orphan-ready"), "utf8"));
+		assert.doesNotThrow(() => process.kill(orphan, 0));
+		await assert.rejects(manager.releaseIdle(), /still has live child processes/, "the orphan remains live after its MCP transport exits");
 	} finally {
-		if (posix) fs.writeFileSync(f.at("stop-group-work"), "");
+		fs.writeFileSync(f.at("stop-orphan-work"), "");
+		fs.unlinkSync(f.at("start-orphan-work"));
 	}
-	if (posix) {
-		await eventually(() => fs.existsSync(f.at("group-work-done")));
-		fs.unlinkSync(f.at("start-group-work"));
-		fs.writeFileSync(f.at("start-orphan-work"), "");
-		const gone = (pid: number) => {
-			const table = readPosixProcessTable();
-			const row = table?.rows.get(pid);
-			return table !== undefined && (!row || row.zombie);
-		};
-		let orphan: number;
-		try {
-			await eventually(() => (fs.statSync(f.at("orphan-ready"), { throwIfNoEntry: false })?.size ?? 0) > 0 && gone(reconnected));
-			orphan = Number(fs.readFileSync(f.at("orphan-ready"), "utf8"));
-			assert.doesNotThrow(() => process.kill(orphan, 0));
-			await assert.rejects(manager.releaseIdle(), /still has live child processes/, "the live orphan remains in the exited MCP leader's group");
-		} finally {
-			fs.writeFileSync(f.at("stop-orphan-work"), "");
-			fs.unlinkSync(f.at("start-orphan-work"));
-		}
-		await eventually(() => gone(orphan));
-		await client.prompt("/mcp reconnect fixture");
-		const previous = reconnected;
-		const readPid = () => Number(fs.readFileSync(f.at("managed.pid"), "utf8"));
-		await eventually(() => readPid() > 0 && readPid() !== previous);
-		reconnected = readPid();
-	}
+	await eventually(() => gone(orphan));
+	await client.prompt("/mcp reconnect fixture");
+	await eventually(() => readPid() > 0 && readPid() !== reconnected);
+	const lastTransport = readPid();
 	await client.prompt("/release-fixture-start");
 	await eventually(() => fs.existsSync(f.at("ordinary.pid")));
 	await assert.rejects(manager.releaseIdle(), /still has live child processes/);
 	await client.prompt("/release-fixture-stop");
 	await eventually(() => fs.existsSync(f.at("ordinary-done")));
 	await manager.releaseIdle();
-	await eventually(() => {
-		try { process.kill(reconnected, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+	await eventually(() => pidExited(lastTransport));
+});
+
+const mcpWrapper = `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const { join } = require("node:path");
+const role = process.argv[2];
+writeFileSync(role + ".pid", String(process.pid));
+const args = role === "transport" ? [__filename, "wrapper"] : [join(__dirname, "server.cjs")];
+// Each wrapper stays live until its child exits; MCP stdio reaches the leaf.
+const child = spawn(process.execPath, args, { stdio: "inherit", windowsHide: true });
+child.once("exit", code => { process.exitCode = code ?? 1; });
+`;
+
+test("real Pi releases a live built-in MCP transport with two descendant layers", {
+	skip: !hasCli || !hasBuiltInMcp(),
+}, async t => {
+	const f = fixture(t, "", (root, agent) => {
+		const wrapper = path.join(root, "wrapper.cjs");
+		fs.writeFileSync(wrapper, mcpWrapper);
+		fs.writeFileSync(path.join(root, "server.cjs"), mcpServer);
+		fs.writeFileSync(path.join(agent, "mcp.json"), JSON.stringify({ mcpServers: { fixture: {
+			command: process.execPath, args: [wrapper, "transport"], env: { RELEASE_MCP_FIXTURE: "managed" },
+		} } }));
 	});
+	const manager = f.make();
+	await manager.startReady();
+	await eventually(() => fs.existsSync(f.at("managed-ready")));
+	const pids = ["transport.pid", "wrapper.pid", "managed.pid"].map(name => Number(fs.readFileSync(f.at(name), "utf8")));
+	assert.equal(new Set(pids).size, 3);
+	assert.ok(pids.every(pid => Number.isInteger(pid) && pid > 1));
+	for (const pid of pids) assert.doesNotThrow(() => process.kill(pid, 0), `MCP PID ${pid} must be live before release`);
+	await manager.releaseIdle();
+	assert.equal(manager.hasLiveProcess(), false);
+	await eventually(() => pids.every(pidExited));
 });

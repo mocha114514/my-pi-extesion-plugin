@@ -37,13 +37,21 @@ test("POSIX release authenticates the guardian and the old or detached writer gr
 	assert.equal(probePosixReleaseProcesses(snapshot([10, 1, 10], [11, 10, 20]), 11, "posix:10"), undefined);
 });
 
-test("POSIX release exempts only the MCP transport, including when its group outlives it", () => {
+test("POSIX release exempts a live owned MCP tree, but not unrelated or orphaned work", () => {
 	const worker = [[10, 1, 10], [11, 10, 11]] satisfies Parameters<typeof snapshot>;
 	const inspect = (...rows: Parameters<typeof snapshot>) => probePosixReleaseProcesses(snapshot(...worker, ...rows), 11, "posix-v2:11:10");
-	assert.equal(classifyReleaseProcesses(inspect([20, 11, 20], [21, 20, 20, true]), ownsTransport), "clear");
-	assert.equal(classifyReleaseProcesses(inspect([20, 11, 20], [21, 20, 20]), ownsTransport), "children");
-	assert.equal(classifyReleaseProcesses(inspect([20, 11, 11], [21, 20, 11]), ownsTransport), "children");
-	const orphaned = probePosixReleaseProcesses(snapshot(...worker, [21, 1, 20]), 11, "posix-v2:11:10", rows => {
+	const classify = (...rows: Parameters<typeof snapshot>) => classifyReleaseProcesses(inspect(...rows), ownsTransport);
+	assert.equal(classify([20, 11, 20], [21, 20, 20, true]), "clear");
+	assert.equal(classify([20, 11, 20], [21, 20, 20], [22, 21, 20]), "clear");
+	assert.equal(classify([20, 11, 20], [22, 1, 20]), "clear", "the live owned leader still covers its group");
+	const inWriterGroup = inspect([20, 11, 11], [21, 20, 11], [22, 21, 11]);
+	assert.deepEqual(inWriterGroup?.parents, new Map([[21, 20], [22, 21]]));
+	assert.equal(classifyReleaseProcesses(inWriterGroup, ownsTransport), "clear");
+	assert.equal(classify([20, 11, 11], [21, 1, 11], [22, 21, 11]), "children", "broken parent chain");
+	assert.equal(classify([20, 11, 11], [21, 22, 11], [22, 21, 11]), "children", "a disconnected cycle cannot acquire ownership");
+	assert.equal(classify([20, 11, 20], [30, 11, 30], [31, 30, 30]), "children", "unowned detached group");
+	assert.equal(classify([20, 11, 20], [30, 11, 11]), "children", "ordinary direct child");
+	const orphaned = probePosixReleaseProcesses(snapshot(...worker, [20, 11, 20, true], [21, 1, 20]), 11, "posix-v2:11:10", rows => {
 		assert.equal(rows.get(21)?.pgid, 20);
 		return [20];
 	});
@@ -150,8 +158,46 @@ test("Windows release joins console evidence to the final Job instance and does 
 	assert.deepEqual(replacedScanner, { managed: [20, 21, 12], direct: [20, 21] });
 	assert.equal(classifyReleaseProcesses(replacedScanner, pid => ownsTransport(pid) || pid === 12), "children");
 	assert.equal(classifyReleaseProcesses(inspect(new Map(before).set(20, "201")), ownsTransport), "children");
-	assert.equal(classifyReleaseProcesses(inspect(before, report(`\\??\\${exe} 0x4 --headless`)), ownsTransport), "children");
+	const anomalousConsole = inspect(before, report(`\\??\\${exe} 0x4 --headless`));
+	assert.equal(classifyReleaseProcesses(anomalousConsole, pid => ownsTransport(pid) || pid === 30), "children");
 	assert.equal(inspect(before, "[]"), undefined);
+});
+
+test("Windows release requires stable Job ancestry for every layer below an owned MCP transport", () => {
+	const exe = "C:\\Windows\\System32\\conhost.exe";
+	const base = BigInt("134100000000000000");
+	const start = (n: number) => String(base + BigInt(n));
+	const owned = (pid: number) => pid === 20;
+	const rows = [
+		{ ProcessId: 12, ParentProcessId: 11, Name: "powershell.exe" },
+		{ ProcessId: 20, ParentProcessId: 11, Name: "cmd.exe", Started: start(20) },
+		{ ProcessId: 21, ParentProcessId: 20, Name: "uv.exe", Started: start(21) },
+		{ ProcessId: 22, ParentProcessId: 21, Name: "serena.exe", Started: start(22) },
+	];
+	const job = new Map([[20, start(20)], [21, start(21)], [22, start(22)]]);
+	const inspect = (report = rows, before = job, after = job) =>
+		probeWindowsReleaseProcesses(JSON.stringify(report), "C:\\Windows", 11, 12, before, after);
+	const tree = inspect();
+	assert.deepEqual(tree, { managed: [20, 21, 22], direct: [20], parents: new Map([[21, 20], [22, 21]]) });
+	assert.equal(classifyReleaseProcesses(tree, owned), "clear");
+	assert.equal(classifyReleaseProcesses(tree, () => false), "children");
+	const intermediate = (overrides: Partial<typeof rows[number]>) => [rows[0], rows[1], { ...rows[2], ...overrides }, rows[3]];
+	assert.equal(classifyReleaseProcesses(inspect(intermediate({ Started: start(99) })), owned), "children");
+	assert.equal(classifyReleaseProcesses(inspect(intermediate({ Started: undefined })), owned), "children");
+	assert.equal(classifyReleaseProcesses(inspect(intermediate({ ParentProcessId: 41 })), owned), "children");
+	assert.equal(classifyReleaseProcesses(inspect(rows, job, new Map(job).set(21, start(99))), owned), "children");
+	const replacement = new Map(job).set(21, start(23));
+	assert.equal(classifyReleaseProcesses(inspect(intermediate({ Started: start(23) }), replacement, replacement), owned), "children",
+		"a stable but younger parent PID cannot own a child left by a previous instance");
+	const console = {
+		...rows[2], Name: "conhost.exe", ExecutablePath: exe, ConsoleStarted: start(21),
+		ConsoleCommand: `\\??\\${exe} 0x4 --headless`,
+	};
+	const anomalous = inspect([rows[0], rows[1], console, rows[3]]);
+	assert.equal(anomalous?.parents?.has(21) ?? false, false);
+	assert.equal(classifyReleaseProcesses(anomalous, owned), "children");
+	assert.equal(classifyReleaseProcesses(inspect(intermediate({ Name: "conhost.exe" })), owned), "children",
+		"an unavailable console detail lookup cannot turn a conhost into an ordinary descendant");
 });
 
 test("MCP ownership follows only the selected stdio transport across extension reload and reconnect", async t => {
