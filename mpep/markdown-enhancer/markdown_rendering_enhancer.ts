@@ -20,14 +20,16 @@ import {
 	type CellBox,
 	type FramePiece,
 } from "../shared/selection-markers.ts";
+import {
+	type InlineToken,
+	isInlineHtmlBreak,
+	isPlainTextLeaf,
+	renderTableCell,
+	UNORDERED_BULLETS,
+} from "./table_cell_lists.ts";
 
 const patchSlot = Symbol.for("mpep.markdown-enhancer.markdown-patches");
 const patches = globalThis as unknown as Record<symbol, (() => void) | undefined>;
-
-/**
- * Bullet hierarchy for nested unordered lists.
- */
-const UNORDERED_BULLETS = ["• ", "◦ ", "▪ "];
 
 /**
  * Base left margin (indent) for the first level of lists.
@@ -318,9 +320,9 @@ function maxLineVisibleWidth(text: string): number {
  * separator between adjacent body rows. Each separator spans from the center
  * of the first column to the center of the last column, leaving breathing
  * room at both ends of the table.
- * Column width computation, cell wrapping and narrow-width fallbacks are kept
- * 1:1 with Pi's native table renderer (pi/packages/tui/src/components/markdown.ts
- * renderTable), so only the border output differs from the default style.
+ * Keep Pi's width allocation and narrow-table fallback. Prepare cells from
+ * their inline tokens first, so measuring, wrapping, and copying use the same
+ * rendered text, including table-local lists and explicit line breaks.
  */
 export function applyTablePatch(): () => void {
 	const proto = Markdown.prototype as any;
@@ -347,19 +349,31 @@ export function applyTablePatch(): () => void {
 				return originalRenderTable.call(this, token, availableWidth, nextTokenType, styleContext);
 			}
 
+			const stylePrefix = styleContext?.stylePrefix ?? "";
+			const cellRenderer = {
+				renderInline: (tokens: InlineToken[]) => this.renderInlineTokens(tokens, styleContext),
+				wrapText: (text: string, width: number) => this.wrapCellText(text, width, stylePrefix),
+				styleBullet: (marker: string) => this.theme.listBullet(marker),
+				stylePrefix,
+			};
+			const prepareRow = (row: Array<{ tokens?: InlineToken[] }>) =>
+				row.map((cell) => renderTableCell(cell.tokens ?? [], cellRenderer));
+			const header = prepareRow(token.header);
+			const body = (token.rows as Parameters<typeof prepareRow>[0][]).map(prepareRow);
+
 			const maxUnbrokenWordWidth = 30;
 
-			// --- Column width computation, kept identical to Pi's native table renderer ---
+			// --- Column width computation, using the displayed markers and indentation ---
 			const naturalWidths: number[] = [];
 			const minWordWidths: number[] = [];
 			for (let i = 0; i < numCols; i++) {
-				const headerText = this.renderInlineTokens(token.header[i].tokens || [], styleContext);
+				const headerText = header[i].text;
 				naturalWidths[i] = maxLineVisibleWidth(headerText);
 				minWordWidths[i] = Math.max(1, this.getLongestWordWidth(headerText, maxUnbrokenWordWidth));
 			}
-			for (const row of token.rows) {
+			for (const row of body) {
 				for (let i = 0; i < row.length; i++) {
-					const cellText = this.renderInlineTokens(row[i].tokens || [], styleContext);
+					const cellText = row[i].text;
 					naturalWidths[i] = Math.max(naturalWidths[i] || 0, maxLineVisibleWidth(cellText));
 					minWordWidths[i] = Math.max(
 						minWordWidths[i] || 1,
@@ -478,29 +492,19 @@ export function applyTablePatch(): () => void {
 				}
 			};
 
-			const captureRow = (row: any[]): { texts: string[]; wrapped: string[][] } => {
-				const texts: string[] = [];
-				const wrapped = row.map((cell: any, index: number) => {
-					const text = this.renderInlineTokens(cell.tokens || [], styleContext);
-					texts.push(text);
-					return this.wrapCellText(text, columnWidths[index], styleContext?.stylePrefix);
-				});
-				return { texts, wrapped };
-			};
-
-			const header = captureRow(token.header);
-			const body = token.rows.map((row: any[]) => captureRow(row));
-			const tableRows = [header.texts, ...body.map((row: { texts: string[] }) => row.texts)];
+			const wrapRow = (row: ReturnType<typeof prepareRow>) =>
+				row.map((cell, index) => cell.wrap(columnWidths[index]));
+			const tableRows = [header, ...body].map((row) => row.map((cell) => cell.text));
 			lines.push(markTableLine(heavyRule, tableId, -1, cellBoxes, tableRows));
-			pushRowLines(header.wrapped, 0, true);
+			pushRowLines(wrapRow(header), 0, true);
 			lines.push(markTableLine(thinRule, tableId, -1, cellBoxes));
-			body.forEach((row: { wrapped: string[][] }, rowIndex: number) => {
+			body.forEach((row, rowIndex) => {
 				// The separator is inserted after the whole visual row, so multi-line
 				// cells are crossed by at most one separator.
 				if (rowIndex > 0) {
 					lines.push(markTableLine(rowRule, tableId, -1, cellBoxes));
 				}
-				pushRowLines(row.wrapped, rowIndex + 1, false);
+				pushRowLines(wrapRow(row), rowIndex + 1, false);
 			});
 			lines.push(markTableLine(heavyRule, tableId, -1, cellBoxes));
 
@@ -933,21 +937,8 @@ export function applyMathPatch(): () => void {
 	};
 }
 
-const INLINE_HTML_BR_RE = /^<br\s*\/?>$/i;
 const BLOCK_HTML_BR_RE = /^(?:[ \t]*<br\s*\/?>[ \t]*\r?\n?)+$/i;
 const HTML_BR_GLOBAL_RE = /<br\s*\/?>/gi;
-
-function isInlineHtmlBreak(token: any): boolean {
-	return token?.type === "html" && typeof token.raw === "string" && INLINE_HTML_BR_RE.test(token.raw.trim());
-}
-
-function isPlainTextLeaf(token: any): boolean {
-	return (
-		token?.type === "text" &&
-		typeof token.text === "string" &&
-		(!Array.isArray(token.tokens) || token.tokens.length === 0)
-	);
-}
 
 /**
  * Convert inline HTML `<br>` / `<br/>` / `<br />` tokens into native `br`
