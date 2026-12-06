@@ -129,20 +129,19 @@ export function askHuman(
 
 /**
  * Child approvals intentionally have NO deadline. The original tool_call stays
- * suspended until the supervisor answers; abort/shutdown is cancellation, not
- * an approval timeout. Cancellation also retires the parent's pending record.
+ * suspended until the host answers; abort/shutdown is cancellation, not an
+ * approval timeout. Cancellation also retires the parent's pending record.
  * This does not remove a caller's independent execution deadline (e.g. an
  * explicit codemode timeout_ms). Pi exposes an agent-run signal here, not the
  * nested tool's signal; its execution layer still rejects cancelled calls after
- * the hook returns. The child prompt therefore recommends direct tool calls or
- * omitting an outer deadline when human/supervisor latency must be unbounded.
+ * the hook returns.
  */
 export async function askSupervisor(
 	ui: Pick<ExtensionUIContext, "select" | "notify">,
 	request: DeleteApprovalRequest,
 	signal: AbortSignal,
 ): Promise<DeleteApprovalDecision> {
-	const cancelled = { decision: "deny", reason: "The child deletion approval was cancelled; nothing was executed." } as const;
+	const cancelled = { decision: "deny", reason: "Deletion approval was cancelled." } as const;
 	if (signal.aborted) return cancelled;
 	let onAbort: () => void = () => {};
 	const aborted = new Promise<undefined>(resolve => {
@@ -161,7 +160,7 @@ export async function askSupervisor(
 		if (signal.aborted) return cancelled;
 		return decodeDeleteDecision(response) ?? {
 			decision: "deny",
-			reason: "No valid supervisor approval was received. The deletion was not executed; do not bypass approval.",
+			reason: "No valid deletion approval was received.",
 		};
 	} finally {
 		signal.removeEventListener("abort", onAbort);

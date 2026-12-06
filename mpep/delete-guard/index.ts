@@ -94,13 +94,15 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean): void {
 			if (signal.aborted) return blocked("Deletion approval was cancelled. Nothing was executed.");
 
 			if (child) {
-				// The supervisor owns this one pending call, without an approval
+				// The upstream host owns this one pending call, without an approval
 				// deadline. Its answer is never cached for a future invocation.
-				if (!ctx.hasUI || ctx.mode !== "rpc") return blocked("The supervisor approval channel is unavailable; deletion was not executed.");
+				if (!ctx.hasUI || ctx.mode !== "rpc") return blocked("Deletion approval channel is unavailable. Nothing was executed.");
 				const decision = await askSupervisor(ctx.ui, request, signal);
-				if (signal.aborted) return blocked("Child deletion approval was cancelled. Nothing was executed.");
+				if (signal.aborted) return blocked("Deletion approval was cancelled. Nothing was executed.");
 				if (decision.decision !== "approve") {
-					return blocked(`Deletion refused by the supervisor: ${decision.reason} ${doNotBypass}`);
+					const detail = decision.reason.trim();
+					const reasonSuffix = detail ? `: ${detail}${/[.!?。！？]$/.test(detail) ? "" : "."}` : ".";
+					return blocked(`Deletion was not approved${reasonSuffix} Nothing was executed. ${doNotBypass}`);
 				}
 				if (JSON.stringify(event.input) !== originalInput) return blocked("Tool arguments changed during approval. The changed command was not approved.");
 				return;
@@ -139,20 +141,6 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean): void {
 			// explicit block on detection/UI failures instead of throwing through.
 			return blocked(`Deletion approval could not be completed; the operation was NOT executed. ${String(error)} ${doNotBypass}`);
 		}
-	});
-
-	pi.on("before_agent_start", (event) => {
-		if (!active) return;
-		return { systemPrompt: `${event.systemPrompt}\n\n` +
-			"[MPEP deletion guard] Matching file/directory deletions require per-call approval. " +
-			(child
-				? "Your supervisor decides; the original tool call waits without an approval timeout. " +
-					"For deletions, call the tool directly or omit codemode timeout_ms: an explicit outer script deadline " +
-					"is not paused by approval and can cancel the execution before your supervisor answers. "
-				: "Your own calls require human approval within 60 seconds; child calls are decided by you through the subagent approval tool. ") +
-			"Refused, cancelled, and unanswered calls have not executed. Do not bypass a user's refusal by delegating it, " +
-			"changing tools, or hiding the deletion in a script. Each later invocation is approved independently; " +
-			"there are no saved permissions or deferred deletion jobs." };
 	});
 
 	pi.on("session_start", (_event, ctx) => bind(ctx));
