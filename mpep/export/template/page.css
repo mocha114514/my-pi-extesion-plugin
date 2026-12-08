@@ -92,7 +92,8 @@ main { max-width: 1080px; margin: 0 auto; padding: 0 16px 48px; }
 	cursor: pointer;
 }
 
-.bar button:hover { border-color: var(--accent); color: var(--accent); }
+.bar button:hover, .bar button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.bar button[aria-pressed="true"] { background: var(--hover); }
 
 .bar input {
 	font-family: inherit;

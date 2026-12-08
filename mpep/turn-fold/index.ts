@@ -1,13 +1,12 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
-import { registerBuiltInTools } from "./builtin_tools_override.ts";
+import { registerBuiltInToolRenderers } from "./builtin_tools_override.ts";
 import { orderedSessionEntries } from "./compaction_placement.ts";
 import { installEntryCapture, reconcileEntryClaims, resetEntryCapture } from "./entry_capture.ts";
 import { installErrorCapture } from "./error_capture.ts";
 import { installNotifyCapture, releasePendingNotifications } from "./notify_capture.ts";
 import { completeProcessFolds } from "./process_fold_state.ts";
 import { applyPatches } from "./core_components_patcher.ts";
-import { setupMcpCoordinator } from "./mcp_tools_coordinator.ts";
 import { resetMouseTiming } from "./mouse_interaction_handler.ts";
 // Note: editor/keyboard enhancements were extracted into the standalone
 // "terminal-interaction" plugin (see ../terminal-interaction/).
@@ -32,9 +31,7 @@ export default function (pi: ExtensionAPI): void {
 	const disposeErrorCapture = installErrorCapture();
 	// Note: Markdown rendering enhancements were extracted into the standalone
 	// "markdown-enhancer" plugin (see ../markdown-enhancer/).
-	// Speculative MCP compatibility bridge, currently without consumers (see the module header).
-	const disposeMcp = setupMcpCoordinator();
-	registerBuiltInTools(pi);
+	registerBuiltInToolRenderers(pi);
 	const restoreSession = (_event: unknown, ctx: ExtensionContext) => {
 		resetMouseTiming();
 		setLatestTheme(ctx.ui.theme);
@@ -88,7 +85,6 @@ export default function (pi: ExtensionAPI): void {
 		disposeEntryCapture();
 		disposeNotifyCapture();
 		disposeErrorCapture();
-		disposeMcp();
 		resetTurnState();
 	});
 }

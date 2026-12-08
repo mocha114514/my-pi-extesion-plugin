@@ -27,7 +27,6 @@ const responsesWsPath = fileURLToPath(new URL("../responses-ws/index.ts", import
 /** Hosted search and citation repair keep the same opt-in rules in each child. */
 const responsesSearchPath = fileURLToPath(new URL("../responses-OpenAI-offical-search/index.ts", import.meta.url));
 /** Additional model/session capabilities; each sibling keeps its own enable guard. */
-const retryErrorNormalizerPath = fileURLToPath(new URL("../retry-error-normalizer/index.ts", import.meta.url));
 const reasoningCleanupPath = fileURLToPath(new URL("../drop-useless-reasoning-item-before-compact/index.ts", import.meta.url));
 const listExtensionPath = fileURLToPath(new URL("../list/index.ts", import.meta.url));
 const tipsExtensionPath = fileURLToPath(new URL("../tips/index.ts", import.meta.url));
@@ -840,7 +839,6 @@ export async function buildSpawn(
 		compactForewarnPath,
 		responsesWsPath,
 		responsesSearchPath,
-		retryErrorNormalizerPath,
 		reasoningCleanupPath,
 	];
 	// Scout stays a lean researcher: List has no practical value under its tool

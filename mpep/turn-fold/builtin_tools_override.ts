@@ -1,21 +1,14 @@
-import type { ExtensionAPI, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import {
-	createBashToolDefinition,
-	createEditToolDefinition,
-	createFindToolDefinition,
-	createGrepToolDefinition,
-	createLsToolDefinition,
-	createPowerShellToolDefinition,
-	createReadToolDefinition,
-	createWriteToolDefinition,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, Theme, ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { type Component, Text } from "@earendil-works/pi-tui";
 import type { ToolPresentationContext } from "./extension_types.ts";
 import { createResultMouseRegion, createToolCallMouseRegion } from "./mouse_interaction_handler.ts";
 import { sanitizeCommand, setLatestTheme, shortenPath } from "./summary_preview_renderer.ts";
 import { getTurnId, turnStates } from "./turn_state_manager.ts";
 
-function handleCall(callText: string, context: ToolPresentationContext, theme: Theme) {
+type BuiltInCallRenderer = (args: Record<string, unknown>, theme: Theme, context: ToolPresentationContext) => Component;
+type ResultRenderer = NonNullable<ToolRenderers["renderResult"]>;
+
+function handleCall(callText: string, context: ToolPresentationContext, theme: Theme): Component {
 	setLatestTheme(theme);
 	const turnId = getTurnId(context.toolCallId);
 	const callComp = new Text(callText, 0, 0);
@@ -23,140 +16,147 @@ function handleCall(callText: string, context: ToolPresentationContext, theme: T
 		? callComp
 		: createToolCallMouseRegion(callComp, context.toolCallId, turnId, callText, context);
 }
-function handleResult(resultText: string, context: ToolPresentationContext, theme: Theme) {
-	setLatestTheme(theme);
-	const turnId = getTurnId(context.toolCallId);
-	const tool = turnId === undefined ? undefined : turnStates.get(turnId)?.tools.get(context.toolCallId);
-	if (tool && !tool.isExpanded) return new Text("", 0, 0);
-	const resultComp: Component = new Text(
-		resultText ? `\n${theme.fg(context.isError ? "error" : "toolOutput", resultText)}` : "",
-		0,
-		0,
-	);
-	return turnId === undefined ? resultComp : createResultMouseRegion(resultComp, turnId);
-}
 
-function createResultRenderer(trim: boolean): NonNullable<ToolDefinition["renderResult"]> {
-	return (result, _options, theme, context) => {
-		const text = result.content.find((content) => content.type === "text")?.text ?? "";
-		return handleResult(trim ? text.trim() : text, context, theme);
+function createResultRenderer(trim: boolean, nextResult: ToolRenderers["renderResult"]): ResultRenderer {
+	// Pi passes back our outer component as lastComponent. Only the downstream
+	// renderer's own component is safe to pass back to it when reusing its view.
+	const nativeResults = new WeakMap<Component, Component>();
+	return (result, options, theme, context) => {
+		setLatestTheme(theme);
+		const turnId = getTurnId(context.toolCallId);
+		const tool = turnId === undefined ? undefined : turnStates.get(turnId)?.tools.get(context.toolCallId);
+		if (tool && !tool.isExpanded) return new Text("", 0, 0);
+
+		// Pi paints actual images outside the self-rendered shell. Let its result
+		// renderer supply image placeholders and warnings when applicable.
+		if (nextResult && result.content.some((block) => block.type === "image")) {
+			const lastComponent = context.lastComponent && nativeResults.get(context.lastComponent);
+			const native = nextResult(result, { ...options, expanded: true }, theme, {
+				...context,
+				lastComponent,
+			});
+			const component = turnId === undefined ? native : createResultMouseRegion(native, turnId);
+			nativeResults.set(component, native);
+			return component;
+		}
+
+		const text = result.content.find((block) => block.type === "text")?.text ?? "";
+		const output = trim ? text.trim() : text;
+		const component = new Text(output ? `\n${theme.fg(context.isError ? "error" : "toolOutput", output)}` : "", 0, 0);
+		return turnId === undefined ? component : createResultMouseRegion(component, turnId);
 	};
 }
 
-const renderResult = createResultRenderer(false);
-const renderTrimmedResult = createResultRenderer(true);
+function stringArg(value: unknown): string {
+	return typeof value === "string" ? value : "";
+}
 
-export function registerBuiltInTools(pi: ExtensionAPI): void {
-	const cwd = process.cwd();
-	pi.registerTool({
-		...createReadToolDefinition(cwd),
-		renderShell: "self",
-		renderResult,
+function pathDisplay(theme: Theme, value: unknown): string {
+	const path = shortenPath(stringArg(value));
+	return path ? theme.fg("accent", path) : theme.fg("toolOutput", "...");
+}
 
-		renderCall(args, theme, context) {
-			const path = shortenPath(args.path || "");
-			let pathDisplay = path ? theme.fg("accent", path) : theme.fg("toolOutput", "...");
-			if (args.offset !== undefined || args.limit !== undefined) {
-				const startLine = args.offset ?? 1;
-				const endLine = args.limit !== undefined ? startLine + args.limit - 1 : "";
-				pathDisplay += theme.fg("warning", `:${startLine}${endLine ? `-${endLine}` : ""}`);
-			}
-			const callText = `${theme.fg("toolTitle", theme.bold("read"))} ${pathDisplay}`;
-			return handleCall(callText, context, theme);
+function title(theme: Theme, name: string): string {
+	return theme.fg("toolTitle", theme.bold(name));
+}
+
+function shellCall(prompt: string): BuiltInCallRenderer {
+	return (args, theme, context) => {
+		const cmd = sanitizeCommand(stringArg(args.command));
+		const timeout = typeof args.timeout === "number" ? args.timeout : undefined;
+		const suffix = timeout ? theme.fg("muted", ` (timeout ${timeout}s)`) : "";
+		return handleCall(`${title(theme, prompt)} ${theme.fg("accent", cmd)}${suffix}`, context, theme);
+	};
+}
+
+const builtInCalls = new Map<string, { renderCall: BuiltInCallRenderer; trim: boolean }>([
+	[
+		"read",
+		{
+			trim: false,
+			renderCall(args, theme, context) {
+				let path = pathDisplay(theme, args.path);
+				const offset = typeof args.offset === "number" ? args.offset : undefined;
+				const limit = typeof args.limit === "number" ? args.limit : undefined;
+				if (offset !== undefined || limit !== undefined) {
+					const start = offset ?? 1;
+					const end = limit !== undefined ? start + limit - 1 : "";
+					path += theme.fg("warning", `:${start}${end ? `-${end}` : ""}`);
+				}
+				return handleCall(`${title(theme, "read")} ${path}`, context, theme);
+			},
 		},
-	});
-
-	pi.registerTool({
-		...createBashToolDefinition(cwd),
-		renderShell: "self",
-		renderResult: renderTrimmedResult,
-
-		renderCall(args, theme, context) {
-			const cmd = sanitizeCommand(args.command);
-			const timeout = args.timeout;
-			const timeoutSuffix = timeout ? theme.fg("muted", ` (timeout ${timeout}s)`) : "";
-			const callText = `${theme.fg("toolTitle", theme.bold("$"))} ${theme.fg("accent", cmd)}${timeoutSuffix}`;
-			return handleCall(callText, context, theme);
+	],
+	["bash", { renderCall: shellCall("$"), trim: true }],
+	["powershell", { renderCall: shellCall("PS>"), trim: true }],
+	[
+		"write",
+		{
+			trim: false,
+			renderCall(args, theme, context) {
+				const content = stringArg(args.content);
+				const lineInfo = content ? theme.fg("muted", ` (${content.split("\n").length} lines)`) : "";
+				return handleCall(`${title(theme, "write")} ${pathDisplay(theme, args.path)}${lineInfo}`, context, theme);
+			},
 		},
-	});
-
-	pi.registerTool({
-		...createPowerShellToolDefinition(cwd),
-		renderShell: "self",
-		renderResult: renderTrimmedResult,
-
-		renderCall(args, theme, context) {
-			const cmd = sanitizeCommand(args.command);
-			const timeout = args.timeout;
-			const timeoutSuffix = timeout ? theme.fg("muted", ` (timeout ${timeout}s)`) : "";
-			const callText = `${theme.fg("toolTitle", theme.bold("PS>"))} ${theme.fg("accent", cmd)}${timeoutSuffix}`;
-			return handleCall(callText, context, theme);
+	],
+	[
+		"edit",
+		{
+			trim: false,
+			renderCall(args, theme, context) {
+				return handleCall(`${title(theme, "edit")} ${pathDisplay(theme, args.path)}`, context, theme);
+			},
 		},
-	});
-
-	pi.registerTool({
-		...createWriteToolDefinition(cwd),
-		renderShell: "self",
-		renderResult,
-
-		renderCall(args, theme, context) {
-			const path = shortenPath(args.path || "");
-			const pathDisplay = path ? theme.fg("accent", path) : theme.fg("toolOutput", "...");
-			const lineCount = args.content ? args.content.split("\n").length : 0;
-			const lineInfo = lineCount > 0 ? theme.fg("muted", ` (${lineCount} lines)`) : "";
-			const callText = `${theme.fg("toolTitle", theme.bold("write"))} ${pathDisplay}${lineInfo}`;
-			return handleCall(callText, context, theme);
+	],
+	[
+		"find",
+		{
+			trim: true,
+			renderCall(args, theme, context) {
+				const path = shortenPath(stringArg(args.path) || ".");
+				const pattern = theme.fg("accent", stringArg(args.pattern));
+				return handleCall(`${title(theme, "find")} ${pattern} in ${path}`, context, theme);
+			},
 		},
-	});
-
-	pi.registerTool({
-		...createEditToolDefinition(cwd),
-		renderShell: "self",
-		renderResult,
-
-		renderCall(args, theme, context) {
-			const path = shortenPath(args.path || "");
-			const pathDisplay = path ? theme.fg("accent", path) : theme.fg("toolOutput", "...");
-			const callText = `${theme.fg("toolTitle", theme.bold("edit"))} ${pathDisplay}`;
-			return handleCall(callText, context, theme);
+	],
+	[
+		"grep",
+		{
+			trim: true,
+			renderCall(args, theme, context) {
+				const path = shortenPath(stringArg(args.path) || ".");
+				const pattern = theme.fg("accent", `/${stringArg(args.pattern)}/`);
+				return handleCall(`${title(theme, "grep")} ${pattern} in ${path}`, context, theme);
+			},
 		},
-	});
-
-	pi.registerTool({
-		...createFindToolDefinition(cwd),
-		renderShell: "self",
-		renderResult: renderTrimmedResult,
-
-		renderCall(args, theme, context) {
-			const pattern = args.pattern || "";
-			const path = shortenPath(args.path || ".");
-			const callText = `${theme.fg("toolTitle", theme.bold("find"))} ${theme.fg("accent", pattern)} in ${path}`;
-			return handleCall(callText, context, theme);
+	],
+	[
+		"ls",
+		{
+			trim: true,
+			renderCall(args, theme, context) {
+				const path = shortenPath(stringArg(args.path) || ".");
+				return handleCall(`${title(theme, "ls")} ${theme.fg("accent", path)}`, context, theme);
+			},
 		},
-	});
+	],
+]);
 
-	pi.registerTool({
-		...createGrepToolDefinition(cwd),
-		renderShell: "self",
-		renderResult: renderTrimmedResult,
+export function registerBuiltInToolRenderers(pi: ExtensionAPI): void {
+	pi.registerToolRenderer((toolName, next) => {
+		const downstream = next();
+		const custom = builtInCalls.get(toolName);
+		if (!custom) return downstream;
 
-		renderCall(args, theme, context) {
-			const pattern = args.pattern || "";
-			const path = shortenPath(args.path || ".");
-			const callText = `${theme.fg("toolTitle", theme.bold("grep"))} ${theme.fg("accent", `/${pattern}/`)} in ${path}`;
-			return handleCall(callText, context, theme);
-		},
-	});
-
-	pi.registerTool({
-		...createLsToolDefinition(cwd),
-		renderShell: "self",
-		renderResult: renderTrimmedResult,
-
-		renderCall(args, theme, context) {
-			const path = shortenPath(args.path || ".");
-			const callText = `${theme.fg("toolTitle", theme.bold("ls"))} ${theme.fg("accent", path)}`;
-			return handleCall(callText, context, theme);
-		},
+		// Own the frameless text presentation, not the tool definition or loadout.
+		return {
+			renderShell: "self",
+			renderCall(args, theme, context) {
+				const fields = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
+				return custom.renderCall(fields, theme, context);
+			},
+			renderResult: createResultRenderer(custom.trim, downstream?.renderResult),
+		};
 	});
 }

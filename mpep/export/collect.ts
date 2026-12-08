@@ -69,6 +69,8 @@ export interface ExportCustomBlock {
 	customType: string;
 	text: string;
 	timestamp: string;
+	/** True when a custom message is marked hidden in Pi's transcript. */
+	hiddenInTerminal: boolean;
 }
 
 export type ExportBlock =
@@ -362,15 +364,20 @@ export function collectSession(entries: readonly SessionEntry[]): ExportModel {
 					customType: entry.customType,
 					text: stringifyArgs(entry.data),
 					timestamp: entry.timestamp,
+					hiddenInTerminal: false,
 				});
 				break;
 			}
 			case "custom_message": {
 				flush(index);
-				const text = textOfContent(entry.content);
-				if (text.trim()) {
-					blocks.push({ kind: "custom", id: entry.id, customType: entry.customType, text, timestamp: entry.timestamp });
-				}
+				blocks.push({
+					kind: "custom",
+					id: entry.id,
+					customType: entry.customType,
+					text: textOfContent(entry.content),
+					timestamp: entry.timestamp,
+					hiddenInTerminal: entry.display === false,
+				});
 				break;
 			}
 			default:

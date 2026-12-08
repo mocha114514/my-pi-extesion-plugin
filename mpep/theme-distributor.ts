@@ -6,7 +6,7 @@
 // uninstall (restore previous theme + remove the theme file).
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isPluginEnabled } from "./manager/preferences.ts";
@@ -15,7 +15,6 @@ import { getCacheDir } from "./shared/paths.ts";
 
 const PLUGIN_ID = "theme-distributor";
 const THEME_NAME = "mpep-blue";
-const FALLBACK_THEME = "dark";
 
 interface DistributionState {
 	previousTheme?: string;
@@ -49,27 +48,32 @@ function atomicWrite(file: string, content: string): void {
 	}
 }
 
-function parseJsonFile(file: string): Record<string, unknown> | undefined {
+function readJsonObject(file: string): Record<string, unknown> | undefined {
+	let content: string;
 	try {
-		const value: unknown = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
-		return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
-	} catch {
-		return undefined;
+		content = readFileSync(file, "utf8");
+	} catch (error) {
+		// ENOENT can also come from a dangling symlink. Do not replace that entry.
+		if ((error as NodeJS.ErrnoException).code === "ENOENT" && !lstatSync(file, { throwIfNoEntry: false })) {
+			return undefined;
+		}
+		throw error;
 	}
+
+	let value: unknown;
+	try {
+		value = JSON.parse(content.replace(/^\uFEFF/, ""));
+	} catch (error) {
+		throw new Error(`Invalid JSON in ${file}`, { cause: error });
+	}
+	if (value === null || typeof value !== "object" || Array.isArray(value)) {
+		throw new Error(`Expected a JSON object in ${file}`);
+	}
+	return value as Record<string, unknown>;
 }
 
-function readDistributionState(): DistributionState {
-	return parseJsonFile(statePath()) as DistributionState | undefined ?? {};
-}
-
-function readSelectedTheme(): string | undefined {
-	const settings = parseJsonFile(settingsPath());
-	return typeof settings?.theme === "string" ? settings.theme : undefined;
-}
-
-function writeSelectedTheme(theme: string): void {
-	const settings = parseJsonFile(settingsPath()) ?? {};
-	atomicWrite(settingsPath(), `${JSON.stringify({ ...settings, theme }, null, 2)}\n`);
+function writeJsonObject(file: string, value: object): void {
+	atomicWrite(file, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 /**
@@ -83,30 +87,39 @@ export function installTheme(): string | undefined {
 	// may have picked another theme on purpose.
 	if (existsSync(file)) return undefined;
 
+	// Validate the settings before creating the theme or its restore state.
+	const config = settingsPath();
+	const settings = readJsonObject(config) ?? {};
+	const previousTheme = typeof settings.theme === "string" ? settings.theme : undefined;
+	const state: DistributionState = { previousTheme };
+
 	atomicWrite(file, readFileSync(bundledThemePath(), "utf8"));
-
-	// Remember the previous selection so /m-mng disable can restore it.
-	const previous = readSelectedTheme() ?? FALLBACK_THEME;
-	const state: DistributionState = { previousTheme: previous };
-	atomicWrite(statePath(), `${JSON.stringify(state, null, 2)}\n`);
-
-	writeSelectedTheme(THEME_NAME);
-	return t("theme.installed", { theme: THEME_NAME, previous });
+	writeJsonObject(statePath(), state);
+	settings.theme = THEME_NAME;
+	writeJsonObject(config, settings);
+	return t("theme.installed", { theme: THEME_NAME, previous: previousTheme ?? "system" });
 }
 
-/**
- * Uninstall: remove the theme file and restore the theme recorded at install
- * time (falling back to Pi's default "dark"). Safe to call repeatedly.
- */
+/** Restore the previous selection only if the user is still using the installed theme. */
 export function uninstallTheme(): string | undefined {
-	rmSync(themeFilePath(), { force: true });
-
-	const { previousTheme } = readDistributionState();
-	rmSync(statePath(), { force: true });
-
-	if (readSelectedTheme() === THEME_NAME) {
-		writeSelectedTheme(previousTheme ?? FALLBACK_THEME);
+	const config = settingsPath();
+	const settings = readJsonObject(config);
+	const state = statePath();
+	if (settings?.theme === THEME_NAME) {
+		const previousTheme = readJsonObject(state)?.previousTheme;
+		// Old backups also stored "dark" for an unset theme. That cannot be
+		// distinguished from an explicit "dark", so honor the recorded string.
+		if (typeof previousTheme === "string") {
+			settings.theme = previousTheme;
+		} else {
+			delete settings.theme; // An omitted setting follows Pi's system theme.
+		}
+		writeJsonObject(config, settings);
 	}
+
+	// Keep the theme and restore state if reading or restoring settings failed.
+	rmSync(themeFilePath(), { force: true });
+	rmSync(state, { force: true });
 	return t("theme.uninstalled", { theme: THEME_NAME });
 }
 

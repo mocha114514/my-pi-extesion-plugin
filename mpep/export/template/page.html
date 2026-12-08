@@ -16,6 +16,7 @@
 	<header class="bar">
 		<button type="button" data-act="expand">{{EXPAND_ALL}}</button>
 		<button type="button" data-act="collapse">{{COLLAPSE_ALL}}</button>
+		<button type="button" id="toggle-hidden" aria-pressed="false" aria-controls="transcript">{{SHOW_HIDDEN_MESSAGES}}</button>
 		<input id="q" type="search" placeholder="{{SEARCH}}" autocomplete="off" spellcheck="false">
 		<span id="matches" class="matches"></span>
 		<span class="stats">{{STATS}}</span>
@@ -24,6 +25,7 @@
 	<footer class="foot">{{KBD}}</footer>
 </main>
 <script>{{MD_LIB}}</script>
+<script>{{MD_CJK_LIB}}</script>
 <script>{{HLJS_LIB}}</script>
 <script>window.MPEP = {{LABELS}};</script>
 <script>{{JS}}</script>

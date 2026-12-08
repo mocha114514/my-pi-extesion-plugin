@@ -1,14 +1,10 @@
 import { join } from "node:path";
-import type {
-    Api,
-    Model,
-    Provider,
-    StreamOptions,
-} from "@earendil-works/pi-ai";
+import type { Api, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import {
     getAgentDir,
     type ExtensionAPI,
     type ModelRegistry,
+    type ProviderConfig,
 } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { t } from "../shared/i18n/index.ts";
@@ -23,17 +19,13 @@ export function shouldUseWs(model: Model<Api>, rules: WsRules): boolean {
     return model.api === RESPONSES_API && rules.enabled(model.provider, model.id);
 }
 
-/**
- * Wrap existing providers instead of replacing their model/auth definitions.
- * Both native streaming entrypoints are retained: this also preserves advanced
- * stream() options and the exact non-WS behavior of the original provider.
- */
+/** Register a stream-only overlay; Pi keeps ownership of the underlying provider and catalog. */
 export default function responsesWsExtension(pi: ExtensionAPI): void {
     if (!isPluginEnabled("responses-ws")) return;
 
     let pool: ResponsesWsPool | undefined;
     let registry: ModelRegistry | undefined;
-    const installed = new Map<string, Provider>();
+    const installed = new Map<string, NonNullable<ReturnType<ModelRegistry["getRegisteredProviderConfig"]>>>();
     let generation = 0;
 
     const dispose = () => {
@@ -41,10 +33,10 @@ export default function responsesWsExtension(pi: ExtensionAPI): void {
         pool?.dispose();
         pool = undefined;
         if (registry) {
-            for (const [providerId, wrapper] of installed) {
-                // Registration is not a stack. Never remove another extension
-                // that took ownership of this provider after our installation.
-                if (registry.getRegisteredNativeProvider(providerId) === wrapper) {
+            for (const [providerId, registered] of installed) {
+                // Pi replaces the config object even when another extension merges
+                // new fields into it. Do not unregister that other extension's work.
+                if (registry.getRegisteredProviderConfig(providerId) === registered) {
                     pi.unregisterProvider(providerId);
                 }
             }
@@ -89,78 +81,62 @@ export default function responsesWsExtension(pi: ExtensionAPI): void {
                 continue;
             }
 
-            const withTransport = <T extends StreamOptions>(
+            const sessionManager = ctx.sessionManager;
+            const streamSimple = original.streamSimple.bind(original);
+            const withTransport = (
                 model: Model<Api>,
-                options: T | undefined,
-            ): T | undefined => {
-                if (!shouldUseWs(model, rules)) return options;
+                options: SimpleStreamOptions | undefined,
+            ): SimpleStreamOptions | undefined => {
+                if (pool !== transport || options?.transport === "sse" || !shouldUseWs(model, rules)) {
+                    return options;
+                }
                 const hookAbort = new AbortController();
                 const transportSignal = options?.signal
                     ? AbortSignal.any([options.signal, hookAbort.signal])
                     : hookAbort.signal;
                 const originalOnResponse = options?.onResponse;
-                const onResponse: StreamOptions["onResponse"] = originalOnResponse
-                    ? async (response, requestedModel) => {
+                return {
+                    ...options,
+                    // Pi has not consumed the body during this hook. Release the
+                    // unread lease on failure without turning the hook error into
+                    // a caller abort in Pi's stream handling.
+                    onResponse: originalOnResponse && (async (response, requestedModel) => {
                         try {
                             await originalOnResponse(response, requestedModel);
                         } catch (error) {
-                            // Pi has not started reading the SDK body yet. Close
-                            // the unread lease, but keep options.signal unchanged
-                            // so Pi reports the hook's error, not a user abort.
                             hookAbort.abort();
                             throw error;
                         }
-                    }
-                    : undefined;
-                return {
-                    ...options,
-                    ...(onResponse ? { onResponse } : {}),
+                    }),
                     fetch: createWsFetch(transport, {
                         provider: model.provider,
                         // Prompt-cache policy does not govern transport reuse.
-                        // Pi still receives the original cacheRetention option.
-                        sessionId: options?.sessionId ?? ctx.sessionManager.getSessionId(),
+                        sessionId: options?.sessionId ?? sessionManager.getSessionId(),
                         env: options?.env,
                         signal: transportSignal,
                         timeoutMs: options?.timeoutMs,
                         websocketConnectTimeoutMs: options?.websocketConnectTimeoutMs,
-                    }),
-                } as T;
+                    }, options?.fetch),
+                };
             };
 
-            const wrapper: Provider = {
-                ...original,
-                stream: (model, context, options) => original.stream(
-                    model,
-                    context,
-                    withTransport(model, options),
-                ),
-                streamSimple: (model, context, options) => original.streamSimple(
-                    model,
-                    context,
-                    withTransport(model, options),
-                ),
-            };
-
+            // Keep only the existing streaming implementation (including provider-
+            // specific wrappers). Register no catalog/auth data, so a later refresh
+            // can rebuild models.json over Pi's original base, not a stale snapshot.
+            const overlay = {
+                api: RESPONSES_API,
+                streamSimple: (model, context, options) => streamSimple(model, context, withTransport(model, options)),
+            } satisfies ProviderConfig;
             try {
-                // Track ownership before registration in case the host callback
-                // throws after it has already installed this native provider.
-                installed.set(providerId, wrapper);
-                pi.registerProvider(wrapper);
-                if (!registry.getProvider(providerId)) {
-                    // A composition failure must not leave a broken wrapper in
-                    // the registry. Preserve the original built-in/JSON layer.
-                    if (registry.getRegisteredNativeProvider(providerId) === wrapper) {
-                        pi.unregisterProvider(providerId);
-                    }
-                    installed.delete(providerId);
-                    ctx.ui.notify(t("responsesWs.installFailed", { provider: providerId }), "error");
+                pi.registerProvider(providerId, overlay);
+                const registered = registry.getRegisteredProviderConfig(providerId);
+                if (!registered || registered.streamSimple !== overlay.streamSimple || !registry.getProvider(providerId)) {
+                    throw new Error("Responses WS stream overlay could not be installed.");
                 }
+                installed.set(providerId, registered);
             } catch {
-                if (registry.getRegisteredNativeProvider(providerId) === wrapper) {
-                    pi.unregisterProvider(providerId);
-                }
-                installed.delete(providerId);
+                const registered = registry.getRegisteredProviderConfig(providerId);
+                if (registered?.streamSimple === overlay.streamSimple) pi.unregisterProvider(providerId);
                 ctx.ui.notify(t("responsesWs.installFailed", { provider: providerId }), "error");
             }
         }

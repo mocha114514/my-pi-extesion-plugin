@@ -119,10 +119,9 @@ export function createResultMouseRegion(component: Component, turnId: number): M
 			if (event.type === "click") {
 				const width = event.width || 80;
 				const lines = component.render(width);
-				const currentLine = lines[event.y] || "";
-				const textWidth = visibleWidth(currentLine);
+				const currentLine = lines[event.y] ?? "";
 
-				if (event.x >= textWidth) {
+				if (isPaddedLineBlank(currentLine, event.x)) {
 					if (isBlankDoubleClick(event, turnId)) {
 						toggleTurnExpanded(turnId);
 					}

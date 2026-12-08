@@ -6,7 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { getLocale, t } from "../shared/i18n/index.ts";
-import { readHighlightLibrary, readMarkdownLibrary } from "./assets.ts";
+import { readExportLibraries } from "./assets.ts";
 import { collectSession } from "./collect.ts";
 import { openInBrowser } from "./open.ts";
 import { readPalette } from "./palette.ts";
@@ -35,11 +35,14 @@ function defaultOutputPath(cwd: string): string {
 }
 
 /** Page labels. Terminal wording is reused so HTML and TUI read the same. */
-function pageLabels(): ExportLabels {
+function pageLabels(locale: ReturnType<typeof getLocale>): ExportLabels {
+	const chinese = locale === "zh-CN";
 	return {
 		toc: t("export.toc"),
 		expandAll: t("export.expandAll"),
 		collapseAll: t("export.collapseAll"),
+		showHiddenMessages: chinese ? "显示隐藏消息" : "Show hidden messages",
+		hiddenInTerminal: chinese ? "在终端中隐藏" : "Hidden in terminal",
 		search: t("export.search"),
 		matches: t("export.matches", { count: "{count}" }),
 		noMatches: t("export.noMatches"),
@@ -78,20 +81,20 @@ export default function exportExtension(pi: ExtensionAPI): void {
 				const options = parseArguments(args);
 				const cwd = ctx.sessionManager.getCwd();
 				const target = options.path ? resolve(cwd, options.path) : defaultOutputPath(cwd);
+				const lang = getLocale();
 				const html = renderExport({
 					model: collectSession(entries),
-					labels: pageLabels(),
+					labels: pageLabels(lang),
 					title: t("export.pageTitle", { name: ctx.sessionManager.getSessionName() ?? ctx.sessionManager.getSessionId() }),
-					lang: getLocale(),
-					palette: readPalette(ctx.ui.theme?.sourcePath),
-					markdownLib: readMarkdownLibrary(),
-					highlightLib: readHighlightLibrary(),
+					lang,
+					palette: readPalette(ctx.ui.theme),
+					...readExportLibraries(),
 				});
 				// Parent directories are created so `--path out/session.html` works on a fresh directory.
 				mkdirSync(dirname(target), { recursive: true });
 				writeFileSync(target, html, "utf8");
 				ctx.ui.notify(t("export.done", { path: target }), "info");
-				if (options.open && !openInBrowser(target)) {
+				if (options.open && !(await openInBrowser(target))) {
 					ctx.ui.notify(t("export.openFailed", { path: target }), "warning");
 				}
 			} catch (error) {

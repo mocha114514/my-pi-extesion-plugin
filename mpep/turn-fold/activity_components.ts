@@ -152,6 +152,8 @@ interface AssistantInternals {
 	hiddenThinkingLabel: string;
 	outputPad: number;
 	markdownTransformers: readonly MarkdownTransformer[];
+	messageId?: string;
+	timestamp?: string;
 	lastMessage?: AssistantMessage;
 	isStreaming: boolean;
 }
@@ -241,6 +243,8 @@ export function installActivityComponents(): () => void {
 					internals.hiddenThinkingLabel,
 					internals.outputPad,
 					internals.markdownTransformers,
+					internals.messageId,
+					internals.timestamp,
 				);
 				nativeSlices.add(slice);
 				originalUpdate.call(slice, { ...message, content: [block], stopReason: "stop" }, isStreaming);

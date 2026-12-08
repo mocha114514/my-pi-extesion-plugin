@@ -872,6 +872,16 @@ async function resolveProxy(
 ): Promise<URL | undefined> {
 	const target = new URL(wsUrl.href);
 	target.protocol = wsUrl.protocol === "wss:" ? "https:" : "http:";
+	const proxyEnv = (key: string): string | undefined => {
+		const upperKey = key.toUpperCase();
+		return env?.[key] || env?.[upperKey] || process.env[key] || process.env[upperKey];
+	};
+	const schemeProxy = target.protocol === "https:" ? "https_proxy" : "http_proxy";
+	// Match Pi's scoped-env precedence. Do not require an external Pi package
+	// for a direct connection; delegate the full NO_PROXY matching to Pi otherwise.
+	if (proxyEnv("no_proxy")?.toLowerCase() === "*" || !(proxyEnv(schemeProxy) || proxyEnv("all_proxy"))) {
+		return undefined;
+	}
 	let resolve: (
 		target: URL,
 		env?: Record<string, string>,

@@ -1,11 +1,6 @@
 /**
- * Per-request fetch that turns Pi's Responses POST into a WebSocket stream.
- *
- * Pi calls onPayload / onResponse around this function. This module must not
- * call them again, must not fall back to HTTP, and must not patch global fetch.
- * The socket is opened before the Response is returned, but response.create is
- * sent only from the first body pull so a later socket failure is a body error
- * rather than a failed fetch that Pi's retry wrapper could replay.
+ * Per-request fetch that translates a Responses POST into a WebSocket stream.
+ * Pi still owns payload hooks, HTTP response hooks, and SSE event normalization.
  */
 
 import type { FetchFunction } from "@earendil-works/pi-ai";
@@ -13,7 +8,7 @@ import type { FetchFunction } from "@earendil-works/pi-ai";
 import {
 	DEFAULT_STREAM_IDLE_TIMEOUT_MS,
 	ResponsesWsError,
-	ResponsesWsPool,
+	type ResponsesWsPool,
 	type ResponsesStreamMessage,
 	type WsLease,
 	type WsRequestContext,
@@ -24,122 +19,122 @@ const TERMINAL_EVENTS = new Set([
 	"response.incomplete",
 	"response.failed",
 ]);
-
+const PRELUDE_EVENTS = new Set(["response.created", "response.queued", "response.in_progress"]);
+const MAX_PRELUDE_EVENTS = 32;
 const encoder = new TextEncoder();
 
+type ResponseMessage = Extract<ResponsesStreamMessage, { type: "message" }>["message"];
+
+/** An upstream rejection is not a transport failure and must not be resubmitted over HTTP. */
+class WsProviderRejection extends ResponsesWsError {}
+
 export function createWsFetch(
-	pool: ResponsesWsPool,
+	pool: Pick<ResponsesWsPool, "acquire">,
 	context: WsRequestContext,
+	httpFetch: FetchFunction = globalThis.fetch,
 ): FetchFunction {
-	const fetchImpl: FetchFunction = async (input, init) => {
+	let useHttp = false;
+	return async (input, init) => {
+		// This fetch is scoped to one model call, including any Pi HTTP retries.
+		if (useHttp) return httpFetch(input, init);
 		const request = new Request(input, init);
-		const payload = await readCreatePayload(request);
-		const idleMs = positive(context.timeoutMs, DEFAULT_STREAM_IDLE_TIMEOUT_MS);
 		const stop = linkSignals([request.signal, context.signal]);
-		if (stop?.aborted) {
-			throw abortedError(stop);
-		}
-		const lease = await pool.acquire(new URL(request.url), request.headers, {
-			...context,
-			signal: stop,
-		});
-		if (stop?.aborted) {
-			lease.release(false);
-			throw abortedError(stop);
-		}
+		let lease: WsLease | undefined;
+		try {
+			if (stop?.aborted) throw abortedError(stop);
+			// Preserve the finalized SDK request, including its body, for the original HTTP fetch.
+			const payload = await readCreatePayload(request.clone());
+			lease = await pool.acquire(new URL(request.url), request.headers, { ...context, signal: stop });
+			if (stop?.aborted) throw abortedError(stop);
 
-		let started = false;
-		let finished = false;
-		let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
-		const finish = (
-			reusable: boolean,
-			error?: unknown,
-			recoverConnection = false,
-		) => {
-			if (finished) return;
-			finished = true;
-			stop?.removeEventListener("abort", onCallerAbort);
-			lease.interrupted.removeEventListener("abort", onDisconnected);
-			lease.release(reusable && !stop?.aborted, recoverConnection && !stop?.aborted);
-			if (error !== undefined && controller) {
-				const message = error instanceof Error
-					? error.message
-					: "Responses WebSocket error.";
-				// Do not trust mutable SDK Error.message: the structured nested
-				// payload can retain an unredacted (or frozen) credential echo.
-				failStream(controller, new ResponsesWsError(
-					lease.redactErrorMessage(message).slice(0, 1024),
-				));
+			const idleMs = positive(context.timeoutMs, DEFAULT_STREAM_IDLE_TIMEOUT_MS);
+			lease.send(payload);
+			// WS upgrade is not a response to response.create. Wait for actual output
+			// (or a terminal event) before returning to the SDK. Lifecycle metadata
+			// alone does not commit a response. Bound the buffered metadata regardless.
+			const buffered: ResponseMessage[] = [];
+			while (buffered.length < MAX_PRELUDE_EVENTS) {
+				const message = await nextResponseMessage(lease, stop, idleMs, () => false);
+				if (!message) break;
+				buffered.push(message);
+				if (!PRELUDE_EVENTS.has(message.type)) break;
 			}
-		};
-		const onCallerAbort = () => finish(false, abortedError(stop));
-		const onDisconnected = () => {
-			if (stop?.aborted) {
-				onCallerAbort();
-				return;
+			if (stop?.aborted) throw abortedError(stop);
+			return streamWsResponse(lease, stop, idleMs, buffered);
+		} catch (error) {
+			const rejection = error instanceof WsProviderRejection && lease ? redactLeaseError(lease, error) : undefined;
+			lease?.release(false, !rejection && lease.interrupted.aborted && !stop?.aborted);
+			if (stop?.aborted) throw abortedError(stop);
+			if (rejection) {
+				return wsResponse(new ReadableStream({ start: (controller) => failStream(controller, rejection) }));
 			}
-			// A started iterator may already contain a terminal event queued
-			// before the close. Preserve that ordering for Pi's original parser;
-			// otherwise its error/reconnecting/close event fails the response.
-			if (started) return;
-			// An unread body must never dispatch after a reconnect.
-			finish(false, new ResponsesWsError(
-				"Responses WebSocket closed before a terminal response (connection interrupted).",
-			), true);
-		};
-
-		const body = new ReadableStream<Uint8Array>({
-			start(streamController) {
-				controller = streamController;
-				stop?.addEventListener("abort", onCallerAbort, { once: true });
-				lease.interrupted.addEventListener("abort", onDisconnected, { once: true });
-				if (stop?.aborted) onCallerAbort();
-				else if (lease.interrupted.aborted) onDisconnected();
-			},
-			async pull(streamController) {
-				if (finished) return;
-				try {
-					if (stop?.aborted) throw abortedError(stop);
-					if (!started) {
-						started = true;
-						lease.send(payload);
-					}
-					const message = await nextResponseMessage(
-						lease,
-						stop,
-						idleMs,
-						() => finished,
-					);
-					if (finished || !message) return;
-					// One business event per reader pull. All fields, including
-					// terminal events, stay intact for Pi's original SSE parser.
-					streamController.enqueue(encoder.encode(sseFrame(message)));
-					if (TERMINAL_EVENTS.has(message.type)) {
-						finish(true, undefined, lease.interrupted.aborted);
-						streamController.close();
-					}
-				} catch (error) {
-					finish(false, error, lease.interrupted.aborted);
-				}
-			},
-			cancel() {
-				finish(false);
-			},
-		}, {
-			// No speculative pull before the SDK consumes the body. In
-			// particular, onResponse failure must not dispatch a business call.
-			highWaterMark: 0,
-		});
-
-		return new Response(body, {
-			status: 200,
-			headers: {
-				"Content-Type": "text/event-stream",
-				"X-MPEP-Transport": "websocket",
-			},
-		});
+			// No response was exposed to the SDK. Return the actual HTTP response so
+			// Pi keeps its native status, headers, parser, and HTTP retry behavior.
+			useHttp = true;
+			return httpFetch(request, { signal: stop });
+		}
 	};
-	return fetchImpl;
+}
+
+function streamWsResponse(
+	lease: WsLease,
+	stop: AbortSignal | undefined,
+	idleMs: number,
+	buffered: ResponseMessage[],
+): Response {
+	let finished = false;
+	let controller: ReadableStreamDefaultController<Uint8Array>;
+	const finish = (reusable: boolean, error?: unknown, recoverConnection = false) => {
+		if (finished) return;
+		finished = true;
+		stop?.removeEventListener("abort", onCallerAbort);
+		lease.release(reusable && !stop?.aborted, recoverConnection && !stop?.aborted);
+		if (error !== undefined) failStream(controller, redactLeaseError(lease, error));
+	};
+	const onCallerAbort = () => finish(false, abortedError(stop));
+
+	return wsResponse(new ReadableStream<Uint8Array>({
+		start(streamController) {
+			controller = streamController;
+			stop?.addEventListener("abort", onCallerAbort, { once: true });
+			if (stop?.aborted) onCallerAbort();
+		},
+		async pull(streamController) {
+			if (finished) return;
+			try {
+				const message = buffered.shift() ?? await nextResponseMessage(lease, stop, idleMs, () => finished);
+				if (finished || !message) return;
+				// Once fetch returned a WS response, all failures stay on its body.
+				// Never start a second transport after exposing any WS output to Pi.
+				streamController.enqueue(encoder.encode(sseFrame(message)));
+				if (TERMINAL_EVENTS.has(message.type)) {
+					finish(true, undefined, lease.interrupted.aborted);
+					streamController.close();
+				}
+			} catch (error) {
+				finish(false, error, lease.interrupted.aborted);
+			}
+		},
+		cancel() {
+			finish(false);
+		},
+	}, { highWaterMark: 0 }));
+}
+
+function wsResponse(body: ReadableStream<Uint8Array>): Response {
+	return new Response(body, {
+		status: 200,
+		headers: {
+			"Content-Type": "text/event-stream",
+			"X-MPEP-Transport": "websocket",
+		},
+	});
+}
+
+function redactLeaseError(lease: WsLease, error: unknown): ResponsesWsError {
+	const message = error instanceof Error ? error.message : "Responses WebSocket error.";
+	// The nested SDK error can retain a credential echo even after its outer message was scrubbed.
+	return new ResponsesWsError(lease.redactErrorMessage(message).slice(0, 1024));
 }
 
 async function readCreatePayload(request: Request): Promise<Record<string, unknown>> {
@@ -212,7 +207,9 @@ async function nextResponseMessage(
 			);
 		}
 		if (event.type === "reconnecting" || event.type === "reconnected") {
-			throw new ResponsesWsError("Responses WebSocket interrupted before a terminal response.");
+			throw new ResponsesWsError(
+				`Responses WebSocket error: connection interrupted before a terminal response (${event.type}).`,
+			);
 		}
 		if (event.type !== "message") continue;
 		if (event.message.type === "error") {
@@ -269,7 +266,7 @@ async function nextEvent(
 		}
 		if (winner.result.done) {
 			throw new ResponsesWsError(
-				"Responses WebSocket stream ended before a terminal response.",
+				"Responses WebSocket closed before a terminal response (event stream ended).",
 			);
 		}
 		return winner.result.value;
@@ -287,7 +284,7 @@ function describeSdkError(error: unknown): ResponsesWsError {
 	}
 	const structured = structuredError(error);
 	if (structured) {
-		return new ResponsesWsError(`Responses WebSocket error: ${structured}`);
+		return new WsProviderRejection(`Responses WebSocket provider rejected the request: ${structured}`);
 	}
 	const message = error instanceof Error ? error.message : "";
 	const cleaned = redactUserinfo(message).trim();

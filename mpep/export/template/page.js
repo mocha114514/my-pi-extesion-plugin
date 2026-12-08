@@ -6,6 +6,8 @@
 	var transcript = document.getElementById('transcript');
 	var searchInput = document.getElementById('q');
 	var matchesLabel = document.getElementById('matches');
+	var hiddenToggle = document.getElementById('toggle-hidden');
+	var showHiddenMessages = false;
 	var autoOpened = [];
 
 	function text(key, fallback) {
@@ -34,7 +36,11 @@
 			tokenizer: {
 				// Tool output and transcripts are data, not markup: show raw HTML verbatim.
 				html: function () { return undefined; },
-				tag: function () { return undefined; }
+				tag: function () { return undefined; },
+				// The standalone viewer ships the same CJK emphasis tokenizer as Pi's export.
+				...(typeof window.markedCjkFriendly === 'function'
+					? { emStrong: window.markedCjkFriendly().tokenizer.emStrong }
+					: {})
 			},
 			renderer: {
 				link: function (token) {
@@ -169,33 +175,39 @@
 		});
 	}
 
+	function openSearchMatch(fold) {
+		fold.setAttribute('data-open', '1');
+		autoOpened.push(fold);
+	}
+
 	function applySearch() {
 		var query = (searchInput.value || '').trim().toLowerCase();
 		clearMarks();
 		autoOpened.forEach(function (fold) { fold.setAttribute('data-open', '0'); });
 		autoOpened = [];
-		if (!query) {
-			Array.prototype.forEach.call(transcript.children, function (block) { block.hidden = false; });
-			matchesLabel.textContent = '';
-			return;
-		}
-		// textContent (not innerText) so collapsed disclosures are searched too.
+		// Keep terminal-hidden messages out of both the transcript and search until enabled.
 		var hits = 0;
 		Array.prototype.forEach.call(transcript.children, function (block) {
-			var found = (block.textContent || '').toLowerCase().indexOf(query) !== -1;
+			var excluded = !showHiddenMessages && block.hasAttribute('data-hidden-message');
+			// textContent (not innerText) so collapsed disclosures are searched too.
+			var found = !excluded && (!query || (block.textContent || '').toLowerCase().includes(query));
 			block.hidden = !found;
-			if (!found) return;
+			if (!found || !query) return;
 			hits += 1;
-			block.querySelectorAll('[data-fold][data-open="0"]').forEach(function (fold) {
-				fold.setAttribute('data-open', '1');
-				autoOpened.push(fold);
-			});
+			if (block.matches('[data-fold][data-open="0"]')) openSearchMatch(block);
+			block.querySelectorAll('[data-fold][data-open="0"]').forEach(openSearchMatch);
 			highlight(block, query);
 		});
-		matchesLabel.textContent = hits
+		matchesLabel.textContent = !query ? '' : hits
 			? text('matches', '{count}').replace('{count}', String(hits))
 			: text('noMatches', 'no matches');
 	}
+
+	hiddenToggle.addEventListener('click', function () {
+		showHiddenMessages = !showHiddenMessages;
+		hiddenToggle.setAttribute('aria-pressed', String(showHiddenMessages));
+		applySearch();
+	});
 
 	var searchTimer;
 	searchInput.addEventListener('input', function () {

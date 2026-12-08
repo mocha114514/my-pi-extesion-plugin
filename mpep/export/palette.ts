@@ -1,9 +1,10 @@
-// Theme → page palette. The exported page reuses the active Pi theme so the HTML and the
-// terminal agree on colors; MPEP blue values are the fallback when the theme is unreadable.
 import { readFileSync } from "node:fs";
+import type { Theme, ThemeToken } from "@earendil-works/pi-coding-agent";
+import { type Color, colorToHex, colorToRgb, parseColor, rgbColor } from "@earendil-works/pi-tui";
+import { readBuiltInTheme } from "./assets.ts";
 import type { ExportPalette } from "./render.ts";
 
-/** Fallback mirrors mpep/themes/mpep-blue.json so the page never renders colorless. */
+/** Fallback for contexts that do not provide a theme. */
 export const FALLBACK_PALETTE: ExportPalette = {
 	bg: "#18181e",
 	card: "#1e1e24",
@@ -23,66 +24,77 @@ export const FALLBACK_PALETTE: ExportPalette = {
 	markFg: "#d4d4d4",
 };
 
-type ThemeJson = {
-	vars?: Record<string, string>;
-	colors?: Record<string, string>;
-	export?: { pageBg?: string; cardBg?: string; infoBg?: string };
-};
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null;
+interface ExportThemeJson {
+	vars?: Record<string, unknown>;
+	export?: { pageBg?: unknown; cardBg?: unknown };
 }
 
-/** Resolve a color value that may be a hex literal or a name inside `vars`. */
-function resolveColor(value: unknown, vars: Record<string, string>): string | undefined {
-	if (typeof value !== "string") return undefined;
-	const trimmed = value.trim();
-	if (trimmed === "") return undefined;
-	return vars[trimmed] ?? trimmed;
-}
-
-/**
- * Build a palette from a parsed theme file. Pure so tests can feed synthetic themes;
- * unknown keys fall back to the MPEP blue defaults.
- */
-export function paletteFromTheme(theme: unknown): ExportPalette {
-	if (!isRecord(theme)) return { ...FALLBACK_PALETTE };
-	const source = theme as ThemeJson;
-	const vars: Record<string, string> = {};
-	for (const [key, value] of Object.entries(source.vars ?? {})) {
-		const resolved = resolveColor(value, {});
-		if (resolved) vars[key] = resolved;
-	}
-	const colors = source.colors ?? {};
-	const pick = (name: string): string | undefined => resolveColor(colors[name], vars);
-	const page = source.export ?? {};
-	const palette: ExportPalette = {
-		bg: resolveColor(page.pageBg, vars) ?? FALLBACK_PALETTE.bg,
-		card: resolveColor(page.cardBg, vars) ?? FALLBACK_PALETTE.card,
-		fg: pick("text") ?? FALLBACK_PALETTE.fg,
-		muted: pick("muted") ?? FALLBACK_PALETTE.muted,
-		dim: pick("dim") ?? pick("muted") ?? FALLBACK_PALETTE.dim,
-		accent: pick("accent") ?? FALLBACK_PALETTE.accent,
-		title: pick("toolTitle") ?? pick("text") ?? FALLBACK_PALETTE.title,
-		heading: pick("mdHeading") ?? pick("text") ?? FALLBACK_PALETTE.heading,
-		warn: pick("warning") ?? FALLBACK_PALETTE.warn,
-		err: pick("error") ?? FALLBACK_PALETTE.err,
-		ok: pick("success") ?? FALLBACK_PALETTE.ok,
-		rule: pick("borderMuted") ?? pick("border") ?? FALLBACK_PALETTE.rule,
-		hover: pick("selectedBg") ?? FALLBACK_PALETTE.hover,
-		userBg: pick("userMessageBg") ?? FALLBACK_PALETTE.card,
-		markBg: pick("searchMatchBg") ?? FALLBACK_PALETTE.markBg,
-		markFg: pick("searchMatchText") ?? FALLBACK_PALETTE.markFg,
-	};
-	return palette;
-}
-
-/** Read the palette of a theme file; any failure keeps the defaults. */
-export function readPalette(themePath: string | undefined): ExportPalette {
-	if (!themePath) return { ...FALLBACK_PALETTE };
+/** `Theme.colors` contains TUI tokens, not the optional HTML-only overrides in the theme JSON. */
+function readExportTheme(theme: Theme): ExportThemeJson | undefined {
 	try {
-		return paletteFromTheme(JSON.parse(readFileSync(themePath, "utf8")));
+		const name = theme.name;
+		const source = theme.sourcePath
+			? readFileSync(theme.sourcePath, "utf8")
+			: name === "dark" || name === "light" ? readBuiltInTheme(name) : undefined;
+		return source ? JSON.parse(source) : undefined;
 	} catch {
-		return { ...FALLBACK_PALETTE };
+		return undefined;
 	}
+}
+
+/** Resolve arbitrary-length variable aliases; Pi's color parser handles indexed, hex and OK colors. */
+function resolveExportColor(value: unknown, vars: Record<string, unknown> = {}): string | undefined {
+	const visited = new Set<string>();
+	while (typeof value === "string" && Object.hasOwn(vars, value)) {
+		if (visited.has(value)) return undefined;
+		visited.add(value);
+		value = vars[value];
+	}
+	if ((typeof value !== "string" || value === "") && typeof value !== "number") return undefined;
+	try {
+		return colorToHex(parseColor(value));
+	} catch {
+		return undefined;
+	}
+}
+
+/** Follow Pi's native export: derive page/card shades from the user background when unspecified. */
+function deriveBackgrounds(base: Color): Pick<ExportPalette, "bg" | "card"> {
+	const { r, g, b } = colorToRgb(base);
+	const linear = (channel: number) => {
+		const value = channel / 255;
+		return value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+	};
+	const light = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b) > 0.5;
+	const shade = (factor: number) => colorToHex(rgbColor(Math.round(r * factor), Math.round(g * factor), Math.round(b * factor)));
+	return { bg: shade(light ? 0.96 : 0.7), card: shade(light ? 1 : 0.85) };
+}
+
+export function readPalette(theme: Theme | undefined): ExportPalette {
+	if (!theme) return { ...FALLBACK_PALETTE };
+
+	// Use Pi's active Theme, so terminal defaults, generated system colors and
+	// file-theme token fallbacks all resolve exactly as in the running session.
+	const colors = theme.colors;
+	const hex = (token: ThemeToken) => colorToHex(colors[token]);
+	const backgrounds = deriveBackgrounds(colors.userMessageBg);
+	const exportTheme = readExportTheme(theme);
+	return {
+		bg: resolveExportColor(exportTheme?.export?.pageBg, exportTheme?.vars) ?? backgrounds.bg,
+		card: resolveExportColor(exportTheme?.export?.cardBg, exportTheme?.vars) ?? backgrounds.card,
+		fg: hex("text"),
+		muted: hex("muted"),
+		dim: hex("dim"),
+		accent: hex("accent"),
+		title: hex("toolTitle"),
+		heading: hex("mdHeading"),
+		warn: hex("warning"),
+		err: hex("error"),
+		ok: hex("success"),
+		rule: hex("borderMuted"),
+		hover: hex("selectedBg"),
+		userBg: hex("userMessageBg"),
+		markBg: hex("searchMatchBg"),
+		markFg: hex("searchMatchText"),
+	};
 }

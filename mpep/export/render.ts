@@ -34,6 +34,7 @@ export interface RenderInput {
 	palette: ExportPalette;
 	/** Optional vendored browser libraries; the page degrades to escaped text without them. */
 	markdownLib?: string;
+	markdownCjkLib?: string;
 	highlightLib?: string;
 }
 
@@ -109,8 +110,11 @@ function blockHtml(block: ExportBlock, labels: ExportLabels): string {
 			return `<section class="block compaction" data-fold="1" data-open="0">${head(labels.compaction, labels.tokens.replace("{count}", block.tokensBefore.toLocaleString()), labels)}<div class="body">${markdown(block.summary)}</div></section>`;
 		case "branchSummary":
 			return `<section class="block summary" data-fold="1" data-open="0">${head(labels.branchSummary, timestampText(block.timestamp), labels)}<div class="body">${markdown(block.summary)}</div></section>`;
-		case "custom":
-			return `<section class="block custom" data-fold="1" data-open="0">${head(`${labels.custom} \u00b7 ${block.customType}`, timestampText(block.timestamp), labels)}<div class="body">${code(block.text)}</div></section>`;
+		case "custom": {
+			const visibility = block.hiddenInTerminal ? " data-hidden-message hidden" : "";
+			const tag = block.hiddenInTerminal ? labels.hiddenInTerminal : "";
+			return `<section class="block custom" data-fold="1" data-open="0"${visibility}>${head(`${labels.custom} \u00b7 ${block.customType}`, timestampText(block.timestamp), labels, tag)}<div class="body">${code(block.text)}</div></section>`;
+		}
 	}
 }
 
@@ -187,11 +191,13 @@ export function renderExport(input: RenderInput): string {
 		TOC: tocHtml(input.model.blocks, input.labels),
 		EXPAND_ALL: escapeHtml(input.labels.expandAll),
 		COLLAPSE_ALL: escapeHtml(input.labels.collapseAll),
+		SHOW_HIDDEN_MESSAGES: escapeHtml(input.labels.showHiddenMessages),
 		SEARCH: escapeHtml(input.labels.search),
 		STATS: escapeHtml(statsLine(input.model, input.labels)),
 		BODY: body,
 		KBD: escapeHtml(input.labels.kbd),
 		MD_LIB: inlineScript(input.markdownLib ?? ""),
+		MD_CJK_LIB: inlineScript(input.markdownCjkLib ?? ""),
 		HLJS_LIB: inlineScript(input.highlightLib ?? ""),
 		LABELS: JSON.stringify(input.labels).replace(/</g, "\\u003c"),
 		JS: inlineScript(js),

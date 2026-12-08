@@ -1,17 +1,27 @@
-// Open a generated transcript in the platform browser. Failures are reported, never thrown.
 import { spawn } from "node:child_process";
 
-/** Launch the default browser for a local file. Returns false when it cannot be spawned. */
-export function openInBrowser(filePath: string): boolean {
-	const command = process.platform === "win32" ? "cmd" : process.platform === "darwin" ? "open" : "xdg-open";
-	const args = process.platform === "win32" ? ["/c", "start", "", filePath] : [filePath];
-	try {
-		const child = spawn(command, args, { detached: true, stdio: "ignore", windowsHide: true });
-		// A missing launcher surfaces asynchronously; the path in the notice stays actionable.
-		child.on("error", () => {});
-		child.unref();
-		return true;
-	} catch {
-		return false;
-	}
+/** Launch the default browser for a local file. Resolve when the launcher starts or fails to spawn. */
+export function openInBrowser(filePath: string): Promise<boolean> {
+	const [command, args] = process.platform === "win32"
+		// Avoid cmd.exe: it would parse path metacharacters as shell syntax.
+		? ["rundll32", ["url.dll,FileProtocolHandler", filePath]]
+		: [process.platform === "darwin" ? "open" : "xdg-open", [filePath]];
+
+	return new Promise((resolve) => {
+		try {
+			const child = spawn(command, args, {
+				cwd: "/",
+				detached: true,
+				stdio: "ignore",
+				windowsHide: true,
+			});
+			child.once("spawn", () => {
+				child.unref();
+				resolve(true);
+			});
+			child.once("error", () => resolve(false));
+		} catch {
+			resolve(false);
+		}
+	});
 }
