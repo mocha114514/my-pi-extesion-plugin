@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { getPackageDir, VERSION } from "@earendil-works/pi-coding-agent";
+import { getPackageDir } from "@earendil-works/pi-coding-agent";
 
 const source = process.env.MPEP_CHRISTINA_TEST_PI_SOURCE_ROOT;
 const prereq = process.env.MPEP_CHRISTINA_TEST_PI_SOURCE_PRELOAD;
@@ -154,8 +154,7 @@ for (const layout of layouts) {
 		assert.equal(result.model, "fixture");
 		assert.equal(result.before, false, "the same live SDK session starts with an empty queue");
 		assert.equal(result.after, true, "the live SDK sees extension nextTurn work absent from RPC state");
-		const supported = layout.kind !== "node-dist" || !VERSION.startsWith("0.85.");
-		assert.deepEqual(Object.values(result.caps), Array(5).fill(supported), JSON.stringify(result.caps));
+		assert.deepEqual(Object.values(result.caps), Array(5).fill(true), JSON.stringify(result.caps));
 
 		if (layout.name === "Node bundle" || layout.kind === "bun-standalone") {
 			const worker = await probe({ command: result.launch.command, args: [...result.launch.args, ...result.worker.args] }, {

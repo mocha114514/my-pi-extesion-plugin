@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { DefaultPackageManager, SettingsManager, VERSION } from "@earendil-works/pi-coding-agent";
+import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { isOwnedPreflightAsset } from "../../mpep/subagent/extension-preflight-assets.ts";
 import { FixedPreflightCache } from "../../mpep/subagent/extension-preflight-cache.ts";
 import { resolveToFile } from "../../mpep/subagent/extension-preflight-resolver.mjs";
@@ -132,14 +132,19 @@ test("a failure while sealing an undelivered npm plan still reclaims the private
 	}
 });
 
-test("Pi 0.85 rejects modifiers before startup and retains the literal submit_result channel", { skip: !VERSION.startsWith("0.85.") }, async (t) => {
+test("Pi 1.8 validates tool selectors before startup and preserves structured delivery", async (t) => {
 	const options = fixture(t);
+	mockNpm(options);
 	const mailbox = instance(options);
 	const context = { cwd: options.cwd };
 	const structured = { output: { summary: "string" }, extensions: [npmSource] };
-	await assert.rejects(buildSpawn(agent(options, { ...structured, tools: ["-submit_result"] }), mailbox, options.cwd, context),
-		/does not support tools modifiers.+explicit tool allowlist/);
+	await assert.rejects(buildSpawn(agent(options, { ...structured, tools: ["read", "-submit_result"] }), mailbox, options.cwd, context),
+		/must use either a plain allowlist or only \+name\/-name modifiers/);
+	assert.equal(fs.existsSync(join(options.root, "npm.log")), false);
 	assert.deepEqual(fs.readdirSync(mailbox.dir), []);
+	const modifiers = await buildSpawn(agent(options, { ...structured, extensions: [], tools: ["-submit_result", "-bash"] }),
+		mailbox, options.cwd, context);
+	assert.equal(modifiers.args[modifiers.args.indexOf("--tools") + 1], "-submit_result,-bash,+submit_result,+request_compaction");
 	const plan = await buildSpawn(agent(options, { ...structured, extensions: [], tools: ["read"], excludeTools: ["submit_result", "bash"] }),
 		mailbox, options.cwd, context);
 	assert.equal(plan.args[plan.args.indexOf("--tools") + 1], "read,submit_result,request_compaction");

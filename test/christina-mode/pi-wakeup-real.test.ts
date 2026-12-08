@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createAssistantMessageEventStream, type AssistantMessage, type Message } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, getSystemMessageText, type AssistantMessage, type Message } from "@earendil-works/pi-ai";
 import { getModel } from "@earendil-works/pi-ai/compat";
 import {
-	createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, VERSION,
+	createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
 	type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 
@@ -19,8 +19,8 @@ function textOf(messages: Message[]): string {
 		: message.content.flatMap(part => part.type === "text" ? [part.text] : [])).join("\n");
 }
 
-test("real Pi 0.85.1 removes only Christina's stale system insertion on its idle wakeup", {
-	skip: VERSION !== "0.85.1", timeout: 10_000,
+test("real Pi applies Christina policy to an idle wakeup and keeps it when steering a live run", {
+	timeout: 10_000,
 }, async t => {
 	const root = mkdtempSync(join(tmpdir(), "christina-pi-wakeup-"));
 	const cwd = process.cwd();
@@ -81,7 +81,11 @@ test("real Pi 0.85.1 removes only Christina's stale system insertion on its idle
 	// Replace only the provider transport: Pi still runs its real prompt,
 	// extension runner, context transform, queues and settlement events.
 	session.agent.streamFunction = (model, context) => {
-		requests.push({ prompt: context.systemPrompt, text: textOf(context.messages) });
+		const system = context.messages[0];
+		requests.push({
+			prompt: system?.role === "system" ? getSystemMessageText(system) : undefined,
+			text: textOf(context.messages.filter(message => message.role !== "system")),
+		});
 		const response = createAssistantMessageEventStream();
 		const message: AssistantMessage = {
 			role: "assistant", content: [{ type: "text", text: "offline" }],
@@ -105,7 +109,7 @@ test("real Pi 0.85.1 removes only Christina's stale system insertion on its idle
 	});
 	assert.ok(shared.fleet, errors.join("\n"));
 	const fleet = shared.fleet;
-	const waitForWakeup = () => {
+	const wakeupAndWaitForSettled = (workerId: string) => {
 		const settled = new Promise<void>(resolve => {
 			const stop = session.subscribe(event => {
 				if (event.type !== "agent_settled") return;
@@ -113,43 +117,49 @@ test("real Pi 0.85.1 removes only Christina's stale system insertion on its idle
 				resolve();
 			});
 		});
-		fleet.hold([buildRosterReadyEvent(["w1"])]);
+		fleet.hold([buildRosterReadyEvent([workerId])]);
 		fleet.commitBinding();
 		return settled;
 	};
 
 	await session.prompt("first user prompt");
-	const first = requests[0]!;
-	assert.match(first.prompt!, /<Christina_mode>/);
-	assert.ok(first.prompt!.endsWith(LATER));
-	assert.equal(session.systemPrompt, first.prompt, "legacy Pi leaves the completed turn's prompt in agent state");
+	const prompt = requests[0]?.prompt;
+	assert.ok(prompt);
+	assert.match(prompt, /Earlier extension text\n\n<Christina_mode>/);
+	assert.ok(prompt.endsWith(LATER));
+	assert.doesNotMatch(session.systemPrompt, /<Christina_mode>/, "Pi clears the run-local override on settlement");
 
-	// This unrelated custom run never goes through Christina's wake callback.
+	// Pi 1.8 runs before_agent_start for an idle custom trigger, just as for user input.
 	await session.sendCustomMessage({ customType: "other", content: "unrelated", display: false }, { triggerTurn: true });
-	assert.equal(requests[1]?.prompt, first.prompt);
-
-	await waitForWakeup();
+	assert.equal(requests[1]?.prompt, prompt);
+	await wakeupAndWaitForSettled("idle-worker");
 	const wakeup = requests[2]!;
-	const policyStart = first.prompt!.indexOf(EARLIER) + EARLIER.length;
-	const policyEnd = first.prompt!.length - LATER.length;
-	assert.equal(wakeup.prompt, first.prompt!.slice(0, policyStart) + LATER);
+	assert.equal(wakeup.prompt, prompt);
 	assert.match(wakeup.text, /wakeup_batch/);
-	assert.ok(wakeup.text.includes(first.prompt!.slice(policyStart + 2, policyEnd)), "current policy is in request-only context");
-	assert.equal(sessionManager.getEntries().some(entry => entry.type === "custom_message" && entry.customType === NOTICE_TYPE
-		&& typeof entry.content === "string" && entry.content.startsWith("<christina-mode-wakeup-policy>")), false);
+	assert.match(wakeup.text, /Live workers: idle-worker\./);
+	assert.doesNotMatch(wakeup.text, /<christina-mode-wakeup-policy>/, "the idle trigger gets policy from the native hook");
 
-	// During a real user run the same wake helper queues steering, leaving the
-	// live system override (and its policy) intact on the continuation.
+	// A wakeup during streaming must steer the existing run rather than start it again.
 	holdNext = true;
 	const second = session.prompt("second user prompt");
 	await t.waitFor(() => assert.ok(releaseStream));
-	const steered = waitForWakeup();
+	const steered = wakeupAndWaitForSettled("steered-worker");
 	await t.waitFor(() => assert.ok(session.agent.hasQueuedMessages()));
+	assert.equal(requests.length, 4, "the wakeup waits for the in-flight provider request");
 	releaseStream!();
 	await second;
 	await steered;
-	assert.equal(requests[3]?.prompt, first.prompt);
-	assert.equal(requests[4]?.prompt, first.prompt);
+	assert.equal(requests.length, 5);
+	assert.equal(requests[3]?.prompt, prompt);
+	assert.equal(requests[4]?.prompt, prompt);
+	assert.doesNotMatch(requests[3]!.text, /Live workers: steered-worker\./);
 	assert.match(requests[4]!.text, /wakeup_batch/);
+	assert.match(requests[4]!.text, /Live workers: steered-worker\./);
+
+	const entries = sessionManager.getEntries();
+	const wakeupNotices = entries.filter(entry => entry.type === "custom_message" && entry.customType === NOTICE_TYPE &&
+		typeof entry.content === "string" && /Live workers: (idle|steered)-worker\./.test(entry.content));
+	assert.equal(wakeupNotices.length, 2, "each triggered wakeup is persisted once");
+	assert.doesNotMatch(JSON.stringify(entries), /<Christina_mode>|<christina-mode-wakeup-policy>/, "policy is request-only");
 	assert.deepEqual(errors, []);
 });

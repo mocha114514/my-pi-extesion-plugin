@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AgentSession, VERSION, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { AgentSession, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { observeLegacyPrompt } from "../../mpep/christina-mode/legacy-prompt-gate.ts";
 
 // Exercise the installed host's actual isIdle getter and the caller's pending promise.
@@ -144,38 +144,4 @@ test("reload keeps a single gate across overlapping prompt preflights without ho
 	await duringReload;
 	second.stop();
 	assert.equal(session.prompt, original);
-});
-
-test("stale policy cleanup falls back for unrecognized layout, live override, and ambiguous insertion", {
-	skip: VERSION !== "0.85.1",
-}, () => {
-	const manager = {};
-	const session = Object.create(AgentSession.prototype, {
-		sessionManager: { value: manager },
-		agent: { value: { state: { systemPrompt: "prefixbase\n\npolicysuffix" } } },
-		_systemPromptOverride: { value: "live", writable: true },
-	});
-	const ctx = { sessionManager: manager, isIdle: () => session.isIdle } as ExtensionContext;
-	const observation = observeLegacyPrompt(ctx, () => {}, () => {})!;
-	const state = session.agent.state;
-	const original = state.systemPrompt;
-	try {
-		observation.recordPolicyInsertion("base", "\n\npolicy");
-		observation.sendWakeup(() => assert.equal(state.systemPrompt, original));
-		session._systemPromptOverride = undefined;
-		Object.defineProperty(session, "sendCustomMessage", { configurable: true, value() {} });
-		observation.sendWakeup(() => assert.equal(state.systemPrompt, original));
-		Reflect.deleteProperty(session, "sendCustomMessage");
-
-		state.systemPrompt = original.repeat(2);
-		observation.sendWakeup(() => assert.equal(state.systemPrompt, original.repeat(2)));
-		state.systemPrompt = original;
-		assert.throws(() => observation.sendWakeup(() => {
-			assert.equal(state.systemPrompt, "prefixbasesuffix");
-			throw new Error("dispatch failed");
-		}), /dispatch failed/);
-		assert.equal(state.systemPrompt, original, "a dispatch that threw before starting a turn is rolled back");
-		state.systemPrompt += "\n\npolicy"; // A second extension added identical text at a different boundary.
-		observation.sendWakeup(() => assert.equal(state.systemPrompt, "prefixbasesuffix\n\npolicy"));
-	} finally { observation.stop(); }
 });

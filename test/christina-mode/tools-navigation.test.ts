@@ -113,7 +113,7 @@ test("dispatch pins the expected session and instance without changing the comma
 	const op = new NavigationDispatch({ targetId }, newSession, instanceId, () => {}, () => {});
 	t.after(() => op.retire());
 	const pending = op.dispatch(client);
-	assert.ok(sent?.startsWith(`/${NAVIGATION_COMMAND} ${op.nonce}:`));
+	assert.ok(sent !== undefined && sent.startsWith(`/${NAVIGATION_COMMAND} ${op.nonce}:`));
 	const payload = JSON.parse(Buffer.from(sent.slice(sent.indexOf(":") + 1), "base64url").toString("utf8"));
 	assert.deepEqual(payload, { version: 2, expectedSessionId: newSession, expectedInstanceId: instanceId, request: { targetId } });
 	const result = { outcome: "noop", targetId, sessionId: newSession } as const;

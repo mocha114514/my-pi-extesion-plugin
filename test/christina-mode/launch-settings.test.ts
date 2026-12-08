@@ -252,7 +252,7 @@ test("new slots sample current settings; retained and archived slots keep struct
 	const previousDir = process.env.PI_CODING_AGENT_DIR;
 	const previousArgv = process.argv;
 	const keepAlive = setInterval(() => {}, 1000);
-	const cleanups: Array<() => Promise<void>> = [];
+	const cleanups: Array<() => void | Promise<void>> = [];
 	try {
 		process.env.PI_CODING_AGENT_DIR = dir;
 		const fixtureEntry = fileURLToPath(new URL("./fixtures/rpc-launch.mjs", import.meta.url));

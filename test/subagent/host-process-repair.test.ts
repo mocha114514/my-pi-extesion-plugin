@@ -90,12 +90,12 @@ test("Bun SDK mains and Node SEA hosts are not accepted as Pi CLIs", t => {
 	assert.throws(() => getPiInvocation([]), /does not provide a verified Pi CLI/);
 });
 
-test("Pi 0.85's experimental CLI uses the loaded source SDK layout even with a dist tree", t => {
+test("Pi's source CLI takes precedence over a stale dist tree", t => {
 	const root = fixtureDir(t);
-	const entry = path.join(root, "src", "experimental", "cli.ts");
+	const entry = path.join(root, "src", "cli.ts");
 	const rpc = path.join(root, "src", "rpc-entry.ts");
-	const hook = path.join(path.dirname(entry), "source-resolver.ts");
-	fs.mkdirSync(path.dirname(entry), { recursive: true });
+	const hook = path.join(root, "src", "experimental", "source-resolver.ts");
+	fs.mkdirSync(path.dirname(hook), { recursive: true });
 	fs.mkdirSync(path.join(root, "dist"));
 	for (const file of [entry, rpc, hook, path.join(root, "dist", "rpc-entry.js")]) fs.writeFileSync(file, "");
 	fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent" }));

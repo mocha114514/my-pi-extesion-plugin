@@ -331,7 +331,8 @@ test("guarded release uses the writer's decoded exit code, including explicit nu
 		// Model the native helper's authenticated result without spawning a process.
 		const proc = new ChildProcess();
 		proc.stdin = new PassThrough();
-		proc.stdout = new PassThrough();
+		const stdout = new PassThrough();
+		proc.stdout = stdout;
 		proc.stderr = new PassThrough();
 		let drained = false;
 		const containment: ChristinaProcessContainment = {
@@ -367,7 +368,7 @@ test("guarded release uses the writer's decoded exit code, including explicit nu
 		drained = true;
 		proc.emit("exit", helperCode);
 		// A final receipt can still be buffered when the guardian exits.
-		proc.stdout.write('{"type":"extension_ui_request","id":"receipt","method":"notify","message":"shutdown receipt"}\n');
+		stdout.write('{"type":"extension_ui_request","id":"receipt","method":"notify","message":"shutdown receipt"}\n');
 		if (linger) t.mock.timers.tick(250);
 		proc.emit("close", helperCode);
 		assert.equal(await release, outcome);
@@ -434,13 +435,14 @@ test("the manager wakes once when an unconfirmed prompt is later rejected", asyn
 	stop.abort();
 	await unknown;
 	assert.equal(client.hasOutstandingRemoteCommands(), true);
-	assert.deepEqual(wakeups, []);
+	assert.equal(wakeups.length, 0);
 	const failure = { type: "response", command: "prompt", id: prompt?.id, success: false, error: "preflight rejected" };
 	inject(failure, failure);
 	assert.equal(client.hasOutstandingRemoteCommands(), false);
 	assert.equal(wakeups.length, 1);
-	assert.equal(wakeups[0]?.eventType, "worker_late_prompt_rejection");
-	assert.equal(wakeups[0]?.untrustedError.text, "preflight rejected");
+	const wakeup = wakeups[0];
+	assert.equal(wakeup?.eventType, "worker_late_prompt_rejection");
+	assert.equal(wakeup.untrustedError.text, "preflight rejected");
 	assert.doesNotMatch(JSON.stringify(wakeups[0]), /private prompt/);
 });
 

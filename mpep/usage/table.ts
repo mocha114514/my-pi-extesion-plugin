@@ -47,7 +47,7 @@ export interface HeaderCell {
 export interface ReportView {
 	headers: string[];
 	body: string[];
-	total: string[];
+	total: readonly string[];
 	cells: HeaderCell[];
 	models: ModelCell[];
 	status: string;
@@ -231,7 +231,7 @@ export function buildReport(
 		row: string[],
 		total: boolean,
 		highlighted = false,
-	): string[] => {
+	): readonly string[] => {
 		if (wide) {
 			const text = row
 				.map((cell, i) => {
@@ -315,7 +315,7 @@ export function renderReport(
 	days: number,
 	theme: Theme,
 	width: number,
-): string[] {
+): readonly string[] {
 	const view = buildReport(source, days, theme, width);
 	return new Text(
 		[

@@ -11,8 +11,10 @@ import {
 	readPosixChristinaWriter,
 	requirePosixChristinaPipes,
 } from "../../mpep/christina-mode/process-posix-control-v3.ts";
-import { FORCE, STOP, stopPinnedPosixChristinaWriter } from "../../mpep/christina-mode/process-posix-guardian-pin.mjs";
-import { POSIX_CHRISTINA_TERM_GRACE_MS, POSIX_CHRISTINA_UNKNOWN_GRACE_MS, inspectPosixChristinaGroup, posixChristinaStopAction } from "../../mpep/christina-mode/process-posix-proof.mjs";
+import {
+	FORCE, STOP, stopPinnedPosixChristinaWriter,
+	POSIX_CHRISTINA_TERM_GRACE_MS, POSIX_CHRISTINA_UNKNOWN_GRACE_MS, inspectPosixChristinaGroup, posixChristinaStopAction,
+} from "./helpers/posix-guardian.ts";
 import {
 	confirmPosixChristinaTopology,
 	parseLinuxPosixStat,

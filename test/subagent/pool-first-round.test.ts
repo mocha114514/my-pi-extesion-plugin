@@ -43,12 +43,13 @@ function fixture(t: TestContext) {
 }
 
 function writer(pool: InstancePool, instance: Instance, wait?: Promise<void>): RpcSubprocess {
+	let alive = true;
 	const client = {
-		alive: true,
+		get alive() { return alive; },
 		observeSpawn() {},
 		revokeStartup() {},
-		hasConfirmedExit() { return !this.alive; },
-		async stopAndConfirm() { await wait; this.alive = false; },
+		hasConfirmedExit() { return !alive; },
+		async stopAndConfirm() { await wait; alive = false; },
 	} as unknown as RpcSubprocess;
 	pool.attachClient(instance, client);
 	return client;

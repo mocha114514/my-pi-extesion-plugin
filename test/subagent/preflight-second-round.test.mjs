@@ -7,20 +7,16 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { preflightHostModules } from "../../mpep/subagent/extension-preflight-host.ts";
 import { preflightJobLines } from "../../mpep/subagent/extension-preflight-output.ts";
 import { preflightRemoteExtension, UnconfirmedPreflightStop } from "../../mpep/subagent/extension-preflight.ts";
 import { resolveSpawnExtensions } from "../../mpep/subagent/extensions.ts";
-import { hostPackageRoot } from "../../mpep/subagent/pi-invocation.ts";
 import { OwnedProcessReaper } from "../../mpep/subagent/process-reaper.ts";
 import { trackStartupArtifacts } from "../../mpep/subagent/startup-artifacts.ts";
 import { stampStartupDirectory } from "../../mpep/subagent/startup-directory.ts";
 
-const legacy = fileURLToPath(new URL("../../node_modules/@earendil-works/pi-coding-agent", import.meta.url));
-const installed = fs.realpathSync.native(hostPackageRoot());
-const sdkIs = (host) => !!host && fs.realpathSync.native(host) === installed;
-const versions = [["bundled test dependency", legacy], ["Pi 1.6", process.env.MPEP_TEST_PI_16]];
+const installed = fs.realpathSync.native(fileURLToPath(new URL("../", import.meta.resolve("@earendil-works/pi-coding-agent"))));
 const sdkLoader = new URL("./helpers/preflight-host-loader.mjs", import.meta.url).href;
 const hostModulesUrl = new URL("../../mpep/subagent/extension-preflight-host.ts", import.meta.url).href;
 const preflightUrl = new URL("../../mpep/subagent/extension-preflight.ts", import.meta.url).href;
@@ -218,57 +214,55 @@ writeFileSync(seen, JSON.stringify({ cwd: process.cwd(), scope, dotenv: process.
 	return seen;
 }
 
-for (const [name, host] of versions) {
-	test(`${name}: resolve only the requested npm package with the target settings and trust`, { skip: !sdkIs(host), timeout: 30_000 }, async (t) => {
-		const fixture = sandbox(t);
-		const { cwd, agentDir, instanceDir } = fixture;
-		const seen = npmFixture(fixture);
-		setEnv(t, { PI_PACKAGE_DIR: relative(process.cwd(), host), PI_OFFLINE: undefined });
-		for (const projectTrusted of [true, false]) {
-			const result = await preflightRemoteExtension("npm:requested@1.0.0", { cwd, agentDir, instanceDir, projectTrusted });
-			assert.equal(result.extensions.length, 1);
-			assert.ok(relative(instanceDir, result.startupSource).startsWith(".preflight-"));
-			assert.deepEqual(readJson(seen), { cwd, scope: projectTrusted ? "project" : "user", dotenv: null });
-		}
+test("Pi 1.8: resolve only the requested npm package with the target settings and trust", { timeout: 30_000 }, async (t) => {
+	const fixture = sandbox(t);
+	const { cwd, agentDir, instanceDir } = fixture;
+	const seen = npmFixture(fixture);
+	setEnv(t, { PI_PACKAGE_DIR: relative(process.cwd(), installed), PI_OFFLINE: undefined });
+	for (const projectTrusted of [true, false]) {
+		const result = await preflightRemoteExtension("npm:requested@1.0.0", { cwd, agentDir, instanceDir, projectTrusted });
+		assert.equal(result.extensions.length, 1);
+		assert.ok(relative(instanceDir, result.startupSource).startsWith(".preflight-"));
+		assert.deepEqual(readJson(seen), { cwd, scope: projectTrusted ? "project" : "user", dotenv: null });
+	}
+});
+
+test("Pi 1.8: the embedded loader resolves without a configured model or unrelated packages", { timeout: 20_000 }, async (t) => {
+	const fixture = sandbox(t);
+	const { root, cwd, agentDir, mkdir } = fixture;
+	const seen = npmFixture(fixture);
+	const reply = join(root, "result.json");
+	const physicalCwd = fs.realpathSync.native(cwd);
+	const job = {
+		embedded: true, cwd: physicalCwd, cwdIdentity: stampStartupDirectory(fs.statSync(physicalCwd, { bigint: true })),
+		agentDir, source: "npm:requested@1.0.0", projectTrusted: true, checkout: mkdir("checkout"), reply,
+		npmCommand: readJson(join(cwd, ".pi", "settings.json")).npmCommand,
+	};
+	await runChild(process.execPath, [join(installed, "dist", "bundle", "cli.js"), "--offline", "--mode", "rpc",
+		"--no-session", "--no-approve", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes",
+		"--model", "unconfigured-fixture-model", "-e", embeddedEntry], mkdir("bootstrap"), {
+		...process.env, PI_PACKAGE_DIR: installed, PI_CODING_AGENT_DIR: mkdir("bootstrap-agent"),
+		PI_SESSION_DIR: mkdir("bootstrap-sessions"), MPEP_SUBAGENT_PREFLIGHT_JOB: JSON.stringify(job),
 	});
+	assert.equal(readJson(reply).resolved.extensions.length, 1);
+	assert.deepEqual(readJson(seen), { cwd, scope: "project", dotenv: null });
+});
 
-	test(`${name}: the embedded loader resolves without a configured model or unrelated packages`, { skip: !host, timeout: 20_000 }, async (t) => {
-		const fixture = sandbox(t);
-		const { root, cwd, agentDir, mkdir } = fixture;
-		const seen = npmFixture(fixture);
-		const reply = join(root, "result.json");
-		const physicalCwd = fs.realpathSync.native(cwd);
-		const job = {
-			embedded: true, cwd: physicalCwd, cwdIdentity: stampStartupDirectory(fs.statSync(physicalCwd, { bigint: true })),
-			agentDir, source: "npm:requested@1.0.0", projectTrusted: true, checkout: mkdir("checkout"), reply,
-			npmCommand: readJson(join(cwd, ".pi", "settings.json")).npmCommand,
-		};
-		await runChild(process.execPath, [join(host, "dist", "bundle", "cli.js"), "--offline", "--mode", "rpc",
-			"--no-session", "--no-approve", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes",
-			"--model", "unconfigured-fixture-model", "-e", embeddedEntry], mkdir("bootstrap"), {
-			...process.env, PI_PACKAGE_DIR: host, PI_CODING_AGENT_DIR: mkdir("bootstrap-agent"),
-			PI_SESSION_DIR: mkdir("bootstrap-sessions"), MPEP_SUBAGENT_PREFLIGHT_JOB: JSON.stringify(job),
-		});
-		assert.equal(readJson(reply).resolved.extensions.length, 1);
-		assert.deepEqual(readJson(seen), { cwd, scope: "project", dotenv: null });
-	});
+test("Pi 1.8: offline fixed Git reuse requires a sealed install and survives a cold host restart", { timeout: 40_000 }, async (t) => {
+	const fixture = sandbox(t);
+	const { root, cwd, agentDir, instanceDir, mkdir } = fixture;
+	const head = "b".repeat(40);
+	const source = `https://example.invalid/team/pkg.git@${head}`;
+	const { DefaultPackageManager, SettingsManager } = await import("@earendil-works/pi-coding-agent");
+	const manager = new DefaultPackageManager({ cwd, agentDir, settingsManager: SettingsManager.inMemory() });
+	const cached = manager.getGitInstallPath(manager.parseSource(source), "temporary");
+	fs.mkdirSync(join(cached, ".git"), { recursive: true });
+	fs.writeFileSync(join(cached, ".git", "HEAD"), head + "\n");
+	fs.writeFileSync(join(cached, "shared.txt"), "shared checkout must stay untouched");
 
-	test(`${name}: offline fixed Git reuse requires a sealed install and survives a cold host restart`, { skip: !sdkIs(host), timeout: 40_000 }, async (t) => {
-		const fixture = sandbox(t);
-		const { root, cwd, agentDir, instanceDir, mkdir } = fixture;
-		const head = "b".repeat(40);
-		const source = `https://example.invalid/team/pkg.git@${head}`;
-		const { DefaultPackageManager } = await import(pathToFileURL(join(host, "dist", "core", "package-manager.js")));
-		const { SettingsManager } = await import(pathToFileURL(join(host, "dist", "core", "settings-manager.js")));
-		const manager = new DefaultPackageManager({ cwd, agentDir, settingsManager: SettingsManager.inMemory() });
-		const cached = manager.getGitInstallPath(manager.parseSource(source), "temporary");
-		fs.mkdirSync(join(cached, ".git"), { recursive: true });
-		fs.writeFileSync(join(cached, ".git", "HEAD"), head + "\n");
-		fs.writeFileSync(join(cached, "shared.txt"), "shared checkout must stay untouched");
-
-		const npm = join(root, "git-deps.mjs");
-		const first = join(root, "first-install.json");
-		fs.writeFileSync(npm, `
+	const npm = join(root, "git-deps.mjs");
+	const first = join(root, "first-install.json");
+	fs.writeFileSync(npm, `
 import { existsSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const [first] = process.argv.slice(2);
@@ -278,10 +272,10 @@ if (!existsSync(first)) {
   setInterval(() => {}, 1000);
 } else writeFileSync(join(process.cwd(), 'dependencies-ready'), 'yes');
 `);
-		json(join(mkdir("target/.pi"), "settings.json"), { npmCommand: [process.execPath, npm, first] });
-		const git = join(root, "git.mjs");
-		const ssh = join(root, "ssh.json");
-		fs.writeFileSync(git, `
+	json(join(mkdir("target/.pi"), "settings.json"), { npmCommand: [process.execPath, npm, first] });
+	const git = join(root, "git.mjs");
+	const ssh = join(root, "ssh.json");
+	fs.writeFileSync(git, `
 import assert from 'node:assert/strict';
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -300,67 +294,66 @@ if (action === 'clone') {
 } else if (action === 'rev-parse') console.log(head);
 else if (action !== 'for-each-ref') throw new Error('Unexpected Git command: ' + action);
 `);
-		const bin = mkdir("bin");
-		const command = `"${process.execPath}" "${git}" "${ssh}" "${head}"`;
-		if (process.platform === "win32") fs.writeFileSync(join(bin, "git.cmd"), `@${command} %*\r\n`);
-		else fs.writeFileSync(join(bin, "git"), `#!/bin/sh\nexec ${command} "$@"\n`, { mode: 0o700 });
-		setEnv(t, {
-			PI_PACKAGE_DIR: host, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: undefined, PATH: [bin, process.env.PATH].join(delimiter),
-			GIT_SSH_COMMAND: undefined, GIT_SSH: "custom-fixture-ssh", GIT_SSH_VARIANT: "simple",
-		});
-		const role = "fixture-role";
-		const options = { cwd, agentDir, instanceDir, role, projectTrusted: true };
-		const controller = new AbortController();
-		const reason = new Error("Fixture cancellation");
-		const running = assert.rejects(preflightRemoteExtension(source, { ...options, signal: controller.signal }), (error) => error === reason);
-		try { await waitForFile(first); }
-		finally { controller.abort(reason); await running; }
-		const previous = readJson(first).cwd;
-		assert.equal(fs.existsSync(previous), false);
-		assert.deepEqual(readJson(ssh), { command: null, ssh: "custom-fixture-ssh", variant: "simple" });
-		process.env.PI_OFFLINE = "1";
-		await assert.rejects(preflightRemoteExtension(source, options), /previously completed private Git checkout/);
-		delete process.env.PI_OFFLINE;
-		const sshCommand = '"custom command" --fixture-option';
-		process.env.GIT_SSH_COMMAND = sshCommand;
-
-		const guard = join(root, "guard.ts");
-		fs.writeFileSync(guard, "export default () => {};");
-		const plan = await resolveSpawnExtensions([source], { ...options, guard });
-		const checkout = plan.paths[0];
-		const cache = join(agentDir, "mpep-cache", "subagent", "extension-packages-v1");
-		assert.ok(!relative(cache, checkout).startsWith(".."));
-		assert.notEqual(checkout, previous);
-		assert.equal(fs.readFileSync(join(checkout, "dependencies-ready"), "utf8"), "yes");
-		assert.equal(readJson(ssh).command, sshCommand);
-		assert.equal(plan.paths.at(-1), plan.finalGuard);
-		assert.deepEqual(fs.readdirSync(cached).sort(), [".git", "shared.txt"]);
-		const [slot] = fs.readdirSync(cache);
-		assert.equal(fs.readdirSync(join(cache, slot)).filter((entry) => entry.startsWith("attempt-")).length, 1);
-
-		process.env.PI_OFFLINE = "1";
-		assert.equal((await preflightRemoteExtension(source, options)).startupSource, checkout);
-		await assert.rejects(preflightRemoteExtension(source, { ...options, role: "different" }), /previously completed private/);
-		await assert.rejects(preflightRemoteExtension(source, { ...options, projectTrusted: false }), /previously completed private/);
-		const cold = await runChild(process.execPath, ["--import", sdkLoader, "--input-type=module", "-e",
-			`import { preflightRemoteExtension } from ${JSON.stringify(preflightUrl)};` +
-			`console.log((await preflightRemoteExtension(${JSON.stringify(source)}, ${JSON.stringify(options)})).startupSource);`],
-		mkdir("cold-parent"), { ...process.env, MPEP_PREFLIGHT_SDK_ROOT: host });
-		assert.equal(cold.trim(), checkout);
-		assert.equal(fs.readFileSync(ssh + ".clones", "utf8").trim().split("\n").length, 2);
-
-		// Same HEAD in the shared cache is insufficient after the private seal is lost.
-		fs.writeFileSync(join(cache, slot, "completion.json"), "partial fixture record");
-		assert.throws(plan.assertUnchanged, /completed private Git checkout changed/);
-		await assert.rejects(preflightRemoteExtension(source, options), /previously completed private/);
-		delete process.env.PI_OFFLINE;
-		const repaired = (await preflightRemoteExtension(source, options)).startupSource;
-		assert.notEqual(repaired, checkout);
-		assert.ok(fs.existsSync(checkout), "do not delete a potentially live earlier checkout");
-		process.env.PI_OFFLINE = "1";
-		assert.equal((await preflightRemoteExtension(source, options)).startupSource, repaired);
+	const bin = mkdir("bin");
+	const command = `"${process.execPath}" "${git}" "${ssh}" "${head}"`;
+	if (process.platform === "win32") fs.writeFileSync(join(bin, "git.cmd"), `@${command} %*\r\n`);
+	else fs.writeFileSync(join(bin, "git"), `#!/bin/sh\nexec ${command} "$@"\n`, { mode: 0o700 });
+	setEnv(t, {
+		PI_PACKAGE_DIR: installed, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: undefined, PATH: [bin, process.env.PATH].join(delimiter),
+		GIT_SSH_COMMAND: undefined, GIT_SSH: "custom-fixture-ssh", GIT_SSH_VARIANT: "simple",
 	});
-}
+	const role = "fixture-role";
+	const options = { cwd, agentDir, instanceDir, role, projectTrusted: true };
+	const controller = new AbortController();
+	const reason = new Error("Fixture cancellation");
+	const running = assert.rejects(preflightRemoteExtension(source, { ...options, signal: controller.signal }), (error) => error === reason);
+	try { await waitForFile(first); }
+	finally { controller.abort(reason); await running; }
+	const previous = readJson(first).cwd;
+	assert.equal(fs.existsSync(previous), false);
+	assert.deepEqual(readJson(ssh), { command: null, ssh: "custom-fixture-ssh", variant: "simple" });
+	process.env.PI_OFFLINE = "1";
+	await assert.rejects(preflightRemoteExtension(source, options), /previously completed private Git checkout/);
+	delete process.env.PI_OFFLINE;
+	const sshCommand = '"custom command" --fixture-option';
+	process.env.GIT_SSH_COMMAND = sshCommand;
+
+	const guard = join(root, "guard.ts");
+	fs.writeFileSync(guard, "export default () => {};");
+	const plan = await resolveSpawnExtensions([source], { ...options, guard });
+	const checkout = plan.paths[0];
+	const cache = join(agentDir, "mpep-cache", "subagent", "extension-packages-v1");
+	assert.ok(!relative(cache, checkout).startsWith(".."));
+	assert.notEqual(checkout, previous);
+	assert.equal(fs.readFileSync(join(checkout, "dependencies-ready"), "utf8"), "yes");
+	assert.equal(readJson(ssh).command, sshCommand);
+	assert.equal(plan.paths.at(-1), plan.finalGuard);
+	assert.deepEqual(fs.readdirSync(cached).sort(), [".git", "shared.txt"]);
+	const [slot] = fs.readdirSync(cache);
+	assert.equal(fs.readdirSync(join(cache, slot)).filter((entry) => entry.startsWith("attempt-")).length, 1);
+
+	process.env.PI_OFFLINE = "1";
+	assert.equal((await preflightRemoteExtension(source, options)).startupSource, checkout);
+	await assert.rejects(preflightRemoteExtension(source, { ...options, role: "different" }), /previously completed private/);
+	await assert.rejects(preflightRemoteExtension(source, { ...options, projectTrusted: false }), /previously completed private/);
+	const cold = await runChild(process.execPath, ["--input-type=module", "-e",
+		`import { preflightRemoteExtension } from ${JSON.stringify(preflightUrl)};` +
+		`console.log((await preflightRemoteExtension(${JSON.stringify(source)}, ${JSON.stringify(options)})).startupSource);`],
+		mkdir("cold-parent"), { ...process.env });
+	assert.equal(cold.trim(), checkout);
+	assert.equal(fs.readFileSync(ssh + ".clones", "utf8").trim().split("\n").length, 2);
+
+	// Same HEAD in the shared cache is insufficient after the private seal is lost.
+	fs.writeFileSync(join(cache, slot, "completion.json"), "partial fixture record");
+	assert.throws(plan.assertUnchanged, /completed private Git checkout changed/);
+	await assert.rejects(preflightRemoteExtension(source, options), /previously completed private/);
+	delete process.env.PI_OFFLINE;
+	const repaired = (await preflightRemoteExtension(source, options)).startupSource;
+	assert.notEqual(repaired, checkout);
+	assert.ok(fs.existsSync(checkout), "do not delete a potentially live earlier checkout");
+	process.env.PI_OFFLINE = "1";
+	assert.equal((await preflightRemoteExtension(source, options)).startupSource, repaired);
+});
 
 test("multiple sources preserve exact fresh rollback evidence but not unknown prefix matches", { timeout: 30_000 }, async (t) => {
 	const { initialMailboxProof, metaText } = await import("../../mpep/subagent/pool-mailbox.ts");

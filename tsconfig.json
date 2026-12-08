@@ -1,12 +1,11 @@
 {
-  // Type-check only config for the MPEP extension sources.
-  // Mirrors the upstream Pi repo's base settings (reference-codebase/pi/tsconfig.base.json),
-  // minus emit-related options since extensions ship as raw .ts and are never compiled here.
+  // Check MPEP extensions and TypeScript tests against the installed Pi SDK.
+  // Both run from source; this configuration does not emit JavaScript.
   "compilerOptions": {
-    "target": "ES2023",
+    "target": "ES2024",
     "module": "Node16",
     "moduleResolution": "Node16",
-    "lib": ["ES2023"],
+    "lib": ["ES2024"],
     "strict": true,
     "noEmit": true,
     "allowImportingTsExtensions": true,
@@ -17,6 +16,6 @@
     "useDefineForClassFields": false,
     "types": ["node"]
   },
-  "include": ["mpep/**/*.ts"],
+  "include": ["mpep/**/*.ts", "test/**/*.ts"],
   "exclude": ["node_modules", "reference-codebase", "vb-temporary", "vb-test"]
 }

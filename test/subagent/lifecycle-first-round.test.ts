@@ -82,7 +82,7 @@ test("two real Pi SDK sessions retain separate extension runners across reload",
 		return session;
 	}
 	const list = async (s: typeof sessions[number]) => s.getToolDefinition("subagent_list")!.execute(
-		"test", {}, undefined, undefined, s.extensionRunner.createContext(),
+		"test", {}, undefined, undefined, s.extensionRunner.createToolContext("test", undefined),
 	);
 	try {
 		const a = await open();

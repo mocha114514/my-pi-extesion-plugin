@@ -22,14 +22,16 @@ export function sandbox(t: TestContext) {
 	});
 	function runner(id = randomUUID()) {
 		type Event = Record<string, any>;
-		const handlers = new Map<string, ((event: Event, context: ExtensionContext) => any)[]>();
-		const tools = new Map<string, { description: string; execute: (...args: any[]) => Promise<any> }>();
+		type Hook = (event: Event, context: ExtensionContext) => any;
+		type Tool = { name: string; description: string; execute: (...args: any[]) => Promise<any> };
+		const handlers = new Map<string, Hook[]>();
+		const tools = new Map<string, Tool>();
 		const notices: string[] = [];
 		const context = { cwd: root, hasUI: false, isIdle: () => false,
 			sessionManager: { getSessionFile: () => undefined, getSessionId: () => id } } as unknown as ExtensionContext;
 		extension({
-			on(name, hook) { handlers.set(name, [...(handlers.get(name) ?? []), hook]); },
-			registerTool(tool) { tools.set(tool.name, tool); },
+			on(name: string, hook: Hook) { handlers.set(name, [...(handlers.get(name) ?? []), hook]); },
+			registerTool(tool: Tool) { tools.set(tool.name, tool); },
 			getActiveTools: () => [...tools.keys()],
 			sendMessage: (message: { content: string }) => notices.push(message.content),
 		} as unknown as ExtensionAPI);

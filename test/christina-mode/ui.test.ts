@@ -96,6 +96,7 @@ class MemoryTerminal implements Terminal {
 	clearFromCursor() {}
 	clearScreen() {}
 	setTitle() {}
+	setProgramStatus(_status: Parameters<Terminal["setProgramStatus"]>[0]) {}
 	setProgress() {}
 	send(data: string) { this.input?.(data); }
 	mouse(button: number, x: number, y: number, release = false) {

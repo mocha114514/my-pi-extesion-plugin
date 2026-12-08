@@ -4,7 +4,7 @@ import { EventEmitter, once } from "node:events";
 import * as fs from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
@@ -18,13 +18,13 @@ import { resolveSpawnExtensions } from "../../mpep/subagent/extensions.ts";
 import { managedBash } from "../../mpep/subagent/macos-bash-extension.ts";
 import { MCP_DIAGNOSTICS, MCP_SERVERS_ENV } from "../../mpep/subagent/mcp.ts";
 
-const legacy = resolve(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "..");
+const piRoot = fileURLToPath(new URL("../", import.meta.resolve("@earendil-works/pi-coding-agent")));
 const guard = fileURLToPath(new URL("../../mpep/delete-guard/index.ts", import.meta.url));
 const adapter = fileURLToPath(new URL("../../mpep/subagent/macos-bash-extension.ts", import.meta.url));
 const bridge = fileURLToPath(new URL("../../mpep/subagent/child-mcp.ts", import.meta.url));
 const require = createRequire(import.meta.url);
 
-async function rpcChild(t, piRoot, fixture, {
+async function rpcChild(t, fixture, {
 	mac = false, withAdapter = mac, missingHelper = false, noOpGuard = false, tools, persistent = false, mcp = false,
 } = {}) {
 	const cwd = fs.mkdtempSync(join(tmpdir(), "mpep-capability-test-"));
@@ -156,64 +156,62 @@ export default pi => {
 };`;
 }
 
-const versions = [["0.85.1", legacy], ["1.6.0", process.env.MPEP_TEST_PI_16]];
-for (const [version, root] of versions) {
-	test(`Pi ${version}: Bash changes only the built-in implementation; reload preserves role Bash and user hooks`, { skip: !root, timeout: 20_000 }, async t => {
-		const child = await rpcChild(t, root, fixture("local"), { mac: true, tools: "read,bash" });
-		await child.rpc("get_state");
-		const expectGeneration = (generation, guard, bash) => {
-			const last = child.notices().slice(-2);
-			assert.deepEqual(last, [{ generation, phase: "loading" }, { generation, phase: "ready", guard, bash }]);
-		};
-		const inspect = async () => {
-			const offset = child.rows.length;
-			await child.rpc("prompt", { message: "/fixture-inspect" });
-			const row = await child.waitFor(() => child.rows.slice(offset).find(row => row.message?.startsWith?.("fixture:")));
-			return JSON.parse(row.message.slice("fixture:".length));
-		};
-		expectGeneration(1, "registered", { tool: "managed-local", user: "managed-local" });
-		let info = await inspect();
-		assert.equal(info.source, "builtin");
-		assert.equal(info.sameExecute, false);
-		assert.equal(info.userHooks, 0);
-		assert.deepEqual(info.active, info.previousActive);
-
-		fs.writeFileSync(child.role, fixture("role"));
-		child.guardPreference(false);
-		await child.rpc("prompt", { message: "/fixture-reload" });
-		expectGeneration(2, "disabled", { tool: "external", user: "extension-hook" });
-		info = await inspect();
-		assert.notEqual(info.source, "builtin");
-		assert.equal(info.sameExecute, true);
-		assert.equal(info.userHooks, 1);
-		assert.deepEqual(info.active, info.previousActive);
-		assert.equal((await child.rpc("bash", { command: "fixture-only" })).output, "fixture hook result");
-
-		fs.writeFileSync(child.role, fixture("local"));
-		child.guardPreference(true);
-		await child.rpc("prompt", { message: "/fixture-reload" });
-		expectGeneration(3, "registered", { tool: "managed-local", user: "managed-local" });
-	});
-
-	test(`Pi ${version}: an excluded Bash tool stays unavailable`, { skip: !root, timeout: 15_000 }, async t => {
-		const child = await rpcChild(t, root, fixture("local"), { mac: true, tools: "read" });
-		await child.rpc("get_state");
-		assert.deepEqual(child.notices().at(-1)?.bash, { tool: "unavailable", user: "managed-local" });
-	});
-
-	test(`Pi ${version}: an SDK base Bash with builtin metadata is not local, and needs no helper`, { skip: !root, timeout: 15_000 }, async t => {
-		const child = await rpcChild(t, root, fixture("sdk"), { mac: true, missingHelper: true });
-		await child.rpc("get_state");
-		assert.deepEqual(child.notices().at(-1)?.bash, { tool: "external", user: "external" });
+test("Pi 1.8: Bash changes only the built-in implementation; reload preserves role Bash and user hooks", { timeout: 20_000 }, async t => {
+	const child = await rpcChild(t, fixture("local"), { mac: true, tools: "read,bash" });
+	await child.rpc("get_state");
+	const expectGeneration = (generation, guard, bash) => {
+		const last = child.notices().slice(-2);
+		assert.deepEqual(last, [{ generation, phase: "loading" }, { generation, phase: "ready", guard, bash }]);
+	};
+	const inspect = async () => {
+		const offset = child.rows.length;
 		await child.rpc("prompt", { message: "/fixture-inspect" });
-		const row = await child.waitFor(() => child.rows.find(row => row.message?.startsWith?.("fixture:")));
-		const info = JSON.parse(row.message.slice("fixture:".length));
-		assert.equal(info.source, "builtin");
-		assert.equal(info.sameExecute, true);
-	});
+		const row = await child.waitFor(() => child.rows.slice(offset).find(row => row.message?.startsWith?.("fixture:")));
+		return JSON.parse(row.message.slice("fixture:".length));
+	};
+	expectGeneration(1, "registered", { tool: "managed-local", user: "managed-local" });
+	let info = await inspect();
+	assert.equal(info.source, "builtin");
+	assert.equal(info.sameExecute, false);
+	assert.equal(info.userHooks, 0);
+	assert.deepEqual(info.active, info.previousActive);
 
-	test(`Pi ${version}: a same-ID root replacement revokes readiness without affecting another SDK session`, { skip: !root, timeout: 15_000 }, async t => {
-		const child = await rpcChild(t, root, `
+	fs.writeFileSync(child.role, fixture("role"));
+	child.guardPreference(false);
+	await child.rpc("prompt", { message: "/fixture-reload" });
+	expectGeneration(2, "disabled", { tool: "external", user: "extension-hook" });
+	info = await inspect();
+	assert.notEqual(info.source, "builtin");
+	assert.equal(info.sameExecute, true);
+	assert.equal(info.userHooks, 1);
+	assert.deepEqual(info.active, info.previousActive);
+	assert.equal((await child.rpc("bash", { command: "fixture-only" })).output, "fixture hook result");
+
+	fs.writeFileSync(child.role, fixture("local"));
+	child.guardPreference(true);
+	await child.rpc("prompt", { message: "/fixture-reload" });
+	expectGeneration(3, "registered", { tool: "managed-local", user: "managed-local" });
+});
+
+test("Pi 1.8: an excluded Bash tool stays unavailable", { timeout: 15_000 }, async t => {
+	const child = await rpcChild(t, fixture("local"), { mac: true, tools: "read" });
+	await child.rpc("get_state");
+	assert.deepEqual(child.notices().at(-1)?.bash, { tool: "unavailable", user: "managed-local" });
+});
+
+test("Pi 1.8: an SDK base Bash with builtin metadata is not local, and needs no helper", { timeout: 15_000 }, async t => {
+	const child = await rpcChild(t, fixture("sdk"), { mac: true, missingHelper: true });
+	await child.rpc("get_state");
+	assert.deepEqual(child.notices().at(-1)?.bash, { tool: "external", user: "external" });
+	await child.rpc("prompt", { message: "/fixture-inspect" });
+	const row = await child.waitFor(() => child.rows.find(row => row.message?.startsWith?.("fixture:")));
+	const info = JSON.parse(row.message.slice("fixture:".length));
+	assert.equal(info.source, "builtin");
+	assert.equal(info.sameExecute, true);
+});
+
+test("Pi 1.8: a same-ID root replacement revokes readiness without affecting another SDK session", { timeout: 15_000 }, async t => {
+	const child = await rpcChild(t, `
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from '@earendil-works/pi-coding-agent';
 import { join } from 'node:path';
 export default pi => {
@@ -240,71 +238,70 @@ export default pi => {
     } finally { session.dispose(); }
   } });
 };`, { persistent: true });
-		const initial = await child.rpc("get_state");
-		await child.rpc("prompt", { message: framePrompt(child.token, randomUUID(), "/fixture-side-session") });
-		const row = await child.waitFor(() => child.rows.find(row => row.message?.startsWith?.("fixture:")));
-		assert.deepEqual(JSON.parse(row.message.slice("fixture:".length)), {
-			sameId: true, unchangedPrompt: true, extensions: 0, notices: [],
-		});
-		await child.waitFor(() => child.rows.find(row => row.message?.startsWith?.("mpep:subagent-command-work:")));
-		assert.deepEqual(child.notices(), [
-			{ generation: 1, phase: "loading" },
-			{ generation: 1, phase: "ready", guard: "registered", bash: null },
-		]);
-		await child.rpc("switch_session", { sessionPath: initial.sessionFile });
-		assert.equal((await child.rpc("get_state")).sessionId, initial.sessionId);
-		assert.deepEqual(child.notices().slice(2), [
-			{ generation: 2, phase: "loading" },
-			{ generation: 2, phase: "ready", guard: "registered", bash: null },
-		]);
+	const initial = await child.rpc("get_state");
+	await child.rpc("prompt", { message: framePrompt(child.token, randomUUID(), "/fixture-side-session") });
+	const row = await child.waitFor(() => child.rows.find(row => row.message?.startsWith?.("fixture:")));
+	assert.deepEqual(JSON.parse(row.message.slice("fixture:".length)), {
+		sameId: true, unchangedPrompt: true, extensions: 0, notices: [],
 	});
+	await child.waitFor(() => child.rows.find(row => row.message?.startsWith?.("mpep:subagent-command-work:")));
+	assert.deepEqual(child.notices(), [
+		{ generation: 1, phase: "loading" },
+		{ generation: 1, phase: "ready", guard: "registered", bash: null },
+	]);
+	await child.rpc("switch_session", { sessionPath: initial.sessionFile });
+	assert.equal((await child.rpc("get_state")).sessionId, initial.sessionId);
+	assert.deepEqual(child.notices().slice(2), [
+		{ generation: 2, phase: "loading" },
+		{ generation: 2, phase: "ready", guard: "registered", bash: null },
+	]);
+});
 
-	test(`Pi ${version}: a no-op first guard load refuses the parent handshake without sending a prompt`, { skip: !root, timeout: 15_000 }, async t => {
-		const child = await rpcChild(t, root, "export default () => {};", { noOpGuard: true });
-		const client = new RpcSubprocess(process.cwd(), []);
-		const proc = child.attachClient(client);
-		const write = t.mock.method(proc.stdin, "write");
-		await assert.rejects(client.handshake(proc, AbortSignal.timeout(8_000)), /process exited|did not confirm/);
-		assert.deepEqual(write.mock.calls.map(call => JSON.parse(call.arguments[0]).type), ["get_state"]);
-		assert.deepEqual(child.notices(), []);
-	});
+test("Pi 1.8: a no-op first guard load refuses the parent handshake without sending a prompt", { timeout: 15_000 }, async t => {
+	const child = await rpcChild(t, "export default () => {};", { noOpGuard: true });
+	const client = new RpcSubprocess(process.cwd(), []);
+	const proc = child.attachClient(client);
+	const write = t.mock.method(proc.stdin, "write");
+	await assert.rejects(client.handshake(proc, AbortSignal.timeout(8_000)), /process exited|did not confirm/);
+	assert.deepEqual(write.mock.calls.map(call => JSON.parse(call.arguments[0]).type), ["get_state"]);
+	assert.deepEqual(child.notices(), []);
+});
 
-	test(`Pi ${version}: a missing adapter does not serve state`, { skip: !root, timeout: 15_000 }, async t => {
-		const child = await rpcChild(t, root, "export default () => {};", { mac: true, withAdapter: false });
-		const id = child.send("get_state");
-		assert.equal((await child.closed)[0], 1, child.stderr());
-		assert.match(child.stderr(), /macOS Bash adapter/);
-		assert.ok(!child.rows.some(row => row.id === id && row.type === "response"));
-		assert.ok(!child.notices().some(notice => notice.phase === "ready"));
-	});
+test("Pi 1.8: a missing adapter does not serve state", { timeout: 15_000 }, async t => {
+	const child = await rpcChild(t, "export default () => {};", { mac: true, withAdapter: false });
+	const id = child.send("get_state");
+	assert.equal((await child.closed)[0], 1, child.stderr());
+	assert.match(child.stderr(), /macOS Bash adapter/);
+	assert.ok(!child.rows.some(row => row.id === id && row.type === "response"));
+	assert.ok(!child.notices().some(notice => notice.phase === "ready"));
+});
 
-	test(`Pi ${version}: reload resolution failure retires the already-started guard generation`, { skip: !root, timeout: 15_000 }, async t => {
-		const child = await rpcChild(t, root, fixture("local"));
-		await child.rpc("get_state");
-		assert.deepEqual(child.notices().at(-1), { generation: 1, phase: "ready", guard: "registered", bash: null });
-		fs.renameSync(child.finalGuard, `${child.finalGuard}.unavailable`);
-		child.send("prompt", { message: "/fixture-reload" });
-		assert.equal((await child.closed)[0], 1, child.stderr());
-		assert.match(child.stderr(), /final managed delete-guard entry/);
-		assert.deepEqual(child.notices().at(-1), { generation: 2, phase: "loading" });
-	});
+test("Pi 1.8: reload resolution failure retires the already-started guard generation", { timeout: 15_000 }, async t => {
+	const child = await rpcChild(t, fixture("local"));
+	await child.rpc("get_state");
+	assert.deepEqual(child.notices().at(-1), { generation: 1, phase: "ready", guard: "registered", bash: null });
+	fs.renameSync(child.finalGuard, `${child.finalGuard}.unavailable`);
+	child.send("prompt", { message: "/fixture-reload" });
+	assert.equal((await child.closed)[0], 1, child.stderr());
+	assert.match(child.stderr(), /final managed delete-guard entry/);
+	assert.deepEqual(child.notices().at(-1), { generation: 2, phase: "loading" });
+});
 
-	test(`Pi ${version}: a reload that now needs an unavailable helper retires instead of reusing readiness`, { skip: !root, timeout: 15_000 }, async t => {
-		const child = await rpcChild(t, root, fixture("role"), { mac: true, missingHelper: true });
-		await child.rpc("get_state");
-		assert.deepEqual(child.notices().at(-1)?.bash, { tool: "external", user: "extension-hook" });
-		fs.writeFileSync(child.role, fixture("local"));
-		child.send("prompt", { message: "/fixture-reload" });
-		assert.equal((await child.closed)[0], 1, child.stderr());
-		assert.match(child.stderr(), /missing-group-helper/);
-		assert.deepEqual(child.notices().at(-1), { generation: 2, phase: "loading" });
-	});
-}
+test("Pi 1.8: a reload that now needs an unavailable helper retires instead of reusing readiness", { timeout: 15_000 }, async t => {
+	const child = await rpcChild(t, fixture("role"), { mac: true, missingHelper: true });
+	await child.rpc("get_state");
+	assert.deepEqual(child.notices().at(-1)?.bash, { tool: "external", user: "extension-hook" });
+	fs.writeFileSync(child.role, fixture("local"));
+	child.send("prompt", { message: "/fixture-reload" });
+	assert.equal((await child.closed)[0], 1, child.stderr());
+	assert.match(child.stderr(), /missing-group-helper/);
+	assert.deepEqual(child.notices().at(-1), { generation: 2, phase: "loading" });
+});
 
-test("Pi 1.6: the filtered MCP bridge is validated each generation and diagnostics reach the parent", {
-	skip: !process.env.MPEP_TEST_PI_16, timeout: 20_000,
+test("Pi 1.8: the filtered MCP bridge is validated each generation and diagnostics reach the parent", {
+	timeout: 20_000,
 }, async (t) => {
-	const child = await rpcChild(t, process.env.MPEP_TEST_PI_16, `
+	const child = await rpcChild(t, `
 import { DefaultResourceLoader } from '@earendil-works/pi-coding-agent';
 let omit = false;
 const read = DefaultResourceLoader.prototype.getExtensions;

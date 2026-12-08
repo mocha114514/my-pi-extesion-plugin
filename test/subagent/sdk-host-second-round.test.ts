@@ -1,20 +1,12 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { registerHooks } from "node:module";
 import path from "node:path";
 import test from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
-test("Pi 1.6 handles a command in the supervised child, then continues the same warm session", {
-	skip: !process.env.MPEP_TEST_PI_16, timeout: 35_000,
-}, async t => {
-	// Load the extension against the actual 1.6 SDK before it is first imported, just
-	// as a host extension loader binds its SDK. argv[1] remains this embedding app.
-	const sdk = pathToFileURL(path.join(process.env.MPEP_TEST_PI_16!, "dist", "index.js")).href;
-	const hook = registerHooks({ resolve(name, context, next) {
-		return name === "@earendil-works/pi-coding-agent" ? { url: sdk, shortCircuit: true } : next(name, context);
-	} });
-	t.after(() => hook.deregister());
+const piRoot = fileURLToPath(new URL("../", import.meta.resolve("@earendil-works/pi-coding-agent")));
+
+test("Pi 1.8 handles a command in the supervised child, then continues the same warm session", { timeout: 35_000 }, async t => {
 	const { sandbox } = await import("./helpers/lifecycle-runner.ts");
 	const { agentsDir } = await import("../../mpep/subagent/paths.ts");
 	const { InstancePool } = await import("../../mpep/subagent/pool.ts");
@@ -22,7 +14,7 @@ test("Pi 1.6 handles a command in the supervised child, then continues the same 
 	const { root, runner } = sandbox(t);
 	const r = runner();
 	const launch = getPiInvocation([]);
-	assert.ok(launch.args.includes(path.join(process.env.MPEP_TEST_PI_16!, "dist", "bundle", "rpc-entry.js")));
+	assert.ok(launch.args.includes(path.join(piRoot, "dist", "bundle", "rpc-entry.js")));
 	const add = t.mock.method(InstancePool.prototype, "add");
 	const extensionFile = path.join(root, "local-command.mjs");
 	fs.writeFileSync(extensionFile, `export default pi => {
@@ -34,9 +26,11 @@ test("Pi 1.6 handles a command in the supervised child, then continues the same 
 	const id = "plain-rpc-real";
 	await r.emit("session_start");
 	try {
-		await r.call("subagent", { agent: "plain-rpc", name: "real", task: "/local-only" });
-		const instance = add.mock.calls.at(-1)!.arguments[0];
+		const launched = await r.call("subagent", { agent: "plain-rpc", name: "real", task: "/local-only" });
+		const instance = add.mock.calls.at(-1)?.arguments[0];
+		assert.ok(instance, launched.content[0].text);
 		const writer = instance.client;
+		assert.ok(writer, "dispatch must have a live child to reuse");
 		for (let round = 0; round < 2; round++) {
 			if (round) await r.call("subagent", { instance: id, task: "/local-only" });
 			await instance.runPromise;

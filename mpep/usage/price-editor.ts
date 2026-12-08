@@ -197,7 +197,7 @@ export class PriceEditor implements Component, Focusable {
 		const name = stripTerminalSequences(
 			`${target.provider}/${target.model}`,
 		).replace(/[\r\n\t]/g, " ");
-		const content = new Text(theme.bold(name), 0, 0).render(inner);
+		const content = [...new Text(theme.bold(name), 0, 0).render(inner)];
 		content.push(theme.fg("dim", "USD / 1M tokens"));
 		const status =
 			this.error ||

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
+import { attachWorkerId } from "../../mpep/christina-mode/protocol.ts";
 import { ReloadWatch } from "../../mpep/christina-mode/reload-watch.ts";
 import { claimForeground, forgetForegroundArchive, getSharedLifecycle, pendingFleetHandoff, releaseForeground, suspendForeground } from "../../mpep/christina-mode/foreground-lifecycle.ts";
 import { buildWorkerSessionKey } from "../../mpep/christina-mode/paths.ts";
@@ -57,7 +58,10 @@ test("parked activation requires the same session and storage key, not just a re
 	const ctx = { hasUI: true, mode: "tui", sessionManager: manager } as unknown as ExtensionContext;
 	const key = buildWorkerSessionKey(sessionId, undefined, "old-token");
 	const activation = { persistEntry: true, key };
-	const notices = ["[Christina w1] parked notice"];
+	const notices = [attachWorkerId("w1", {
+		eventType: "worker_finished", elapsedSeconds: 0, hasTextOutput: false,
+		summary: "parked notice", nextActions: [],
+	})];
 	const parked = shared.lateReload = {
 		key, sessionManager: ctx.sessionManager, sessionId, activation, notices, stopped: Promise.resolve(),
 	};

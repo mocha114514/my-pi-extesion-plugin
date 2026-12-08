@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { registerChristinaTools } from "../../mpep/christina-mode/tools.ts";
 import type { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/index.ts";
 import { ChristinaRpcClient } from "../../mpep/christina-mode/rpc-client.ts";
@@ -128,7 +128,7 @@ test("real isolated Pi: tree provenance, actual RPC shapes, and no turns across 
 		},
 	});
 	const readStatus = (args: Record<string, unknown>) => tools.get("christina_status")!.execute(
-		"tool-history", { workerId: "w1", ...args }, undefined, undefined, {} as ExtensionContext,
+		"tool-history", { workerId: "w1", ...args }, undefined, undefined, {} as ExtensionToolContext,
 	);
 	const textOf = (result: Awaited<ReturnType<typeof readStatus>>) => result.content[0]?.type === "text" ? result.content[0].text : "";
 	const archiveBeforeRead = readFileSync(file, "utf8");

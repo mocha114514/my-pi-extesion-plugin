@@ -4,16 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import * as legacy from "@earendil-works/pi-coding-agent";
+import { fileURLToPath } from "node:url";
+import * as sdk from "@earendil-works/pi-coding-agent";
 
-const currentRoot = process.env.MPEP_TEST_PI_16;
+const piRoot = fileURLToPath(new URL("../", import.meta.resolve("@earendil-works/pi-coding-agent")));
 const bridge = fileURLToPath(new URL("../../mpep/subagent/child-mcp.ts", import.meta.url));
 const guard = fileURLToPath(new URL("../../mpep/delete-guard/index.ts", import.meta.url));
 const discovery = ["builtin:tool-search", "builtin:codemode"];
-const currentBuiltins = currentRoot
-	? (await import(pathToFileURL(join(currentRoot, "dist", "extensions", "index.js")).href)).builtInExtensions
-	: [];
+const { builtInExtensions } = await import(new URL("./extensions/index.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href);
 const selected = "mcp__selected__sample";
 const unselected = "mcp__unselected__sample";
 const reachabilityWarning = /MCP tools are only reachable.*neither is active/;
@@ -41,7 +39,7 @@ function setEnv(t, key, value) {
 	});
 }
 
-function fixture(t, { root, exposure = "deferred", autoEnableCodemode, server = "selected", assetOverride = false }) {
+function fixture(t, { exposure = "deferred", autoEnableCodemode, server = "selected", assetOverride = false }) {
 	const cwd = mkdtempSync(join(tmpdir(), "mpep-mcp-test-"));
 	const sessions = [];
 	fixtures.set(t, sessions);
@@ -60,7 +58,7 @@ function fixture(t, { root, exposure = "deferred", autoEnableCodemode, server = 
 		}
 	});
 	setEnv(t, "PI_CODING_AGENT_DIR", cwd);
-	const assets = assetOverride ? join(cwd, "assets-override") : root;
+	const assets = assetOverride ? join(cwd, "assets-override") : piRoot;
 	if (assetOverride) {
 		const decoy = join(assets, "dist", "extensions", "mcp");
 		mkdirSync(decoy, { recursive: true });
@@ -98,14 +96,14 @@ async function expectRegistered(session, name) {
 	assert.ok(all(session).includes(name), `Missing ${name}: ${all(session).join(", ")}`);
 }
 
-async function start(t, sdk, cwd, options = {}) {
-	const { paths = [], factory, extensionsOverride, allowLoadErrors = false, ...toolOptions } = options;
+async function start(t, cwd, options = {}) {
+	const { paths = [], factory, extensionsOverride, ...toolOptions } = options;
 	const settingsManager = sdk.SettingsManager.inMemory();
 	const resourceLoader = new sdk.DefaultResourceLoader({
 		cwd, agentDir: cwd, settingsManager, extensionsOverride,
 		additionalExtensionPaths: paths,
 		extensionFactories: [
-			...(sdk === legacy ? [] : currentBuiltins),
+			...builtInExtensions,
 			...(factory ? [{ name: "mcp-test", factory }] : []),
 		],
 		disabledBuiltinExtensions: ["mcp"],
@@ -117,7 +115,7 @@ async function start(t, sdk, cwd, options = {}) {
 		sessionManager: sdk.SessionManager.inMemory(cwd),
 	});
 	fixtures.get(t).push(session);
-	if (!allowLoadErrors) assert.deepEqual(extensionsResult.errors, []);
+	assert.deepEqual(extensionsResult.errors, []);
 	const notifications = [];
 	const hookErrors = [];
 	await session.bindExtensions({
@@ -126,32 +124,18 @@ async function start(t, sdk, cwd, options = {}) {
 		uiContext: { ...session._extensionRunner.getUIContext(), notify: (message) => notifications.push(message) },
 	});
 	assert.deepEqual(hookErrors, []);
-	return { session, notifications, errors: extensionsResult.errors };
+	return { session, notifications };
 }
 
-const legacyRoot = fileURLToPath(new URL("../", import.meta.resolve("@earendil-works/pi-coding-agent")));
-test("Pi 0.85.1: a managed MCP request fails closed without changing the legacy registry", { timeout: 15_000 }, async (t) => {
-	const cwd = fixture(t, { root: legacyRoot });
-	const refresh = legacy.AgentSession.prototype._refreshToolRegistry;
-	const { session, errors } = await start(t, legacy, cwd, {
-		paths: [bridge], tools: ["read"], customTools: [tool(unselected)], allowLoadErrors: true,
-	});
-	assert.match(errors.find((error) => error.path === bridge)?.error ?? "", /createMcpExtension support/);
-	assert.equal(legacy.AgentSession.prototype._refreshToolRegistry, refresh);
-	assert.deepEqual(session.getActiveToolNames(), ["read"]);
-	assert.ok(!all(session).includes(unselected));
-});
+const rpcTimeout = { timeout: 20_000 };
 
-const current = currentRoot && await import(pathToFileURL(join(currentRoot, "dist", "index.js")).href);
-const pi16 = { skip: !current, timeout: 20_000 };
-
-test("Pi 1.6: only an exact bridge receives registry policy, using the real host despite an asset override", pi16, async (t) => {
-	const cwd = fixture(t, { root: currentRoot, assetOverride: true });
+test("Pi 1.8: only an exact bridge receives registry policy, using the real host despite an asset override", rpcTimeout, async (t) => {
+	const cwd = fixture(t, { assetOverride: true });
 	const sdkOptions = {
 		paths: discovery, tools: ["read"], customTools: [tool(unselected)],
 		factory: (pi) => pi.registerCommand("mcp", { description: "Unrelated command", async handler() {} }),
 	};
-	const { session: before } = await start(t, current, cwd, sdkOptions);
+	const { session: before } = await start(t, cwd, sdkOptions);
 	const expectNativeSdkPolicy = (session) => {
 		assert.deepEqual(session.getActiveToolNames(), ["read"]);
 		assert.ok(all(session).includes(unselected), "ordinary SDK keeps Pi's implicit MCP registration");
@@ -159,7 +143,7 @@ test("Pi 1.6: only an exact bridge receives registry policy, using the real host
 	};
 	expectNativeSdkPolicy(before);
 	let removeBridge = false;
-	const { session: managed, notifications } = await start(t, current, cwd, {
+	const { session: managed, notifications } = await start(t, cwd, {
 		paths: [...discovery, bridge, guard], tools: ["read"], customTools: [tool(unselected)],
 		extensionsOverride: (result) => removeBridge
 			? { ...result, extensions: result.extensions.filter((ext) => ext.path !== bridge) }
@@ -175,7 +159,7 @@ test("Pi 1.6: only an exact bridge receives registry policy, using the real host
 	// Refresh a preexisting instance and construct another one after installation.
 	await before.reload();
 	expectNativeSdkPolicy(before);
-	const { session: later } = await start(t, current, cwd, sdkOptions);
+	const { session: later } = await start(t, cwd, sdkOptions);
 	expectNativeSdkPolicy(later);
 
 	// A real reload rebinds the bridge; a reload without it restores native policy.
@@ -187,12 +171,12 @@ test("Pi 1.6: only an exact bridge receives registry policy, using the real host
 	expectNativeSdkPolicy(managed);
 });
 
-test("Pi 1.6: selected direct MCP tools are active under an allowlist and retain hashed-name labels", pi16, async (t) => {
+test("Pi 1.8: selected direct MCP tools are active under an allowlist and retain hashed-name labels", rpcTimeout, async (t) => {
 	const server = "long_" + "s".repeat(65);
-	const cwd = fixture(t, { root: currentRoot, exposure: "direct", server });
+	const cwd = fixture(t, { exposure: "direct", server });
 	const prefix = `mcp__${server}__`.slice(0, 55);
 	const unrelated = [prefix + "_00000000", unselected, "read_mcp_resource"];
-	const { session } = await start(t, current, cwd, {
+	const { session } = await start(t, cwd, {
 		paths: [...discovery, bridge, guard], tools: ["read"], customTools: unrelated.map((name) => tool(name)),
 	});
 	const labels = globalThis[Symbol.for("mpep.mcpToolLabels.v1")];
@@ -238,9 +222,9 @@ for (const { name, exposure, autoEnableCodemode, tools, excludeTools, customTool
 		customTools: [tool("codemode", { reachesTools: () => "all" })],
 	},
 ]) {
-	test(`Pi 1.6: ${name}`, pi16, async (t) => {
-		const cwd = fixture(t, { root: currentRoot, exposure, autoEnableCodemode });
-		const { session, notifications } = await start(t, current, cwd, {
+	test(`Pi 1.8: ${name}`, rpcTimeout, async (t) => {
+		const cwd = fixture(t, { exposure, autoEnableCodemode });
+		const { session, notifications } = await start(t, cwd, {
 			paths: [...discovery, bridge, guard], tools, excludeTools, customTools,
 		});
 		await expectRegistered(session, selected);

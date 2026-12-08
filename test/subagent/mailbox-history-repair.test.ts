@@ -52,12 +52,14 @@ function history(instance: Instance, file: string | Buffer): void {
 }
 
 function writer() {
-	return {
-		alive: true,
+	let alive = true;
+	const stub = {
+		get alive() { return alive; },
 		observeSpawn() {}, revokeStartup() {},
-		hasConfirmedExit() { return !this.alive; },
-		async stopAndConfirm() { this.alive = false; },
-	} as unknown as RpcSubprocess;
+		hasConfirmedExit() { return !alive; },
+		async stopAndConfirm() { alive = false; },
+	};
+	return stub as unknown as RpcSubprocess;
 }
 
 function storageFailure() { return Object.assign(new Error("Simulated storage failure"), { code: "EIO" }); }

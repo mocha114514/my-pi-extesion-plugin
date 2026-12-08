@@ -60,7 +60,7 @@ test("Pi SDK marks interrupted checks as actual tool errors and direct dispose r
 
 	const args = { instance: failed.meta.id };
 	const check = one.session.getToolDefinition("subagent_check")!;
-	const result = await check.execute("check", args, undefined, undefined, one.session.extensionRunner.createContext());
+	const result = await check.execute("check", args, undefined, undefined, one.session.extensionRunner.createToolContext("check", undefined));
 	// Exercise the actual agent hook with the fields Pi consumes here, without a provider call.
 	const processed = await one.session.agent.afterToolCall!({
 		toolCall: { type: "toolCall", id: "check", name: "subagent_check", arguments: args },
@@ -80,7 +80,7 @@ test("Pi SDK marks interrupted checks as actual tool errors and direct dispose r
 	assert.equal(await one.pool.reapInBackground(), true);
 	assert.equal(two.pool.ownershipState(untouched), "owned");
 	const listed = await two.session.getToolDefinition("subagent_list")!.execute(
-		"list", {}, undefined, undefined, two.session.extensionRunner.createContext(),
+		"list", {}, undefined, undefined, two.session.extensionRunner.createToolContext("list", undefined),
 	);
 	assert.match(JSON.stringify(listed.content), /test-other/);
 });

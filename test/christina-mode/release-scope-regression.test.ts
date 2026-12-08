@@ -6,7 +6,7 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { inspectPosixChristinaGroup } from "../../mpep/christina-mode/process-posix-proof.mjs";
+import { inspectPosixChristinaGroup } from "./helpers/posix-guardian.ts";
 import { parseDarwinProcessTable, parseLinuxPosixStat, posixProcMountIdentity } from "../../mpep/christina-mode/process-posix-table.mjs";
 import { launchWindowsChristinaProcess } from "../../mpep/christina-mode/process-windows.ts";
 import {
@@ -279,7 +279,7 @@ test("MCP ownership follows only the selected stdio transport across extension r
 	assert.equal(ownsMcpChild(sideChildren[0].pid!), false);
 	assert.equal(ownsMcpChild(initial.pid!), true);
 	const delegated = keep(startConnection(new Connection(() => ({
-		start() { return this.child = new Transport().start(); },
+		start(this: { child?: ChildProcess }): ChildProcess { return this.child = new Transport().start(); },
 	}))));
 	assert.equal(ownsMcpChild(delegated.pid!), false, "a different transport cannot borrow the exact child's identity");
 	const reopened = keep(await connection.reconnect());

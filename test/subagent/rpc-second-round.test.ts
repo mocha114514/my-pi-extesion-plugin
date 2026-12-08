@@ -82,8 +82,8 @@ function fixture(t: TestContext, structured = false, task = "Do the task", token
 		kills: () => kill.mock.callCount(),
 		probes: () => probes,
 		setState: (value: object | undefined) => { state = value; },
-		ack(disposition?: string) {
-			send({ type: "response", command: "prompt", id: prompts.at(-1)?.id, success: true, data: disposition ? { disposition } : undefined });
+		ack(disposition: "started" | "handled") {
+			send({ type: "response", command: "prompt", id: prompts.at(-1)?.id, success: true, data: { disposition } });
 		},
 		startNext(task: string) {
 			commitDispatch(pool, instance, { ...instance.meta, task, status: "running", lastError: undefined });
@@ -92,7 +92,7 @@ function fixture(t: TestContext, structured = false, task = "Do the task", token
 		end(reason: string, text = "") {
 			state = { isStreaming: false };
 			send({ type: "agent_end", messages: [{ role: "assistant", stopReason: reason, content: [{ type: "text", text }] }] });
-			send({ type: "agent_settled" });
+			send({ type: "agent_settled", aborted: reason === "aborted" });
 		},
 		async tick(count = 1, ms = 500) {
 			await flush();
@@ -163,12 +163,12 @@ for (const task of ["/ask late", "plain input handled by a hook\nwith another li
 			notice(message);
 		});
 		await session.prompt(run.prompts[0]!.message, { source: "rpc" });
-		run.ack(); // Pi 0.85's bare receipt applies to plain handled input as well.
+		run.ack("handled");
 		await run.tick(60);
 		assert.equal(run.instance.meta.status, "running", "elapsed idle time cannot discharge a pending input");
 		gate.resolve();
 		await run.tick(3);
-		assert.equal(run.prompts.length, 1, "a bare receipt must not nudge a handled input's derived turn");
+		assert.equal(run.prompts.length, 1, "a handled receipt must not nudge the input's derived turn");
 		await run.instance.runPromise;
 		assert.equal(run.instance.finalOutput, "actual late answer");
 
@@ -190,25 +190,23 @@ for (const task of ["/ask late", "plain input handled by a hook\nwith another li
 	});
 }
 
-for (const disposition of ["handled", undefined]) {
-	test(`a ${disposition ?? "legacy bare"} reply after a derived turn never triggers a second prompt`, async t => {
-		const run = fixture(t, true, "/ask Do the work");
-		run.send({ type: "turn_start" });
-		run.setState({ isStreaming: true });
-		await run.tick(1, 600_000);
-		assert.equal(run.probes(), 1);
-		assert.equal(run.kills(), 0);
-		run.end("stop", "derived answer");
-		await run.tick(20);
-		assert.equal(run.instance.meta.status, "running", "the command handler has not replied yet");
-		run.ack(disposition);
-		await run.tick(2);
-		assert.equal(run.prompts.length, 1);
-		await run.instance.runPromise;
-		assert.match(run.instance.finalOutput, /^derived answer\b/);
-		assert.doesNotMatch(run.notices.join(""), /no model turn/);
-	});
-}
+test("a handled reply after a derived turn never triggers a second prompt", async t => {
+	const run = fixture(t, true, "/ask Do the work");
+	run.send({ type: "turn_start" });
+	run.setState({ isStreaming: true });
+	await run.tick(1, 600_000);
+	assert.equal(run.probes(), 1);
+	assert.equal(run.kills(), 0);
+	run.end("stop", "derived answer");
+	await run.tick(20);
+	assert.equal(run.instance.meta.status, "running", "the command handler has not replied yet");
+	run.ack("handled");
+	await run.tick(2);
+	assert.equal(run.prompts.length, 1);
+	await run.instance.runPromise;
+	assert.match(run.instance.finalOutput, /^derived answer\b/);
+	assert.doesNotMatch(run.notices.join(""), /no model turn/);
+});
 
 test("a normal model prompt can still request its missing submission exactly once", async t => {
 	const run = fixture(t, true);
@@ -275,14 +273,14 @@ for (const structured of [false, true]) {
 	});
 }
 
-test("Pi 0.85's terminal aborted message suppresses earlier assistant prose", async t => {
+test("an aborted Pi run suppresses earlier assistant prose", async t => {
 	const run = fixture(t);
-	run.ack();
+	run.ack("started");
 	run.send({ type: "agent_end", messages: [
 		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "old prose" }] },
 		{ role: "assistant", stopReason: "aborted", content: [] },
 	] });
-	run.send({ type: "agent_settled" });
+	run.send({ type: "agent_settled", aborted: true });
 	await run.tick(2);
 	await run.instance.runPromise;
 	assert.equal(run.instance.finalOutput, "");

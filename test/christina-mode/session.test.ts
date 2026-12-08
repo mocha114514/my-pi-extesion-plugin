@@ -11,12 +11,13 @@ import {
 	CHRISTINA_PROTOCOL_SOURCE,
 	CHRISTINA_PROTOCOL_VERSION,
 	type ChristinaWakeupBatchEnvelope,
+	type ChristinaNoticeEvent,
 } from "../../mpep/christina-mode/protocol.ts";
 import { ReloadWatch } from "../../mpep/christina-mode/reload-watch.ts";
 import type { ChristinaUnreadEvent } from "../../mpep/christina-mode/unread-events.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { AgentSession, InteractiveMode, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { InteractiveMode, type BeforeAgentStartUserEvent, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 function parseWakeupBatch(raw: string): ChristinaWakeupBatchEnvelope {
 	const parsed = JSON.parse(raw) as ChristinaWakeupBatchEnvelope;
@@ -67,7 +68,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		const { ChristinaWorkerManager } = await import("../../mpep/christina-mode/worker/index.ts");
 		const { writePluginStates } = await import("../../mpep/manager/preferences.ts");
 		const notices: string[] = [];
-		const deliveries: { triggerTurn: boolean }[] = [];
+		const deliveries: { triggerTurn: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" }[] = [];
 		const stateEntry = (enabled: boolean) => ({ type: "custom", customType: "mpep-christina-mode-state", data: { enabled } });
 		const newManager = (ephemeral: boolean) => {
 			const entries = [stateEntry(true)];
@@ -81,7 +82,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		const open = async (reason: string, ephemeral = false, excludeTool = false, options: {
 			mode?: "print" | "tui"; independent?: boolean; deferStart?: boolean;
 			expectInactive?: boolean; expectWarning?: RegExp;
-			failPreBind?: boolean; install?: typeof install; promptSession?: { isIdle: boolean };
+			failPreBind?: boolean; install?: typeof install;
 			customOverlay?: boolean; readModel?: () => ExtensionContext["model"];
 		} = {}) => {
 			const warnings: string[] = [];
@@ -108,7 +109,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 					return active;
 				},
 				setActiveTools: (names: string[]) => { active = names.filter(name => !excludeTool || name !== "christina_control"); },
-				sendMessage: (message: { content: string }, options: { triggerTurn: boolean }) => {
+				sendMessage: (message: { content: string }, options: typeof deliveries[number]) => {
 					notices.push(message.content);
 					deliveries.push(options);
 				},
@@ -116,7 +117,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 			};
 			const ctx = {
 				hasUI: options.mode !== "print", mode: options.mode ?? "tui", cwd: dir,
-				isIdle: () => options.promptSession?.isIdle ?? true,
+				isIdle: () => true,
 				get model() { return options.readModel?.(); },
 				ui: {
 					notify: (message: string) => warnings.push(message), theme,
@@ -213,8 +214,11 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		const second = await host.identity("w2");
 		assert.notEqual(first.pid, second.pid);
 		const reports = ["w1", "w2"];
+		type CompletionWithOutput = Extract<ChristinaNoticeEvent, { eventType: "worker_finished" }> & { outputId: string };
 		const completionsFor = (workerId: string) => notices.flatMap(raw => parseWakeupBatch(raw).events)
-			.filter(event => event.eventType === "worker_finished" && event.workerId === workerId && event.outputId);
+			.filter((event): event is CompletionWithOutput =>
+				event.eventType === "worker_finished" && event.workerId === workerId && Boolean(event.outputId),
+			);
 		const receivedReport = (workerId: string) => completionsFor(workerId)[0];
 		const readReport = async (workerId: string, outputId: string) => {
 			const result = await host.call("christina_status", { workerId, view: "output", outputId });
@@ -223,7 +227,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		await Promise.all(reports.map(workerId => host.call("christina_send", { workerId, message: `report-${workerId}` })));
 		for (let n = 0; n < 100 && !reports.every(receivedReport); n++) await delay(30);
 		assert.ok(reports.every(receivedReport), notices.join("\n"));
-		for (const id of reports) assert.equal(await readReport(id, receivedReport(id)!.outputId!), `report-${id}`);
+		for (const id of reports) assert.equal(await readReport(id, receivedReport(id)!.outputId), `report-${id}`);
 
 		// A second normal completion must not slide the deadline; an approval
 		// bypasses the window without flushing the low-priority batch early.
@@ -250,21 +254,21 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		await host.manage("release", "w1");
 		await assert.rejects(() => host.call("christina_send", { workerId: "w1", message: "must not run" }), /wake/i);
 
-		await host.emit("before_agent_start", { systemPrompt: "test" });
+		// Pi 1.8 admits custom wakeups through the native before_agent_start hook.
+		const prompt: BeforeAgentStartUserEvent = {
+			type: "before_agent_start", messageType: "user", prompt: "fixture prompt", systemPrompt: "test",
+			systemPromptOptions: {
+				cwd: dir, selectedTools: [], hiddenTools: [], toolSnippets: {}, toolGuidelines: {},
+				promptGuidelines: [], appendSystemPrompt: "", sections: {}, contextFiles: [], skills: [],
+			},
+		};
+		await host.emit(prompt.type, prompt);
 		const beforePreflight = completionsFor("w2").length;
 		await host.call("christina_send", { workerId: "w2", message: "during-preflight" });
-		await delay(550);
-		assert.equal(completionsFor("w2").length, beforePreflight);
-		await host.emit("agent_start");
 		for (let n = 0; n < 50 && completionsFor("w2").length === beforePreflight; n++) await delay(30);
-		assert.equal(deliveries.at(-1)?.triggerTurn, true);
-		assert.equal(await readReport("w2", completionsFor("w2").at(-1)!.outputId!), "during-preflight");
-		await host.emit("input");
-		const beforeFailed = completionsFor("w2").length;
-		await host.call("christina_send", { workerId: "w2", message: "failed-preflight" });
-		for (let n = 0; n < 50 && completionsFor("w2").length === beforeFailed; n++) await delay(30);
-		assert.equal(deliveries.at(-1)?.triggerTurn, false);
-		assert.equal(await readReport("w2", completionsFor("w2").at(-1)!.outputId!), "failed-preflight");
+		assert.deepEqual(deliveries.at(-1), { triggerTurn: true, deliverAs: "steer" });
+		assert.equal(await readReport("w2", completionsFor("w2").at(-1)!.outputId), "during-preflight");
+		await host.emit("agent_settled", { type: "agent_settled", aborted: false });
 
 		const beforeReload = completionsFor("w2").length;
 		await host.call("christina_send", { workerId: "w2", message: "during-reload" });
@@ -277,7 +281,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		await reloaded.start();
 		host = reloaded;
 		for (let n = 0; n < 50 && completionsFor("w2").length === beforeReload; n++) await delay(30);
-		const hotOutputId = completionsFor("w2").at(-1)!.outputId!;
+		const hotOutputId = completionsFor("w2").at(-1)!.outputId;
 		assert.equal(await readReport("w2", hotOutputId), "during-reload");
 		assert.match(await host.summary("w1"), /released/i);
 		assert.deepEqual(await host.identity("w2"), second, "hot reload retained the original live process");
@@ -349,41 +353,16 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		assert.equal((await host.manage("create")).details.workerId, "w3");
 		await host.close("quit");
 
-		// The live prompt wrapper must survive the reload and ignore unrelated agent events.
-		const settlePrompt = new Map<string, () => void>();
-		const promptSession = Object.create(AgentSession.prototype, {
-			sessionManager: { value: managers[1] },
-			prompt: {
-				configurable: true,
-				value: (text: string) => new Promise<void>(resolve => { settlePrompt.set(text, resolve); }),
-			},
-		});
-		host = await open("startup", true, false, { promptSession });
+		// Retain both live writers across a reload of the ephemeral foreground.
+		host = await open("startup", true);
 		assert.equal((await host.manage("create")).details.workerId, "w1");
 		const ephemeralW1 = await host.identity("w1");
 		assert.equal((await host.manage("create")).details.workerId, "w2");
 		const ephemeralW2 = await host.identity("w2");
-		const oldPrompt = promptSession.prompt("old preflight");
 		await host.close("reload");
-		promptSession.prompt = (text: string) => new Promise<void>(resolve => { settlePrompt.set(text, resolve); });
-		try {
-			host = await open("reload", true, false, { promptSession });
-			assert.deepEqual(await host.identity("w1"), ephemeralW1);
-			assert.deepEqual(await host.identity("w2"), ephemeralW2, "a retained reload keeps both original worker processes");
-			const newPrompt = promptSession.prompt("new preflight");
-			settlePrompt.get("old preflight")!();
-			await oldPrompt;
-			await host.emit("agent_start");
-			await host.emit("agent_settled");
-			const beforeOverlap = completionsFor("w2").length;
-			await host.call("christina_send", { workerId: "w2", message: "overlapping-preflight" });
-			await delay(250);
-			assert.equal(completionsFor("w2").length, beforeOverlap);
-			settlePrompt.get("new preflight")!();
-			await newPrompt;
-			for (let n = 0; n < 50 && completionsFor("w2").length === beforeOverlap; n++) await delay(30);
-			assert.equal(await readReport("w2", completionsFor("w2").at(-1)!.outputId!), "overlapping-preflight");
-		} finally { for (const resolve of settlePrompt.values()) resolve(); }
+		host = await open("reload", true);
+		assert.deepEqual(await host.identity("w1"), ephemeralW1);
+		assert.deepEqual(await host.identity("w2"), ephemeralW2, "a retained reload keeps both original worker processes");
 
 		// An unavailable tool or a failed activation on reload is not a final exit.
 		const shuttingDown = getSharedLifecycle().fleet!;

@@ -53,7 +53,7 @@ class FixedLines implements Component {
 class ActivityGroupComponent extends Container {
 	private groupId: number;
 	private markdownTheme: MarkdownTheme;
-	private lastLines: string[] = [];
+	private lastLines: readonly string[] = [];
 	constructor(groupId: number, markdownTheme: MarkdownTheme) {
 		super();
 		this.groupId = groupId;
@@ -63,7 +63,7 @@ class ActivityGroupComponent extends Container {
 	// Native tool rows are invalidated by Pi, not by the summary's refresh path.
 	override invalidate(): void {}
 
-	override render(width: number): string[] {
+	override render(width: number): readonly string[] {
 		this.clear();
 		const group = turnStates.get(this.groupId);
 		if (!group) return [];
@@ -266,7 +266,7 @@ export function installActivityComponents(): () => void {
 		});
 	};
 	toolInternals.updateDisplay = display;
-	const render = function (this: ToolExecutionComponent, width: number): string[] {
+	const render = function (this: ToolExecutionComponent, width: number): readonly string[] {
 		return toolCallTurnMap.has((this as unknown as ToolInternals).toolCallId) ? [] : originalRender.call(this, width);
 	};
 	toolPrototype.render = render;
@@ -299,7 +299,7 @@ export function installActivityComponents(): () => void {
 	};
 	customPrototype.rebuild = customRebuild;
 
-	const customRender = function (this: CustomMessageComponent, width: number): string[] {
+	const customRender = function (this: CustomMessageComponent, width: number): readonly string[] {
 		const message = (this as unknown as CustomInternals).message;
 		const record = message && customClaims.get(customMessageKey(message.customType, message.timestamp));
 		if (!record) return inheritedCustomRender.call(this, width);

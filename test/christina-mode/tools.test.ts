@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { FleetSession } from "../../mpep/christina-mode/fleet-session.ts";
 import {
 	CHRISTINA_PROTOCOL_SOURCE,
@@ -20,7 +20,7 @@ import { WorkerApprovalBroker, type WorkerApprovalDelivery } from "../../mpep/ch
 import { ChristinaUnreadEvents } from "../../mpep/christina-mode/unread-events.ts";
 import { encodeDeleteRequest } from "../../mpep/shared/delete-approval.ts";
 
-const ctx = {} as ExtensionContext;
+const ctx = {} as ExtensionToolContext;
 type RegisteredTool = Parameters<ExtensionAPI["registerTool"]>[0];
 type WorkerStub = Partial<Pick<ChristinaWorkerManager,
 	"sendInstruction" | "getSnapshot" | "fetchTree" |
@@ -638,7 +638,7 @@ test("unread tool pages the real archived fleet across acknowledgments, new arri
 	assert.equal(lastShort.details.nextCursor, "long", "the byte budget deferred a body rather than dropping its event");
 
 	let reconstructed = "";
-	let cursor = lastShort.details.nextCursor;
+	let cursor: string | undefined = lastShort.details.nextCursor;
 	let offset: number | undefined;
 	let continued = 0;
 	const tail: string[] = [];
