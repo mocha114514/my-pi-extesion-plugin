@@ -1,26 +1,13 @@
-export interface OmissionDraft {
-	type: "context_edit";
-	targetId: string;
-	replacement: null;
-}
-
-export interface EditableBoundary {
-	entries: unknown[];
-	context: {
-		contextEntries: unknown[];
-	};
-}
+import type {
+	AgentBeforeSettleEvent,
+	BoundaryResult,
+	ContextEditEntryDraft,
+	ProjectedSessionEntry,
+	TurnEndEvent,
+} from "@earendil-works/pi-coding-agent";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-/** Older Pi versions emit turn_end without a persistent editing preview. */
-export function isEditableBoundary(value: unknown): value is EditableBoundary {
-	return isRecord(value) &&
-		Array.isArray(value.entries) &&
-		isRecord(value.context) &&
-		Array.isArray(value.context.contextEntries);
 }
 
 /**
@@ -48,26 +35,24 @@ export function isThinkingOnlyAssistantMessage(value: unknown): boolean {
 }
 
 /** Scan the full effective projection, including older retained responses. */
-export function collectThinkingOnlyOmissions(contextEntries: readonly unknown[]): OmissionDraft[] {
-	const drafts: OmissionDraft[] = [];
+export function collectThinkingOnlyOmissions(contextEntries: readonly ProjectedSessionEntry[]): ContextEditEntryDraft[] {
+	const drafts: ContextEditEntryDraft[] = [];
 	const seen = new Set<string>();
 
-	for (const entry of contextEntries) {
-		if (!isRecord(entry) || !isRecord(entry.sourceEntry)) continue;
-		const source = entry.sourceEntry;
-		if (source.type !== "message" || typeof source.id !== "string" || source.id.length === 0) continue;
+	for (const { sourceEntry, messages } of contextEntries) {
+		if (sourceEntry.type !== "message" || !sourceEntry.id) continue;
 		// Zero messages means an existing edit already omitted the source entry.
 		// Multi-message projections may contain other output: do not drop them.
-		if (!Array.isArray(entry.messages) || entry.messages.length !== 1) continue;
-		if (seen.has(source.id) || !isThinkingOnlyAssistantMessage(entry.messages[0])) continue;
+		if (messages.length !== 1) continue;
+		if (seen.has(sourceEntry.id) || !isThinkingOnlyAssistantMessage(messages[0])) continue;
 
-		seen.add(source.id);
-		drafts.push({ type: "context_edit", targetId: source.id, replacement: null });
+		seen.add(sourceEntry.id);
+		drafts.push({ type: "context_edit", targetId: sourceEntry.id, replacement: null });
 	}
 	return drafts;
 }
 
-export function buildCleanupBoundaryResult(event: EditableBoundary): { entries: unknown[] } | undefined {
+export function buildCleanupBoundaryResult(event: TurnEndEvent | AgentBeforeSettleEvent): BoundaryResult | undefined {
 	const omissions = collectThinkingOnlyOmissions(event.context.contextEntries);
 	if (omissions.length === 0) return undefined;
 

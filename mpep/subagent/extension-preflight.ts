@@ -289,7 +289,7 @@ export async function preflightRemoteExtension(
 					windows.authorize(child);
 				}
 			}
-			child.stdin?.end(); // Old Pi's inherited stdin is EOF, never the parent's terminal.
+			child.stdin?.end(); // Preflight inherits EOF, never the parent's terminal.
 			if (posix && child.pid !== undefined) await posix.authorize(stop, authorize);
 			const code = await Promise.race([exited, interrupted]);
 			await confirmDrain();

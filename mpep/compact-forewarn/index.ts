@@ -231,9 +231,7 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	});
 
 	pi.on("agent_settled", (event, ctx) => {
-		// SDK 0.85.1 lacks this newer flag; Pi 1.1.0 supplies it at runtime.
-		const aborted = "aborted" in event && event.aborted === true;
-		if (aborted) {
+		if (event.aborted) {
 			nativeContinuation.cancel();
 			resetCompactionRequest();
 			return;
@@ -242,10 +240,8 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 			startQueuedCompaction(ctx);
 			return;
 		}
-		// Do not add a native wake when an older runtime cannot confirm the
-		// cancellation outcome. Its existing queued-request path still works.
 		const notice = nativeContinuation.takeNoticeAtSettlement({
-			aborted: !("aborted" in event && event.aborted === false),
+			aborted: event.aborted,
 			idle: ctx.isIdle(),
 			hasPendingMessages: ctx.hasPendingMessages(),
 		}, new Date().toISOString());

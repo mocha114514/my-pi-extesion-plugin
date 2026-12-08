@@ -82,7 +82,7 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean): void {
 			const intent = detectToolDeletion(pi, event.toolName, event.input, ctx.cwd);
 			if (!intent) return;
 			bind(ctx);
-			const parentToolCallId = (event as { parentToolCallId?: unknown }).parentToolCallId;
+			const { parentToolCallId } = event;
 			const request: DeleteApprovalRequest = {
 				...intent,
 				toolCallId: event.toolCallId,

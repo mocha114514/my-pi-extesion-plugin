@@ -32,7 +32,7 @@ function observeInput(tui: TUI, listener: (data: string) => void): (() => void) 
 	let mount = inputMounts.get(tui);
 	if (!mount) {
 		// Pi registers its viewport listener first, before later addInputListener
-		// callbacks can see mouse input. Both 0.85.1 and 1.6.0 dispatch through
+		// callbacks can see mouse input. Pi dispatches through
 		// `(data) => this.handleTerminalInput(data)`, looking up this tap on each
 		// event even when attached after start().
 		const host = tui as unknown as FullscreenInternals;

@@ -3,7 +3,6 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
-import * as Pi from "@earendil-works/pi-coding-agent";
 import { CURRENT_SESSION_VERSION, SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 import { normalizeCliToolList, type AgentConfig } from "./agents.ts";
@@ -290,10 +289,7 @@ function* historyEntries(sessionDir: string, id: string): Generator<{ file: Hist
 /** Cold resume intentionally follows Pi's preferred match, unlike keep. */
 function selectHistory(working: WorkingDirectory, id: string, sessionDir: string, coldResume: boolean): HistorySelection | undefined {
 	const chunk = Buffer.allocUnsafe(4096);
-	const host = SessionManager as typeof SessionManager & { findById?: unknown };
-	// Pi 1.6.0 prefers lexical cwd in enumeration order, then we fall back to
-	// physical identity. Pi 0.85.1 has only our physical-order scan.
-	const preferLexical = typeof host.findById === "function";
+	// Prefer Pi's lexical cwd match and use physical identity only if none exists.
 	const namedOversized: { file: HistoryPath; identity: FileIdentity }[] = [];
 	const unnamedOversized: typeof namedOversized = [];
 	let fallback: HistorySelection | Error | undefined;
@@ -305,7 +301,7 @@ function selectHistory(working: WorkingDirectory, id: string, sessionDir: string
 		if (!header || header.id !== id || header.cwd === undefined || !isAbsoluteCwd(header.cwd)) return undefined;
 		const candidate = { file, cwd: header.cwd, limit, identity };
 
-		const deferAlias = preferLexical && limit === DISCOVERY_HEADER_LIMIT && !isLexicalHistoryCwd(header.cwd, working);
+		const deferAlias = limit === DISCOVERY_HEADER_LIMIT && !isLexicalHistoryCwd(header.cwd, working);
 		if (deferAlias && fallback) return undefined;
 		let result: HistorySelection | Error;
 		try {
@@ -334,7 +330,7 @@ function selectHistory(working: WorkingDirectory, id: string, sessionDir: string
 		} catch (error) {
 			if (ranking) throw error;
 			// A basename cannot rule out this ID. An unreadable bounded entry
-			// might be the next lexical match (or first physical match on 0.85.1);
+			// might be the next lexical or physical match;
 			// an unreadable explicit entry ranks ahead of later explicit entries.
 			throw unverifiedHistory(id, file, error);
 		}
@@ -741,9 +737,6 @@ export async function buildSpawn(
 ): Promise<SpawnPlan> {
 	signal?.throwIfAborted();
 	const mcpNames = normalizeMcpNames(agent.mcp);
-	if (mcpNames.length && typeof (Pi as { createMcpExtension?: unknown }).createMcpExtension !== "function") {
-		throw new Error("Subagent MCP requires a Pi host with native MCP support.");
-	}
 	const working = identifyDirectory(cwd);
 	const startupDirectory = instance.meta.startupDirectory ?? stampStartupDirectory(working);
 	if (startupDirectory && !matchesStartupDirectory(startupDirectory, working)) {
@@ -770,11 +763,10 @@ export async function buildSpawn(
 
 	const inheritThinking = parentContext.thinkingLevel ?? "off";
 	const inheritModel = parentContext.model ? `${parentContext.model.provider}/${parentContext.model.id}` : undefined;
-	const trustedCtx = parentContext as ExtensionContext & { isProjectTrusted?: () => boolean };
 	// On resume, Pi uses the header's cwd for runtime services. A legacy alias may
 	// resume, but cannot carry an approval override for that independently resolved path.
 	const inheritTrust = working.ino !== 0n && (!historyCwd || path.resolve(historyCwd) === working.cwd) &&
-		sameDirectory(working.cwd, parentContext.cwd) && trustedCtx.isProjectTrusted?.() === true;
+		sameDirectory(working.cwd, parentContext.cwd) && parentContext.isProjectTrusted();
 	const args = [
 		"--mode", "rpc",
 		"--no-extensions", // no plugin discovery: prevents recursive subagent loading
@@ -790,7 +782,6 @@ export async function buildSpawn(
 	const thinking = agent.thinking ?? inheritThinking;
 	if (model) args.push("--model", model);
 	args.push("--thinking", thinking);
-	const supportsToolSelectors = /^\d+\./.test(Pi.VERSION) && Number.parseInt(Pi.VERSION, 10) >= 1;
 	if (agent.tools) {
 		// The allowlist applies to extension tools too: list_read/list_write/tips
 		// stay unavailable unless explicitly named, while event hooks and passive
@@ -800,11 +791,6 @@ export async function buildSpawn(
 		const isModifier = (entry: string) => entry.startsWith("+") || entry.startsWith("-");
 		const usesModifiers = tools.some(isModifier);
 		const usesPatterns = tools.some(entry => entry.includes("*"));
-		if (!supportsToolSelectors && (usesModifiers || usesPatterns)) {
-			// Pi 0.85 passes these through as literal names. Besides changing the
-			// selection, emitting +submit_result would disable structured delivery.
-			throw new Error(`Pi ${Pi.VERSION} does not support tools modifiers or patterns for subagents; use an explicit tool allowlist.`);
-		}
 		if (usesModifiers && (usesPatterns || tools.some(entry => !isModifier(entry)))) {
 			throw new Error("Subagent tools must use either a plain allowlist or only +name/-name modifiers with exact names.");
 		}
@@ -829,9 +815,6 @@ export async function buildSpawn(
 		// Pi treats only '*' specially. Preserve deny rules rather than widening unrelated access.
 		if (agent.output && exclusions.some(excludesSubmission)) {
 			throw new Error('exclude_tools conflicts with required structured-output tool "submit_result".');
-		}
-		if (!supportsToolSelectors && exclusions.some(name => name.includes("*"))) {
-			throw new Error(`Pi ${Pi.VERSION} does not support exclude_tools patterns for subagents; list exact tool names.`);
 		}
 		if (exclusions.length) args.push("--exclude-tools", exclusions.join(","));
 	}
@@ -871,7 +854,7 @@ export async function buildSpawn(
 		beforeWrite: verifyDispatch,
 		beforePreflight: () => {
 			verifyDispatch();
-			if (inheritTrust && (trustedCtx.isProjectTrusted?.() !== true || !sameDirectory(working.cwd, parentContext.cwd))) {
+			if (inheritTrust && (!parentContext.isProjectTrusted() || !sameDirectory(working.cwd, parentContext.cwd))) {
 				throw new Error("Project trust changed before package preflight.");
 			}
 		},

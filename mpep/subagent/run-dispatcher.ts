@@ -152,18 +152,15 @@ export function createRunDispatcher(controls: DeliveryControls) {
 			let done = false;
 			let settleTimer: ReturnType<typeof setTimeout> | undefined;
 			let pollActive = false;
-			let promptAccepted = false;
-			let promptScopeOpen: boolean | undefined;
-			let registeredCommand = false;
+			let promptScopeOpen = false;
 			let sawDerivedWork = false;
 			let pendingWork = 0;
 			let workError: string | undefined;
-			let disposition: unknown;
+			let disposition: Awaited<ReturnType<RpcSubprocess["prompt"]>>["disposition"] | undefined;
 			let ran = false;
 			let activity = 0;
 			let preflightRejected = false;
-			let sawAgentEnd = false;
-			let settledAborted = false;
+			let settledAborted: boolean | undefined;
 			let idleStreak = 0;
 			let failStreak = 0;
 			const touchActivity = () => {
@@ -200,7 +197,6 @@ export function createRunDispatcher(controls: DeliveryControls) {
 				if (event.type === COMMAND_WORK_EVENT) {
 					if (event.promptId !== promptId) return;
 					promptScopeOpen = event.open === true;
-					registeredCommand = event.registered === true;
 					pendingWork = Number(event.pending);
 					sawDerivedWork ||= pendingWork > 0;
 					if (typeof event.error === "string") workError ??= `Child prompt work failed: ${event.error}`;
@@ -214,8 +210,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 					ran = true;
 					touchActivity();
 					lastMessages = undefined;
-					sawAgentEnd = false;
-					settledAborted = false;
+					settledAborted = undefined;
 					// A command handler can await a model turn before replying to prompt.
 					// Its run watchdog must take over before that reply, not after it.
 					confirmIdle();
@@ -237,8 +232,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 					report("subagent running");
 				} else if (event.type === "tool_execution_update" || event.type === "turn_end" || event.type === "auto_retry_start" ||
 					event.type === "auto_retry_end" || event.type === "compaction_start" ||
-					event.type === "compaction_end" || event.type === "auto_compaction_start" ||
-					event.type === "auto_compaction_end" || event.type === "summarization_retry_scheduled" ||
+					event.type === "compaction_end" || event.type === "summarization_retry_scheduled" ||
 					event.type === "summarization_retry_attempt_start" || event.type === "summarization_retry_finished") {
 					touchActivity();
 				} else if (event.type === "tool_execution_end") {
@@ -253,7 +247,6 @@ export function createRunDispatcher(controls: DeliveryControls) {
 					// the injected compact-forewarn) resume the child after agent_end.
 					// Accumulate usage per segment; the run truly ends at agent_settled.
 					lastMessages = event.messages;
-					sawAgentEnd = true;
 					const segment = aggregateUsage(event.messages);
 					instance.usage.turns += segment.turns;
 					instance.usage.input += segment.input;
@@ -263,16 +256,19 @@ export function createRunDispatcher(controls: DeliveryControls) {
 					instance.usage.cost += segment.cost;
 					instance.usage.contextTokens = segment.contextTokens;
 				} else if (event.type === "agent_settled") {
-					touchActivity();
-					if ((event as { aborted?: boolean }).aborted === true) {
-						settledAborted = true;
+					if (typeof event.aborted !== "boolean") {
+						retire(new RpcTransportError("Invalid RPC agent_settled event: expected boolean aborted"));
+						return;
 					}
-					void confirmIdle();
+					touchActivity();
+					ran = true;
+					settledAborted = event.aborted;
+					confirmIdle();
 				}
 			});
 
-			// Some hosts continue after agent_settled. Confirm stable idle; while the child
-			// answers busy, silence is not failure (e.g. a long, quiet tool call).
+			// Pi can run deferred actions after emitting agent_settled. Confirm stable
+			// idle and wait for scoped work; a quiet but busy child is not wedged.
 			const waitForApproval = () => {
 				if (!approvalRun.hasPending()) return false;
 				touchActivity();
@@ -284,7 +280,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 				// Hold the single-chain guard across the probe as well as the timer.
 				// Start events can arm liveness before receipt; stable idle cannot
 				// complete a command whose handler hasn't returned its receipt yet.
-				if (done || pollActive || (!promptAccepted && !ran && !sawDerivedWork)) return;
+				if (done || pollActive || (disposition === undefined && !ran && !sawDerivedWork)) return;
 				pollActive = true;
 				settleTimer = setTimeout(() => {
 					void (async () => {
@@ -299,15 +295,18 @@ export function createRunDispatcher(controls: DeliveryControls) {
 							if (done || waitForApproval()) return;
 							failStreak = 0;
 							if (state.isStreaming) ran = true;
-							const busy = promptScopeOpen === true || pendingWork > 0 || state.isStreaming ||
-								state.isCompacting || (state.pendingMessageCount ?? 0) > 0;
+							const busy = promptScopeOpen || pendingWork > 0 || state.isStreaming ||
+								state.isCompacting || state.pendingMessageCount > 0;
 							idleStreak = busy || activity !== probeActivity ? 0 : idleStreak + 1;
-							// A scoped close proves the root returned; idle alone does not
-							// discharge either a slow input hook or its submitted work.
-							const localFinished = promptScopeOpen === false && !ran &&
-								(disposition === "handled" || disposition === undefined);
-							const delivered = promptAccepted && ((localFinished && idleStreak >= 1) ||
-								(sawAgentEnd && idleStreak >= 2) || idleStreak >= 20);
+							// Handled input may never start a run. Once work starts, only
+							// agent_settled can finish it; idle alone cannot replace it.
+							const delivered = disposition !== undefined && (
+								(disposition === "handled" && !ran && idleStreak >= 1) ||
+								(settledAborted !== undefined && idleStreak >= 2));
+							if (!delivered && disposition !== undefined && idleStreak >= 20) {
+								retire(new RpcTransportError("Subagent became idle without an RPC agent_settled event"));
+								return;
+							}
 							if (!delivered) {
 								pollActive = false;
 								confirmIdle();
@@ -325,14 +324,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 								confirmIdle();
 								return;
 							}
-							done = true;
-							cleanup();
-							// A wedged child must be reaped, not just abandoned: the resume
-							// guidance respawns only when the client is dead, and abort
-							// refuses non-running instances — killing here is what makes
-							// the leftover actually recoverable.
-							needsReap.add(client);
-							reject(client.killSync() ?? new Error("subagent stopped servicing RPC (wedged child)"));
+							retire(new RpcTransportError("subagent stopped servicing RPC (wedged child)"));
 							return;
 						}
 						finish();
@@ -347,25 +339,28 @@ export function createRunDispatcher(controls: DeliveryControls) {
 				// from a prior turn for a successful outcome after a provider failure.
 				const stopReason = terminalStopReason(lastMessages);
 				const stopError = terminalStopError(lastMessages);
-				// Pi 0.85 does not include an aborted bit on agent_settled.
-				const aborted = settledAborted || stopReason === "aborted";
+				const aborted = settledAborted === true;
 				const problem = commandError ?? (aborted ? "subagent run was aborted internally before finishing"
 					: stopError ? `subagent run ended on a provider error: ${stopError}` : workError);
-				const handled = disposition === "handled" ||
-					(disposition === undefined && promptScopeOpen === false && (registeredCommand || !ran));
+				const handled = disposition === "handled";
 				onCompleted({
 					output: stopError || aborted ? "" : extractFinalText(lastMessages),
 					problem,
 					aborted: aborted ? true : undefined,
 					handled: handled ? true : undefined,
 					ran: ran ? true : undefined,
-					// A bare receipt does not distinguish model work from a handled
-					// command or input hook with its own derived turn.
-					mayNudge: ran && (disposition === "started" || disposition === "queued" ||
-						(disposition === undefined && !commandPath && !sawDerivedWork)) ? true : undefined,
+					mayNudge: ran && !handled ? true : undefined,
 					truncated: stopReason === "length" ? true : undefined,
 				});
 				resolve();
+			};
+
+			const retire = (error: RpcTransportError) => {
+				done = true;
+				cleanup();
+				// A broken or wedged child must be reaped before resuming this mailbox.
+				needsReap.add(client);
+				reject(client.killSync() ?? error);
 			};
 
 			const offExit = client.onExit((code) => {
@@ -402,20 +397,18 @@ export function createRunDispatcher(controls: DeliveryControls) {
 				reply => {
 					pendingPrompts.delete(client);
 					if (done) return;
-					disposition = reply && typeof reply === "object" && "disposition" in reply ? reply.disposition : undefined;
-					promptAccepted = true;
+					disposition = reply.disposition;
 					touchActivity();
 					confirmIdle();
 				},
 				(error: unknown) => {
 					pendingPrompts.delete(client);
 					if (done) return;
-					done = true;
-					cleanup();
 					if (error instanceof RpcTransportError) {
-						needsReap.add(client);
-						reject(client.killSync() ?? error);
+						retire(error);
 					} else {
+						done = true;
+						cleanup();
 						// A responsive but unconfirmed preflight may still write its session. Leave
 						// it alive for inspection, but require a confirmed stop before an explicit retry.
 						if (error instanceof RpcPromptUnconfirmedError) needsReap.add(client);

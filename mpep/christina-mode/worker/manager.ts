@@ -585,7 +585,7 @@ export class ChristinaWorkerManager {
 		if (this.disposed || this.client !== client) return;
 		if (this.idleRelease && (
 			event.type === "agent_start" || event.type === "tool_execution_start" || event.type === "auto_retry_start" ||
-			event.type === "compaction_start" || event.type === "auto_compaction_start" || event.type === "agent_settled" ||
+			event.type === "compaction_start" || event.type === "agent_settled" ||
 			(event.type === "queue_update" && (
 				!Array.isArray(event.steering) || !Array.isArray(event.followUp) || event.steering.length > 0 || event.followUp.length > 0
 			))
@@ -869,7 +869,7 @@ export class ChristinaWorkerManager {
 		}
 
 		// Fence foreground and background RPC before draining prior requests.
-		// A second command during legacy Pi shutdown can make it exit early.
+		// Do not let a new command invalidate the idle snapshot used for release.
 		const attempt: IdleReleaseAttempt = { nonce: randomUUID(), disturbed: false, shutdownConfirmed: false };
 		this.idleRelease = attempt;
 		const run = this.activity.runGeneration;
@@ -902,7 +902,7 @@ export class ChristinaWorkerManager {
 			const state = await client.sendWithTimeout({ type: "get_state" }, 5_000, signal) as Record<string, unknown>;
 			checkPrecommit();
 			if (outstanding() || state.isStreaming !== false || state.isCompacting !== false ||
-				state.pendingMessageCount !== 0 || state.isRetrying === true) {
+				state.pendingMessageCount !== 0) {
 				throw this.idleReleaseBlocked("Worker became busy or did not confirm it was idle");
 			}
 			const identity = validateReleaseIdentity(this.dir, state);

@@ -2,7 +2,6 @@ import { t } from "../shared/i18n/index.ts";
 import { type EditorVisualLineMap, getEditorVisualLineMaps } from "../shared/editor-visual-map.ts";
 import { CustomEditor, copyToClipboard, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { matchesKey, type TuiAltScreen, type TuiMouseEvent, type TuiMouseEventResult, visibleWidth } from "@earendil-works/pi-tui";
-import { installCursorMarkerGuard } from "./cursor-marker-guard.ts";
 
 interface EditorRange {
 	startLine: number;
@@ -489,19 +488,7 @@ export class StylizedDesignEditor extends CustomEditor {
 			return;
 		}
 
-		// 6. Cross-platform undo: support the generic Ctrl+- / Ctrl+_ and the system-configured undo key (Ctrl+Z on Windows)
-		if (
-			matchesKey(data, "ctrl+-") ||
-			matchesKey(data, "ctrl+_") ||
-			this.editorKeybindings.matches(data, "tui.editor.undo")
-		) {
-			// The buffer is about to change, so the internal selection would go stale
-			this.internalSelection = null;
-			(this as any).undo?.();
-			return;
-		}
-
-		// 7. Backspace / delete with a selection: excise the selection content directly, leaving the cursor at its start
+		// 6. Backspace / delete with a selection: excise the selection content directly, leaving the cursor at its start
 		const isBackspace =
 			this.editorKeybindings.matches(data, "tui.editor.deleteCharBackward") ||
 			matchesKey(data, "backspace") ||
@@ -519,7 +506,7 @@ export class StylizedDesignEditor extends CustomEditor {
 			return;
 		}
 
-		// 8. Paste / typed input over a selection: excise the selection first, move the cursor back to its start, then insert the new characters
+		// 7. Paste / typed input over a selection: excise the selection first, move the cursor back to its start, then insert the new characters
 		const isPaste = data.includes("\x1b[200~");
 		const isPrintable = !data.startsWith("\x1b") && data.length >= 1 && data.charCodeAt(0) >= 32;
 
@@ -527,14 +514,14 @@ export class StylizedDesignEditor extends CustomEditor {
 			this.deleteSelectionRange(selection);
 		}
 
-		// 9. Escape with an internal selection: collapse the selection only, instead of letting the
+		// 8. Escape with an internal selection: collapse the selection only, instead of letting the
 		// base editor trigger an interrupt (which could cancel a running generation).
 		if (this.internalSelection && (matchesKey(data, "escape") || this.editorKeybindings.matches(data, "app.interrupt"))) {
 			this.clearActiveSelection();
 			return;
 		}
 
-		// 10. Left/Right with an internal selection: collapse the selection to its edge (Left ->
+		// 9. Left/Right with an internal selection: collapse the selection to its edge (Left ->
 		// selection start, Right -> selection end) instead of letting the base editor move one
 		// grapheme from the current cursor position, mirroring desktop editors. Keybinding-aware
 		// matching keeps user-remapped cursor keys consistent.
@@ -752,16 +739,8 @@ export class StylizedDesignEditor extends CustomEditor {
 		if (!this.getText().trimStart().startsWith("!")) {
 			this.borderColor = this.normalBorderColor;
 		}
-		// Remove the ANSI inverse-video block style (\x1b[7m) but keep the CURSOR_MARKER, so the terminal's hardware bar cursor aligns precisely with the text position
-		const lines = super
-			.render(width)
-			.map((line) =>
-				line.replace(/(\x1b_pi:c\x07)?\x1b\[7m([^\x1b]+)\x1b\[0m/g, (_match, marker, char) => {
-					return (marker || "") + char;
-				}),
-			);
-		// Paint the Ctrl+A selection on top (after the cursor-block strip, so the two inverse-video
-		// users never confuse each other's sequences)
+		const lines = super.render(width);
+		// Paint the Ctrl+A selection without modifying Pi's cursor markers.
 		const selection = this.getInternalSelectionRange();
 		if (!selection) return lines;
 		return this.overlaySelectionHighlight(lines, selection);
@@ -775,9 +754,6 @@ export function setupEditorEnhancements(pi: ExtensionAPI): () => void {
 	};
 	process.on("exit", restoreCursor);
 
-	// StylizedDesignEditor removes the inverse-video cursor block, which is what normally keeps a
-	// duplicated CURSOR_MARKER harmless: see cursor-marker-guard.ts for the full explanation.
-	const disposeCursorMarkerGuard = installCursorMarkerGuard();
 	pi.on("session_start", (_event, ctx) => {
 		ctx.ui.setEditorComponent(
 			(tui, theme, kb) => new StylizedDesignEditor(tui, theme, kb, { embedWorkingStatus: true }),
@@ -785,6 +761,5 @@ export function setupEditorEnhancements(pi: ExtensionAPI): () => void {
 	});
 	return () => {
 		process.off("exit", restoreCursor);
-		disposeCursorMarkerGuard();
 	};
 }

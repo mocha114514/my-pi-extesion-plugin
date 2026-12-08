@@ -25,9 +25,9 @@ function dispatchFixture(t: TestContext, handled = false) {
 		async prompt(_message: string, hooks: { onSent(): void }) {
 			prompts++;
 			hooks.onSent();
-			return handled ? { disposition: "handled" } : undefined;
+			return { disposition: handled ? "handled" : "started" };
 		},
-		async getState() { probes++; return { isStreaming: busy }; },
+		async getState() { probes++; return { isStreaming: busy, isCompacting: false, pendingMessageCount: 0 }; },
 		killSync() { kills++; },
 	};
 	const notices: string[] = [];
@@ -58,20 +58,18 @@ function dispatchFixture(t: TestContext, handled = false) {
 		finish(reason: string) {
 			busy = false;
 			event?.({ type: "agent_end", messages: [{ role: "assistant", stopReason: reason, content: [{ type: "text", text: "partial answer" }] }] });
-			event?.({ type: "agent_settled" });
+			event?.({ type: "agent_settled", aborted: false });
 		},
 	};
 }
 
-test("handled without any child event gives a local notice after a derived turn has had time to start", async t => {
+test("a handled receipt and idle state produce a local notice without a model turn", async t => {
 	const run = dispatchFixture(t, true);
 	run.start(true);
 	await Promise.resolve();
-	for (let i = 0; i < 19; i++) await run.tick(500);
-	assert.equal(run.instance.meta.status, "running");
 	await run.tick(500);
 	await run.instance.runPromise;
-	assert.deepEqual(run.counts(), { prompts: 1, probes: 20, kills: 0 });
+	assert.deepEqual(run.counts(), { prompts: 1, probes: 1, kills: 0 });
 	assert.match(run.instance.finalOutput, /no model turn started/i);
 	assert.equal(run.instance.meta.status, "awaiting_decision");
 	assert.match(run.notices.join(""), /handled the input locally/i);

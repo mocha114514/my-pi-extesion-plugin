@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { DELETE_GUARD_CHILD_ENV } from "../../shared/delete-approval.ts";
 import type { ChristinaConfig } from "../config.ts";
-import { buildInheritedCliArgs, detectPiRuntimeCapabilities } from "./cli.ts";
+import { buildInheritedCliArgs } from "./cli.ts";
 import { selectWorkerLaunchSettings, type LaunchDefaults } from "./launch-settings.ts";
 import { CHRISTINA_TRUSTED_CWD_ENV, CHRISTINA_WORKER_ENV, type ModelDescriptor, type WorkerMeta } from "./types.ts";
 
@@ -44,7 +44,6 @@ export async function planWorkerLaunch(input: WorkerLaunchInput) {
 	if (thinkingArg) args.push("--thinking", thinkingArg);
 	if (inherited.trailingFlags.length > 0) args.push(...inherited.trailingFlags);
 
-	const caps = detectPiRuntimeCapabilities();
 	const env: Record<string, string> = {
 		...input.workerStartupEnv,
 		[CHRISTINA_WORKER_ENV]: "1",
@@ -57,7 +56,6 @@ export async function planWorkerLaunch(input: WorkerLaunchInput) {
 		...(effectiveProjectTrusted === true && !inherited.args.includes("--approve")
 			? { [CHRISTINA_TRUSTED_CWD_ENV]: path.resolve(input.cwd) }
 			: {}),
-		...(!caps.hasSettleCredentialWrites ? { PI_OFFLINE: "1" } : {}),
 	};
 	return { args, env, model: target?.model, thinking };
 }

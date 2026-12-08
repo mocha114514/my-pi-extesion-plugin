@@ -12,7 +12,7 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { openLocalPath } from "../shared/open-local-path.ts";
-import { wrapMethod } from "./method-wrappers.ts";
+import { wrapMethod } from "../shared/method-wrappers.ts";
 import { decodePathHref, isCompletePath, isWebHref, resolveOpenTarget } from "./paths.ts";
 
 type PathTheme = Pick<Theme, "fg">;

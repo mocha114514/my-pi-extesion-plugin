@@ -85,10 +85,7 @@ export default function (pi: ExtensionAPI): void {
 					.slice(0, 5)
 					.map((e) => `${e.instancePath || "/"}: ${e.message}`)
 					.join("; ");
-				// Throw, don't return isError: pi 0.85.x does not consume a result's
-				// isError field — a returned failure would be recorded as a
-				// SUCCESSFUL submit_result and the model would stop. A thrown error
-				// reaches the real error channel so the model fixes and resubmits.
+				// Reject before publishing so the model can correct and resubmit.
 				throw new Error(`submit_result validation failed: ${problems}. Fix the fields and call submit_result again.`);
 			}
 			let published: boolean;

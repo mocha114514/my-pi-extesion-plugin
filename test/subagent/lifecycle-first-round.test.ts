@@ -46,6 +46,9 @@ test("reload and SDK runners keep independent ownership; 429 does not consume a 
 	assert.doesNotMatch(original.tools.get("subagent")!.description, /added-test-role/);
 	await original.call("subagent_list", {});
 	assert.doesNotMatch(original.tools.get("subagent")!.description, /added-test-role/);
+	const recovered = await original.call("subagent_check", { instance: "test-proven" });
+	assert.equal(recovered.isError, true);
+	assert.match(recovered.content[0].text, /interrupted and has no result/);
 	const dir = instanceDir(key, "test-proven");
 	const { sessionId } = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf8"));
 	fs.writeFileSync(path.join(dir, `2026-11-24T00-00-00_${sessionId}.jsonl`), JSON.stringify({
@@ -105,11 +108,11 @@ test("two real Pi SDK sessions retain separate extension runners across reload",
 
 
 
-test("the embedded legacy SDK identifies its registered local command even with a bare RPC receipt", { timeout: 30_000 }, async t => {
+test("the Pi 1.8 child reports a registered local command as handled without a model turn", { timeout: 30_000 }, async t => {
 	const { root, runner } = sandbox(t);
 	const r = runner();
 	const add = t.mock.method(InstancePool.prototype, "add");
-	const command = path.join(root, "legacy-local.mjs");
+	const command = path.join(root, "local-command.mjs");
 	fs.writeFileSync(command, 'export default pi => pi.registerCommand("local-receipt", { description: "test", handler() {} });');
 	fs.writeFileSync(path.join(agentsDir(), "local-sdk.md"), [
 		"---", "name: local-sdk", "description: test", "extensions:", `  - ${JSON.stringify(command)}`, "---", "Test.",
@@ -120,6 +123,7 @@ test("the embedded legacy SDK identifies its registered local command even with 
 		const instance = add.mock.calls.at(-1)!.arguments[0];
 		await instance.runPromise;
 		const result = await r.call("subagent_check", { instance: instance.meta.id });
+		assert.equal(result.isError, false);
 		assert.match(result.content[0].text, /no model turn started/);
 	} finally {
 		const instance = add.mock.calls.at(-1)?.arguments[0];
@@ -177,7 +181,7 @@ test("aborting a fresh startup waits for its owner; a resumed turn flushes a hel
 	// No OS child is launched in this test. Use the ordinary dispatcher and real mailbox for delivery.
 	start.mock.mockImplementation(async function (this: RpcSubprocess) { this.alive = true; });
 	t.mock.method(RpcSubprocess.prototype, "prompt", async () => ({ disposition: "handled" }));
-	t.mock.method(RpcSubprocess.prototype, "getState", async () => ({ isStreaming: false, isCompacting: false }));
+	t.mock.method(RpcSubprocess.prototype, "getState", async () => ({ sessionId: "child", isStreaming: false, isCompacting: false, pendingMessageCount: 0 }));
 	const add = t.mock.method(InstancePool.prototype, "add");
 	await r.emit("session_before_compact");
 	await r.call("subagent", { agent: "plain", name: "second", task: "local command" });

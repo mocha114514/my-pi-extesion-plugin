@@ -61,12 +61,8 @@ test("Pi SDK marks interrupted checks as actual tool errors and direct dispose r
 	const args = { instance: failed.meta.id };
 	const check = one.session.getToolDefinition("subagent_check")!;
 	const result = await check.execute("check", args, undefined, undefined, one.session.extensionRunner.createToolContext("check", undefined));
-	// Exercise the actual agent hook with the fields Pi consumes here, without a provider call.
-	const processed = await one.session.agent.afterToolCall!({
-		toolCall: { type: "toolCall", id: "check", name: "subagent_check", arguments: args },
-		args, result, isError: false,
-	} as unknown as Parameters<NonNullable<typeof one.session.agent.afterToolCall>>[0]);
-	assert.equal(processed?.isError, true);
+	assert.equal(result.isError, true);
+	assert.ok(result.details, "native errors retain the render details");
 	assert.equal(failed.meta.unread, false);
 	const expanded = renderSubagentResult(result, { expanded: true }, theme).render(300).join("\n");
 	assert.match(expanded, /\[interrupted\]/);

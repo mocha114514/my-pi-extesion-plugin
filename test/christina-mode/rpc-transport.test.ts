@@ -219,6 +219,27 @@ test("the late rejection callback is not called for timely errors or late succes
 	assert.deepEqual(unexpected, []);
 });
 
+test("a correlated prompt ACK with an invalid disposition is a protocol error, not unknown delivery", async () => {
+	const { client, reply, writes } = transport();
+	const prompt = new WorkerPrompt();
+	const data = [undefined, { disposition: null }, { disposition: "accepted" }];
+	for (const [index, payload] of data.entries()) {
+		const waiting = assert.rejects(prompt.dispatch({
+			client, trimmed: "/switch", mode: "prompt", signal: new AbortController().signal,
+			isCurrent: () => true, statusCall: () => "status", lateRejection: () => assert.fail("not a late rejection"),
+			refreshSession: async () => { assert.fail("invalid dispositions must not trigger a session refresh"); },
+		}), (error: Error) => {
+			assert.match(error.message, /RPC protocol error:.*missing or invalid disposition/i);
+			assert.doesNotMatch(error.message, /delivery is unknown/i);
+			return true;
+		});
+		reply(writes[index]!, payload);
+		await waiting;
+		assert.equal(client.hasUnconfirmedPrompt(), false);
+		assert.equal(writes.length, index + 1);
+	}
+});
+
 test("late handled slash prompts refresh only the current worker and never replay", async () => {
 	const { client, inject, writes } = transport();
 	const prompt = new WorkerPrompt();
@@ -226,8 +247,9 @@ test("late handled slash prompts refresh only the current worker and never repla
 	const rejectLate = () => assert.fail("a successful prompt is not a late rejection");
 	for (const [index, current, data] of [
 		[0, true, { disposition: "handled" }],
-		[1, true, undefined], // Legacy Pi omits a disposition for extension commands.
+		[1, true, undefined], // A malformed success is terminal but must not trigger a refresh.
 		[2, false, { disposition: "handled" }],
+		[3, true, { disposition: "queued" }],
 	] as const) {
 		const stop = new AbortController();
 		const waiting = assert.rejects(prompt.dispatch({
@@ -242,7 +264,7 @@ test("late handled slash prompts refresh only the current worker and never repla
 		assert.equal(client.hasUnconfirmedPrompt(), false);
 		assert.equal(writes.length, index + 1);
 	}
-	assert.equal(refreshes, 2);
+	assert.equal(refreshes, 1);
 });
 
 test("an ordinary JSONL response over 64 MiB is delivered intact", async () => {

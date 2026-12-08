@@ -12,6 +12,8 @@ import { CHILD_CAPABILITY_ENV } from "../../mpep/subagent/extension-guard.ts";
 import { resolveSpawnExtensions } from "../../mpep/subagent/extensions.ts";
 import { resolveShell } from "../../mpep/subagent/macos-bash-group.cjs";
 
+const busyState = { isStreaming: true, isCompacting: false, pendingMessageCount: 0 };
+
 // Substitute only the I/O boundary; use the actual request IDs, event parser,
 // startup handshake and prompt watchdog.
 function rpcFixture(t: TestContext) {
@@ -28,7 +30,7 @@ function rpcFixture(t: TestContext) {
 		unref() {},
 	} as unknown as ChildProcess;
 	client.alive = true;
-	const state = t.mock.method(wire, "sendWithTimeout", async () => ({ sessionId: "child", isStreaming: true }));
+	const state = t.mock.method(wire, "sendWithTimeout", async () => ({ sessionId: "child", ...busyState }));
 	const event = (data: object) => wire.handleLine(JSON.stringify(data));
 	return { client, wire, requests, state, event };
 }
@@ -47,16 +49,52 @@ function mockPromptClock(t: TestContext) {
 test("startup rejects the first wrong ID without retry, and warm reuse checks the history path too", async t => {
 	const { client, wire, state } = rpcFixture(t);
 	const signal = new AbortController().signal;
-	state.mock.mockImplementationOnce(async () => ({ sessionId: "unrelated" }));
+	state.mock.mockImplementationOnce(async () => ({ sessionId: "unrelated", ...busyState }));
 	await assert.rejects(wire.handshake(wire.proc, signal), RpcSessionMismatchError);
 	assert.equal(state.mock.callCount(), 1);
 
 	await wire.handshake(wire.proc, signal);
 	const expectedFile = path.join(process.cwd(), "child.jsonl");
-	state.mock.mockImplementationOnce(async () => ({ sessionId: "child", sessionFile: path.join(process.cwd(), "copy.jsonl") }));
+	state.mock.mockImplementationOnce(async () => ({ sessionId: "child", sessionFile: path.join(process.cwd(), "copy.jsonl"), ...busyState }));
 	await assert.rejects(client.verifySession({ id: "child", file: expectedFile }, signal), /sessionFile mismatch/);
-	state.mock.mockImplementationOnce(async () => ({ sessionId: "child", sessionFile: expectedFile }));
+	state.mock.mockImplementationOnce(async () => ({ sessionId: "child", sessionFile: expectedFile, ...busyState }));
 	await client.verifySession({ id: "child", file: expectedFile }, signal);
+});
+
+test("RPC state requires all three Pi 1.8 busy fields", async t => {
+	const { client, wire, state } = rpcFixture(t);
+	const signal = new AbortController().signal;
+	state.mock.mockImplementationOnce(async () => ({ sessionId: "child", isStreaming: false }));
+	await assert.rejects(wire.handshake(wire.proc, signal), /Invalid RPC state response/);
+	for (const invalid of [
+		{ ...busyState, isStreaming: undefined },
+		{ ...busyState, isCompacting: "false" },
+		{ ...busyState, pendingMessageCount: undefined },
+		{ ...busyState, pendingMessageCount: -1 },
+		{ ...busyState, pendingMessageCount: 1.5 },
+	]) {
+		state.mock.mockImplementationOnce(async () => ({ sessionId: "child", ...invalid }));
+		await assert.rejects(client.getState(), /Invalid RPC state response/);
+	}
+});
+
+test("RPC prompt replies require the matching command and a known disposition", async t => {
+	const { client, requests, event } = rpcFixture(t);
+	for (const [fields, error] of [
+		[{ command: undefined, data: { disposition: "started" } }, /matching command/],
+		[{ command: "get_state", data: { disposition: "started" } }, /matching command/],
+		[{ command: "prompt" }, /prompt disposition/],
+		[{ command: "prompt", data: { disposition: "unknown" } }, /prompt disposition/],
+	] as const) {
+		const reply = client.prompt("task");
+		event({ type: "response", id: requests.at(-1)!.id, success: true, ...fields });
+		await assert.rejects(reply, error);
+	}
+	for (const disposition of ["started", "queued", "handled"]) {
+		const reply = client.prompt("task");
+		event({ type: "response", id: requests.at(-1)!.id, command: "prompt", success: true, data: { disposition } });
+		assert.deepEqual(await reply, { disposition });
+	}
 });
 
 test("busy replies and diagnostic/UI chatter cannot renew an unstarted preflight", async t => {
@@ -79,7 +117,7 @@ test("a forward event extends preflight; real run start disarms its watchdog wit
 	const prompt = client.prompt("task").then(() => { accepted = true; });
 	await tick(30_000);
 	for (let elapsed = 35_000; elapsed < 120_000; elapsed += 5_000) await tick(5_000);
-	event({ type: "auto_compaction_end" });
+	event({ type: "compaction_end" });
 	await tick(5_000);
 	assert.equal(accepted, false);
 	const preflightProbes = state.mock.callCount();
@@ -87,7 +125,7 @@ test("a forward event extends preflight; real run start disarms its watchdog wit
 	await tick(240_000);
 	assert.equal(state.mock.callCount(), preflightProbes);
 	assert.equal(accepted, false);
-	event({ type: "response", command: "prompt", id: requests[0].id, success: true });
+	event({ type: "response", command: "prompt", id: requests[0].id, success: true, data: { disposition: "started" } });
 	await prompt;
 	assert.equal(accepted, true);
 });

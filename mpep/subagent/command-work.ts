@@ -8,7 +8,6 @@ export const COMMAND_WORK_EVENT = "mpep_command_work";
 export interface CommandWorkState {
 	promptId: string;
 	open: boolean;
-	registered: boolean;
 	pending: number;
 	error?: string;
 }
@@ -34,9 +33,9 @@ export function readCommandWork(token: string | undefined, message: unknown): Co
 	try {
 		const value = JSON.parse(message.slice(NOTICE.length + token.length + 1));
 		if (typeof value?.promptId !== "string" || !PROMPT_ID.test(value.promptId) || typeof value.open !== "boolean" ||
-			typeof value.registered !== "boolean" || !Number.isSafeInteger(value.pending) || value.pending < 0 ||
+			!Number.isSafeInteger(value.pending) || value.pending < 0 ||
 			(value.error !== undefined && typeof value.error !== "string")) return;
-		return { promptId: value.promptId, open: value.open, registered: value.registered, pending: value.pending, error: value.error };
+		return { promptId: value.promptId, open: value.open, pending: value.pending, error: value.error };
 	} catch { return; }
 }
 
@@ -72,11 +71,7 @@ export function observeCommandWork(session: AgentSession, token: string, notify:
 	session.prompt = async (text, options) => {
 		const root = options?.source === "rpc" ? unframePrompt(token, text) : undefined;
 		if (root) {
-			// Older Pi returns a bare success for commands and model prompts alike. Capture
-			// command registration in the child before its handler can reload the session.
-			const registered = root.text.startsWith("/") && options?.expandPromptTemplates !== false &&
-				Boolean(session.extensionRunner.getCommand(root.text.slice(1).split(" ", 1)[0]!));
-			const state: CommandWorkState = { promptId: root.promptId, open: true, registered, pending: 0 };
+			const state: CommandWorkState = { promptId: root.promptId, open: true, pending: 0 };
 			publish(state);
 			try { await current.run(state, () => prompt(root.text, options)); }
 			catch (error) { rememberFailure(state, error); throw error; }

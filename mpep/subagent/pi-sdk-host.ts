@@ -55,7 +55,7 @@ export function usesHostSource(root: string): boolean {
 	if (sourceIndex && existingPath(sdkEntry) === sourceIndex) return true;
 	const bunMain = (globalThis as { Bun?: { main?: string } }).Bun?.main;
 	const entries = new Set([existingPath(process.argv[1]), existingPath(bunMain)]);
-	return ["cli.ts", "rpc-entry.ts", "experimental/cli.ts", "bun/cli.ts"].some((file) => {
+	return ["cli.ts", "rpc-entry.ts", "bun/cli.ts"].some((file) => {
 		const sourceEntry = existingPath(join(root, "src", file));
 		return sourceEntry !== undefined && entries.has(sourceEntry);
 	});

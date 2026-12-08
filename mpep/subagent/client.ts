@@ -22,7 +22,7 @@
  *     do not prove that all the child processes have stopped.
  */
 
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type RpcResponse, type RpcSessionState } from "@earendil-works/pi-coding-agent";
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
@@ -55,7 +55,7 @@ const PROMPT_FORWARD_EVENTS = new Set([
 	"message_start", "message_update", "message_end",
 	"tool_execution_start", "tool_execution_update", "tool_execution_end",
 	"auto_retry_start", "auto_retry_end", "compaction_start", "compaction_end",
-	"auto_compaction_start", "auto_compaction_end", "summarization_retry_scheduled",
+	"summarization_retry_scheduled",
 	"summarization_retry_attempt_start", "summarization_retry_finished",
 ]);
 
@@ -106,6 +106,8 @@ export class RpcTransportError extends Error {
 	}
 }
 
+class RpcProtocolError extends RpcTransportError {}
+
 /** Loosely typed on purpose: we only read a handful of event fields. */
 export interface RpcEvent {
 	type: string;
@@ -125,24 +127,25 @@ interface PendingRequest {
 	observer?: PromptDispatchObserver;
 }
 
-interface RpcState {
-	sessionId?: string;
-	sessionFile?: string;
-	isStreaming?: boolean;
-	isCompacting?: boolean;
-	pendingMessageCount?: number;
-}
+type RpcState = Pick<RpcSessionState, "sessionId" | "sessionFile" | "isStreaming" | "isCompacting" | "pendingMessageCount">;
+type PromptReceipt = Extract<RpcResponse, { command: "prompt"; success: true }>["data"];
 
 function requireRunState(state: unknown): RpcState {
 	if (!state || typeof state !== "object") throw new RpcTransportError("Invalid RPC state response");
 	const { isStreaming, isCompacting, pendingMessageCount } = state as RpcState;
-	if ((typeof isStreaming !== "boolean" && typeof isCompacting !== "boolean" && pendingMessageCount === undefined) ||
-		(isStreaming !== undefined && typeof isStreaming !== "boolean") ||
-		(isCompacting !== undefined && typeof isCompacting !== "boolean") ||
-		(pendingMessageCount !== undefined && (!Number.isSafeInteger(pendingMessageCount) || pendingMessageCount < 0))) {
+	if (typeof isStreaming !== "boolean" || typeof isCompacting !== "boolean" ||
+		!Number.isSafeInteger(pendingMessageCount) || pendingMessageCount < 0) {
 		throw new RpcTransportError("Invalid RPC state response");
 	}
 	return state as RpcState;
+}
+
+function requirePromptReceipt(data: unknown): PromptReceipt {
+	const disposition = (data as Partial<PromptReceipt> | null | undefined)?.disposition;
+	if (disposition !== "started" && disposition !== "queued" && disposition !== "handled") {
+		throw new RpcTransportError("Invalid RPC prompt response: expected a prompt disposition");
+	}
+	return { disposition };
 }
 
 export type RpcUIResponse = { value: string } | { cancelled: true };
@@ -407,13 +410,14 @@ export class RpcSubprocess {
 				break;
 			} catch (error) {
 				signal.throwIfAborted();
-				if (!this.alive || Date.now() >= deadline) throw error;
+				if (error instanceof RpcProtocolError || !this.alive || Date.now() >= deadline) throw error;
 				await delay(250, undefined, { signal });
 			}
 		}
 		signal.throwIfAborted();
 		if (!this.alive) throw new RpcTransportError("pi RPC connection closed during startup");
 		// Validate the first successful state reply, before publishing a usable client.
+		requireRunState(state);
 		if (this.expectedSession) assertSession(state, this.expectedSession);
 		this.assertReadyCapabilities();
 		this.reaper?.capture();
@@ -546,8 +550,11 @@ export class RpcSubprocess {
 		if (message.type === "response") {
 			const id = typeof message.id === "string" ? message.id : "";
 			const entry = this.pending.get(id);
-			if (!entry || typeof message.success !== "boolean" ||
-				(message.command !== undefined && message.command !== entry.command)) return;
+			if (!entry) return;
+			if (typeof message.success !== "boolean" || message.command !== entry.command) {
+				this.failRequest(id, new RpcProtocolError(`Invalid RPC response for ${entry.command}: expected matching command and boolean success`));
+				return;
+			}
 			this.pending.delete(id);
 			if (message.success) {
 				// A reply can establish dispatch before the local stream callback fires.
@@ -698,14 +705,15 @@ export class RpcSubprocess {
 	 * prove responsiveness only; a busy bit alone does not advance preflight.
 	 * After a run starts, only the caller's run watchdog may retire it.
 	 */
-	prompt(message: string, observer?: PromptDispatchObserver): Promise<unknown> {
+	prompt(message: string, observer?: PromptDispatchObserver): Promise<PromptReceipt> {
 		const previousRun = this.runStartVersion;
 		let lastProgressAt = performance.now();
 		let seenEvents = this.forwardEventVersion;
 		const promptId = this.activePromptId = observer?.promptId ?? randomUUID();
 		const text = this.capabilityToken ? framePrompt(this.capabilityToken, promptId, message) : message;
 		const { id, promise } = this.sendInternal({ type: "prompt", message: text, streamingBehavior: "followUp" }, observer);
-		if (!id) return promise;
+		const receipt = promise.then(requirePromptReceipt);
+		if (!id) return receipt;
 		const cancellation = new AbortController();
 		const awaitingPreflight = () => this.pending.has(id) && this.runStartVersion === previousRun;
 		let failures = 0;
@@ -749,7 +757,7 @@ export class RpcSubprocess {
 			// A pending preflight probe cannot compete with the run watchdog.
 			stopProbing();
 		});
-		return promise.finally(() => {
+		return receipt.finally(() => {
 			offRunStart();
 			stopProbing();
 		});
@@ -760,25 +768,22 @@ export class RpcSubprocess {
 		return this.send({ type: "abort" });
 	}
 
-	/** Live session state (isStreaming/isCompacting/pendingMessageCount).
-	 * Used after agent_settled to confirm the child is TRULY idle: 0.85.x runs
-	 * auto-compaction asynchronously after settle, and a compaction-resumed run
-	 * would otherwise look like fresh output arriving after delivery.
-	 * Bounded: a child whose event loop is stalled must not hang the probe. */
+	/** Bounded liveness probe: settlement is not proof that the prompt's command
+	 * or extension work has returned or that all queued work has drained. */
 	async getState(): Promise<RpcState> {
 		return requireRunState(await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS));
 	}
 
 	/** Return the verified writer's reported file from the same RPC reply; do not probe twice. */
 	async verifySession(expected: RpcExpectedSession, signal?: AbortSignal): Promise<string | undefined> {
-		const state = await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS, false, signal) as RpcState | undefined;
+		const state = requireRunState(await this.sendWithTimeout({ type: "get_state" }, STATE_TIMEOUT_MS, false, signal));
 		signal?.throwIfAborted();
 		if (!this.alive) throw new RpcTransportError("pi RPC connection closed during session verification");
 		this.assertReadyCapabilities();
 		// An ID-only warm probe must not discard the approved cold --session path.
 		if (this.expectedSession?.file !== undefined) assertSession(state, this.expectedSession);
 		assertSession(state, expected);
-		return state?.sessionFile;
+		return state.sessionFile;
 	}
 
 	hasConfirmedExit(): boolean {

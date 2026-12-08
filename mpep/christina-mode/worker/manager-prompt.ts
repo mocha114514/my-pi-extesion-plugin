@@ -4,6 +4,14 @@ import { sanitizeControlText } from "./types.ts";
 // A responsive get_state is not proof that Pi will acknowledge a particular prompt.
 const PROMPT_ACK_TIMEOUT_MS = 30_000;
 
+type PromptDisposition = "started" | "queued" | "handled";
+
+function readDisposition(data: unknown): PromptDisposition | undefined {
+	if (!data || typeof data !== "object" || !("disposition" in data)) return undefined;
+	const { disposition } = data;
+	return disposition === "started" || disposition === "queued" || disposition === "handled" ? disposition : undefined;
+}
+
 interface PromptDispatchInput {
 	client: ChristinaRpcClient;
 	trimmed: string;
@@ -28,9 +36,7 @@ export class WorkerPrompt {
 		const streamingBehavior: "steer" | "followUp" = mode === "steer" ? "steer" : "followUp";
 		const commandMatch = trimmed.match(/^\/([^\s]+)/);
 		const commandName = commandMatch?.[1];
-		let result: { disposition?: unknown } | undefined;
-		const mayHaveSwitchedSession = (disposition: unknown) =>
-			disposition === "handled" || (typeof disposition !== "string" && commandName !== undefined);
+		let disposition: PromptDisposition;
 		const refreshSession = async () => {
 			if (!input.isCurrent() || !client.alive) return;
 			try { await input.refreshSession(); }
@@ -66,21 +72,25 @@ export class WorkerPrompt {
 		this.onError = waiter;
 		this.onNotify = notifyWaiter;
 		try {
-			result = await client.prompt(
+			const data = await client.prompt(
 				trimmed, streamingBehavior, dispatchController.signal, PROMPT_ACK_TIMEOUT_MS,
 				error => { if (input.isCurrent()) input.lateRejection(error); },
 				data => {
 					// A detached slash command can still change the active session. Reconcile
 					// the observed identity, never resend the prompt or start another turn.
-					if (mayHaveSwitchedSession((data as { disposition?: unknown } | undefined)?.disposition)) {
-						void refreshSession();
-					}
+					if (readDisposition(data) === "handled") void refreshSession();
 				},
-			) as { disposition?: unknown } | undefined;
-			if (mayHaveSwitchedSession(result?.disposition) && !capturedExtError) {
+			);
+			const acknowledged = readDisposition(data);
+			if (acknowledged === undefined) {
+				// A correlated reply ends the transport fence, but its payload cannot
+				// tell us what Pi did. This is not a timeout or a worker rejection.
+				throw new Error(`Worker RPC protocol error: prompt acknowledgement has a missing or invalid disposition. Inspect ${input.statusCall()} before sending again.`);
+			}
+			disposition = acknowledged;
+			if (disposition === "handled" && !capturedExtError) {
 				// Give stdout event delivery a brief tick to surface any `extension_error`
-				// or `notify` emitted alongside an immediately handled extension slash command
-				// (including Pi 0.85.1 where `disposition` is omitted).
+				// or `notify` emitted alongside an immediately handled extension slash command.
 				await new Promise((resolve) => setTimeout(resolve, 25));
 			}
 		} catch (error) {
@@ -109,17 +119,14 @@ export class WorkerPrompt {
 		if (capturedExtError) {
 			throw new Error(`Worker extension command failed: ${capturedExtError}`);
 		}
-		const disposition = typeof result?.disposition === "string" ? result.disposition : undefined;
 		const noticesSuffix = capturedNotices.length > 0
 			? `\n${capturedNotices.map((n) => `[${n.level}] ${sanitizeControlText(n.message, 500)}`).join("\n")}`
 			: "";
 
-		if (mayHaveSwitchedSession(disposition)) {
-			// Extension slash commands (e.g. ctx.newSession()) can switch the worker's
-			// active session without starting an agent turn on both Pi 1.5.2 (`handled`)
-			// and Pi 0.85.1 (omitted disposition); refresh only session state (skipping
-			// turn stats so an in-flight streaming turn is not double-counted when
-			// `turn_end` later fires).
+		if (disposition === "handled") {
+			// A handled extension command can switch the active session without
+			// starting an agent turn. Refresh identity only, so an in-flight turn
+			// is not counted twice when `turn_end` later fires.
 			let timeout: ReturnType<typeof setTimeout> | undefined;
 			try {
 				await Promise.race([
@@ -129,8 +136,6 @@ export class WorkerPrompt {
 			} finally {
 				if (timeout) clearTimeout(timeout);
 			}
-		}
-		if (disposition === "handled") {
 			return `Handled by a worker extension (check ${input.statusCall()} if it started a background turn).${noticesSuffix}`;
 		}
 		if (disposition === "queued") {
@@ -138,11 +143,6 @@ export class WorkerPrompt {
 				? "Steering message injected into the active worker run."
 				: "Worker is busy, so the message was queued as a follow-up.";
 		}
-		if (disposition === "started") {
-			return "Message dispatched to the worker. Check this worker's unread events with christina_status; a notification does not guarantee a new turn.";
-		}
-		return (mode === "steer"
-			? `Steering delivery accepted by the worker (check ${input.statusCall()} if no background run started).`
-			: `Prompt accepted by the worker. Check ${input.statusCall()} for its current state; run completion is recorded in unread events.`) + noticesSuffix;
+		return "Message dispatched to the worker. Check this worker's unread events with christina_status; a notification does not guarantee a new turn.";
 	}
 }

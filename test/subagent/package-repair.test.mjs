@@ -94,7 +94,7 @@ test("an undelivered startup plan reclaims only its own npm install", { timeout:
 	const options = fixture(t);
 	const installs = mockNpm(options);
 	const mailbox = instance(options);
-	const context = { cwd: options.cwd };
+	const context = { cwd: options.cwd, isProjectTrusted: () => false };
 	const config = agent(options, { extensions: [npmSource] });
 	const delivered = await buildSpawn(config, mailbox, options.cwd, context);
 	const [owned] = attempts(mailbox.dir);
@@ -136,7 +136,7 @@ test("Pi 1.8 validates tool selectors before startup and preserves structured de
 	const options = fixture(t);
 	mockNpm(options);
 	const mailbox = instance(options);
-	const context = { cwd: options.cwd };
+	const context = { cwd: options.cwd, isProjectTrusted: () => false };
 	const structured = { output: { summary: "string" }, extensions: [npmSource] };
 	await assert.rejects(buildSpawn(agent(options, { ...structured, tools: ["read", "-submit_result"] }), mailbox, options.cwd, context),
 		/must use either a plain allowlist or only \+name\/-name modifiers/);
@@ -145,17 +145,19 @@ test("Pi 1.8 validates tool selectors before startup and preserves structured de
 	const modifiers = await buildSpawn(agent(options, { ...structured, extensions: [], tools: ["-submit_result", "-bash"] }),
 		mailbox, options.cwd, context);
 	assert.equal(modifiers.args[modifiers.args.indexOf("--tools") + 1], "-submit_result,-bash,+submit_result,+request_compaction");
-	const plan = await buildSpawn(agent(options, { ...structured, extensions: [], tools: ["read"], excludeTools: ["submit_result", "bash"] }),
+	const plan = await buildSpawn(agent(options, { ...structured, extensions: [], tools: ["read", "mcp_*"], excludeTools: ["submit_result", "bash*"] }),
 		mailbox, options.cwd, context);
-	assert.equal(plan.args[plan.args.indexOf("--tools") + 1], "read,submit_result,request_compaction");
-	assert.equal(plan.args[plan.args.indexOf("--exclude-tools") + 1], "bash");
+	assert.equal(plan.args[plan.args.indexOf("--tools") + 1], "read,mcp_*,submit_result,request_compaction");
+	assert.equal(plan.args[plan.args.indexOf("--exclude-tools") + 1], "bash*");
+	await assert.rejects(buildSpawn(agent(options, { ...structured, extensions: [], excludeTools: ["submit_*"] }),
+		mailbox, options.cwd, context), /conflicts with required structured-output tool/);
 });
 
 test("role-builtins are kept verbatim and MCP still uses the role-filtered path", async (t) => {
 	const options = fixture(t);
 	const plan = await buildSpawn(agent(options, {
 		extensions: ["builtin:llama.cpp", "builtin:tool-search", "builtin:llama.cpp", "builtin:mcp"],
-	}), instance(options), options.cwd, { cwd: options.cwd });
+	}), instance(options), options.cwd, { cwd: options.cwd, isProjectTrusted: () => false });
 	const extensions = plan.args.flatMap((arg, index) => arg === "--extension" ? [plan.args[index + 1]] : []);
 	assert.deepEqual(extensions.filter(source => source.startsWith("builtin:")), [
 		"builtin:llama.cpp", "builtin:tool-search", "builtin:mcp",

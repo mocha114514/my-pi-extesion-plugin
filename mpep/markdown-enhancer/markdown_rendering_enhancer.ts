@@ -11,7 +11,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import { wrapMethod } from "../path-links/method-wrappers.ts";
+import { wrapMethod } from "../shared/method-wrappers.ts";
 import { installSelectionCopy } from "../shared/selection-copy.ts";
 import {
 	allocSelectionBlockId,

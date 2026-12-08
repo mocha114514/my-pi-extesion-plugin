@@ -27,7 +27,7 @@ export function sandbox(t: TestContext) {
 		const handlers = new Map<string, Hook[]>();
 		const tools = new Map<string, Tool>();
 		const notices: string[] = [];
-		const context = { cwd: root, hasUI: false, isIdle: () => false,
+		const context = { cwd: root, hasUI: false, isIdle: () => false, isProjectTrusted: () => false,
 			sessionManager: { getSessionFile: () => undefined, getSessionId: () => id } } as unknown as ExtensionContext;
 		extension({
 			on(name: string, hook: Hook) { handlers.set(name, [...(handlers.get(name) ?? []), hook]); },

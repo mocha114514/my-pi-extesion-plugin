@@ -119,8 +119,8 @@ export function managedBash(helper: string, shellPath: () => string | undefined)
 type BashDefinition = NonNullable<ReturnType<AgentSession["getToolDefinition"]>>;
 
 function builtInBash(session: AgentSession) {
-	// A caller-provided SDK base tool is also labelled "builtin" in both
-	// versions. Require Pi's default base map as well as exact tool provenance.
+	// A caller-provided SDK base tool is also labelled "builtin". Require
+	// Pi's default base map as well as exact tool provenance.
 	const runtime = session as unknown as {
 		_baseToolsOverride?: unknown;
 		_baseToolDefinitions?: Map<string, BashDefinition>;
@@ -129,9 +129,7 @@ function builtInBash(session: AgentSession) {
 		? runtime._baseToolDefinitions?.get("bash") : undefined;
 	const tool = session.getToolDefinition("bash");
 	const source = session.getAllTools().find(({ name }) => name === "bash")?.sourceInfo;
-	// Pi 0.85.1 and 1.6 respectively use the bracketed and unbracketed paths.
-	const local = !!base && tool === base && source?.source === "builtin" &&
-		(source.path === "<builtin:bash>" || source.path === "builtin:bash");
+	const local = !!base && tool === base && source?.source === "builtin" && source.path === "builtin:bash";
 	const unselectedLocal = !!base && !tool && !source && !session.extensionRunner.getToolDefinition("bash");
 	return { tool, local, unselectedLocal };
 }

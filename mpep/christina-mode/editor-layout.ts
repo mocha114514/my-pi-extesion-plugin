@@ -24,11 +24,6 @@ interface EditorFrame {
 	clip: Rect;
 }
 
-interface ContainerMouseLayout {
-	width: number;
-	children: readonly { component: Component; height: number }[];
-}
-
 interface ContainerChildLines {
 	width: number;
 	children: readonly Component[];
@@ -36,21 +31,13 @@ interface ContainerChildLines {
 }
 
 function renderedChildHeights(container: Container, width: number): readonly number[] | undefined {
-	// The fixed dock treats the ordinary editor Container as a layout leaf.
-	// Pi 1.6 reuses concatenated child lines; Pi 0.85 reuses mouse heights.
-	// Validate either cache against the present child list and never re-render
-	// to measure: editor rendering can change both geometry and mouse state.
+	// The editor dock is a layout leaf. Use its painted child geometry rather
+	// than rendering again, which can mutate editor and mouse state.
 	const lines = Reflect.get(container, "childLines") as ContainerChildLines | undefined;
-	if (lines) {
-		if (lines.width !== width || lines.children.length !== container.children.length ||
-			lines.parts.length !== lines.children.length ||
-			!lines.children.every((child, index) => child === container.children[index])) return undefined;
-		return lines.parts.map((part) => part.length);
-	}
-	const layout = Reflect.get(container, "mouseLayout") as ContainerMouseLayout | undefined;
-	if (!layout || layout.width !== width || layout.children.length !== container.children.length ||
-		!layout.children.every((child, index) => child.component === container.children[index])) return undefined;
-	return layout.children.map((child) => child.height);
+	if (!lines || lines.width !== width || lines.children.length !== container.children.length ||
+		lines.parts.length !== lines.children.length ||
+		!lines.children.every((child, index) => child === container.children[index])) return undefined;
+	return lines.parts.map(part => part.length);
 }
 
 function findInRenderedContainer(component: Component, x: number, y: number, width: number, clip: Rect): EditorFrame | undefined {

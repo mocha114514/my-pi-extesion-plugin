@@ -546,7 +546,7 @@ export class ChristinaRpcClient {
 		return false;
 	}
 
-	/** Legacy Pi can re-enter shutdown even when a read-only handler returns. */
+	/** Guarded idle release waits for every earlier RPC handler, including reads. */
 	hasOutstandingRemoteRequests(): boolean {
 		return this.remoteCommands.size > 0 && !this.remoteWriterDrained();
 	}
@@ -760,9 +760,9 @@ export class ChristinaRpcClient {
 		const totalBudgetMs = responsive ? responsiveTimeoutMs : unresponsiveTimeoutMs;
 		const deadline = Date.now() + totalBudgetMs;
 
-		// On Pi 0.85.1, stdin EOF calls dispose() without awaiting session.abort(),
-		// so always attempt abort within the shared deadline (even if get_state
-		// timed out) before closing stdin.
+		// Pi 1.8 handles EOF by awaiting runtime disposal, including session abort,
+		// shutdown hooks, and pending credential writes. First request abort while
+		// the RPC channel is open, using the same stop deadline even if the probe failed.
 		if (this.alive) {
 			const abortBudgetMs = Math.max(500, deadline - Date.now());
 			await this.send({ type: "abort" }, abortBudgetMs).catch(() => undefined);

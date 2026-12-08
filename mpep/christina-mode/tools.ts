@@ -435,22 +435,10 @@ const renderChristinaResult: NonNullable<ToolDefinition["renderResult"]> = (resu
 
 export interface ChristinaToolsController {
 	/**
-	 * Switch tool exposure between `"hidden"` (inactive sessions on Pi >= 1.5:
-	 * non-declarable, non-searchable by `tool_search`, non-callable by `codemode`,
-	 * and ineligible during branch restoration so `_pendingToolNames` stays intact)
-	 * and `"direct"` (active christina sessions). Pi 0.85.1 ignores `exposure`.
+	 * Hide inactive tools from the model and tool discovery, and expose them
+	 * directly when Christina is active.
 	 */
 	setExposure(exposure: "hidden" | "direct"): void;
-}
-
-export interface RegisterChristinaToolsOptions {
-	/**
-	 * Whether the host Pi runtime supports `ToolDefinition.exposure` (Pi >= 1.5).
-	 * On Pi 0.85.1, re-calling `pi.registerTool()` triggers `refreshTools()`
-	 * which can reactivate unrelated disabled allowlisted tools, so exposure
-	 * switching is a no-op there and visibility is managed solely via active tools.
-	 */
-	supportsToolExposure?: boolean;
 }
 
 /** Validate optional per-worker launch overrides against the lists configured in christina-mode.md. */
@@ -524,9 +512,7 @@ function formatCreatePreview(model: unknown, thinking: unknown): string {
 export function registerChristinaTools(
 	pi: ExtensionAPI,
 	host: ChristinaToolsHost,
-	options?: RegisterChristinaToolsOptions,
 ): ChristinaToolsController {
-	const supportsToolExposure = options?.supportsToolExposure !== false;
 	const definitions: Array<Parameters<ExtensionAPI["registerTool"]>[0]> = [];
 	let currentExposure: "hidden" | "direct" = "hidden";
 
@@ -562,11 +548,7 @@ export function registerChristinaTools(
 			},
 		};
 		definitions.push(registered as Parameters<ExtensionAPI["registerTool"]>[0]);
-		pi.registerTool(
-			(supportsToolExposure
-				? { ...registered, exposure: currentExposure }
-				: registered) as typeof definition,
-		);
+		pi.registerTool({ ...registered, exposure: currentExposure });
 	};
 
 	registerChristinaTool({
@@ -1248,7 +1230,7 @@ export function registerChristinaTools(
 
 	return {
 		setExposure(next: "hidden" | "direct") {
-			if (!supportsToolExposure || next === currentExposure) return;
+			if (next === currentExposure) return;
 			currentExposure = next;
 			for (const definition of definitions) {
 				pi.registerTool({

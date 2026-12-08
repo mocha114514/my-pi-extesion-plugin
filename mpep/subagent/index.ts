@@ -625,14 +625,6 @@ export default function (pi: ExtensionAPI): void {
 		},
 	});
 
-	// Pi 0.85 ignores isError on return values from execute(). Mark the actual
-	// tool result through its supported hook, without losing details or the body.
-	pi.on("tool_result", event => {
-		if (event.toolName === "subagent_check" && (event.details as { isError?: boolean } | undefined)?.isError === true) {
-			return { isError: true };
-		}
-	});
-
 	pi.registerTool({
 		name: "subagent_check",
 		label: "Check Subagent Result",
@@ -672,7 +664,9 @@ export default function (pi: ExtensionAPI): void {
 				}
 				const body = renderBody(instance.meta.status === "running" ? "The run is still in progress; there is no result to read yet."
 					: "(no local result recorded)");
+				const isError = Boolean(lastError) || instance.meta.status === "recovered";
 				return {
+					isError,
 					content: [{
 						type: "text" as const,
 						text: `${timing}\n[${currentPool.foreignMessage(instance.meta.id, instance.foreignOwner)}]\n${body}`,
@@ -688,7 +682,7 @@ export default function (pi: ExtensionAPI): void {
 						writerKind: instance.foreignOwner.writerKind,
 						unconfirmedReap: instance.foreignOwner.unconfirmedReap,
 						outputTruncated,
-						isError: Boolean(lastError) || instance.meta.status === "recovered",
+						isError,
 						errorMessage: lastError,
 					},
 				};
@@ -715,6 +709,7 @@ export default function (pi: ExtensionAPI): void {
 
 			if (instance.meta.status === "recovered") {
 				return {
+					isError: true,
 					content: [{
 						type: "text" as const,
 						text: `${timing}\n${renderBody(`Subagent "${instance.meta.id}" was interrupted and has no result.`)}\n` +
@@ -736,7 +731,9 @@ export default function (pi: ExtensionAPI): void {
 				};
 			}
 
+			const isError = Boolean(lastError);
 			return {
+				isError,
 				content: [{ type: "text" as const, text: `${timing}\n${renderBody("(subagent produced no text output)")}` + decisionInstruction(instance.meta.id) }],
 				details: {
 					instanceId: instance.meta.id,
@@ -745,7 +742,7 @@ export default function (pi: ExtensionAPI): void {
 					finalOutput: output,
 					usage: instance.usage,
 					outputTruncated,
-					isError: Boolean(lastError),
+					isError,
 					errorMessage: lastError,
 				},
 			};

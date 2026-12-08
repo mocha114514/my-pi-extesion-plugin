@@ -104,7 +104,7 @@ function runnerEntries(session: AgentSession): RunnerEntry[] | undefined {
 }
 
 export function registerMacBashCapability(pi: ExtensionAPI, prepare: MacBashRegistration): void {
-	// Pi 1.6 wraps callbacks on registration, so use execution by the actual
+	// Pi wraps callbacks on registration, so use execution by the actual
 	// session_start lifecycle, not metadata attached to the input function.
 	pi.on("session_start", (_event, ctx) => {
 		startupObservations()?.get(ctx.sessionManager)?.mac.push(prepare);
@@ -294,9 +294,6 @@ function installCapabilityLifecycle(
 		}
 		const state = root;
 		if (state.session !== this) return bind.call(this, bindings);
-		// Pi 0.85.1's switch_session handler binds again after the runtime's
-		// rebind callback. That is not another extension generation.
-		if (state.lastReady && !state.loading) return;
 		state.ui = bindings.uiContext;
 		try {
 			verifyAndProtect(this);
@@ -319,7 +316,7 @@ function installCapabilityLifecycle(
 		begin(this, state);
 		try { await reload.call(this, options); }
 		catch (error) {
-			// Pi 1.6 can refuse a reload before touching the current runner
+			// Pi can refuse a reload before touching the current runner
 			// (e.g. during a turn). No extension load occurred in that case.
 			const prior = state.lastReady;
 			try {

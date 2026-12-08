@@ -402,14 +402,9 @@ test("fullscreen uses the host's rendered Container dock cache and never measure
 		const layout = () => (Reflect.get(f.tui, "currentLayout") as { root: Parameters<typeof findChristinaEditorFrame>[0] }).root;
 		const { x, y } = f.label();
 		const cached = Reflect.get(f.editorContainer, "childLines");
-		if (process.env.CHRISTINA_TEST_EXPECT_CHILD_LINES === "1" || "childLines" in f.editorContainer) {
-			assert.equal(Reflect.get(f.editorContainer, "mouseLayout"), undefined);
-			assert.deepEqual(cached.children, f.editorContainer.children);
-			assert.equal(cached.parts[0].length, 3);
-			assert.equal(Reflect.get(f.nested, "childLines").children[0], f.editor);
-		} else {
-			assert.equal(Reflect.get(f.editorContainer, "mouseLayout").children[0].height, 3);
-		}
+		assert.deepEqual(cached.children, f.editorContainer.children);
+		assert.equal(cached.parts[0].length, 3);
+		assert.equal(Reflect.get(f.nested, "childLines").children[0], f.editor);
 		const measurements = f.dockMeasurements();
 		assert.equal(findChristinaEditorFrame(layout())?.y, y - 2);
 		assert.equal(f.dockMeasurements(), measurements);

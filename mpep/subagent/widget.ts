@@ -121,9 +121,8 @@ class SubagentOverlay implements Component {
 			return { dot, id, model, thinking, status };
 		});
 
-		// Column widths from content, clamped to the ALLOCATED width (pi caps
-		// overlay width — 0.85.x defaults to at most 80 columns — and forcibly
-		// truncates any line beyond it, which would eat the right border).
+		// Clamp content widths to the allocated overlay width so Pi does not
+		// truncate the right border.
 		const plain = (s: string) => visibleWidth(s);
 		const idW = Math.max(...rows.map((r) => plain(r.id)));
 		const modelW = Math.max(...rows.map((r) => plain(r.model)));

@@ -15,11 +15,7 @@ export {
 	type WorkerSnapshot,
 	type WorkerStatus,
 } from "./types.ts";
-export {
-	buildInheritedCliArgs,
-	detectPiRuntimeCapabilities,
-	type PiRuntimeCapabilities,
-} from "./cli.ts";
+export { buildInheritedCliArgs } from "./cli.ts";
 export { recoverStaleRebaseBackups } from "./session-files.ts";
 export { cleanupPreservedEphemeralWorkerDir } from "./disposal.ts";
 export type { WorkerLaunchOverrides } from "./launch-settings.ts";

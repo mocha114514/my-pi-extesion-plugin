@@ -43,7 +43,7 @@ function fixture(t: TestContext) {
 import { writeFileSync } from "node:fs";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
 import { foregroundPiArgs, inspectPiRuntime } from ${localModule("worker/pi-runtime.ts")};
-import { buildInheritedCliArgs, detectPiRuntimeCapabilities } from ${localModule("worker/cli.ts")};
+import { buildInheritedCliArgs } from ${localModule("worker/cli.ts")};
 import { workerReleaseRuntime } from ${localModule("worker/release-runtime.ts")};
 import { planWorkerLaunch } from ${localModule("worker/manager-launch.ts")};
 export default function(pi) {
@@ -52,7 +52,6 @@ export default function(pi) {
 		const before = release.pendingNextTurn(ctx);
 		if (arg === "queue") pi.sendMessage({ customType: "fixture", content: "queued", display: false }, { deliverAs: "nextTurn" });
 		const runtime = inspectPiRuntime();
-		const caps = detectPiRuntimeCapabilities();
 		const flags = foregroundPiArgs(runtime);
 		const inherited = buildInheritedCliArgs(process.cwd(), false, {
 			kind: "structured", model: "fixture/offline", modelId: "offline", provider: "fixture",
@@ -68,7 +67,7 @@ export default function(pi) {
 			verifyApiKeyForProvider: async () => auth?.source === "runtime",
 		}) : undefined;
 		writeFileSync(${JSON.stringify(resultFile)}, JSON.stringify({
-			before, after: release.pendingNextTurn(ctx), caps, kind: runtime.kind, diagnostic: runtime.diagnostic,
+			before, after: release.pendingNextTurn(ctx), kind: runtime.kind, diagnostic: runtime.diagnostic,
 			launch: runtime.launch, worker, offline: flags.includes("--offline"),
 			evidence: { bunMain: globalThis.Bun?.main, argv1: process.argv[1], execPath: process.execPath, packageDir: getPackageDir(), title: process.title },
 			inheritedKey: inherited.args.includes("--api-key") || inherited.args.includes(${JSON.stringify(key)}),
@@ -154,7 +153,6 @@ for (const layout of layouts) {
 		assert.equal(result.model, "fixture");
 		assert.equal(result.before, false, "the same live SDK session starts with an empty queue");
 		assert.equal(result.after, true, "the live SDK sees extension nextTurn work absent from RPC state");
-		assert.deepEqual(Object.values(result.caps), Array(5).fill(true), JSON.stringify(result.caps));
 
 		if (layout.name === "Node bundle" || layout.kind === "bun-standalone") {
 			const worker = await probe({ command: result.launch.command, args: [...result.launch.args, ...result.worker.args] }, {

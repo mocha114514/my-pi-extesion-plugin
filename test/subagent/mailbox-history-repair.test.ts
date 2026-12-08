@@ -71,7 +71,7 @@ async function buildArtifacts(pool: InstancePool, root: string, instance: Instan
 	fs.writeFileSync(path.join(pkg, "worker.ts"), "export default function () {}\n");
 	fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ pi: { extensions: [guard, "./worker.ts"] } }));
 	const role = { name: "scout", description: "fixture", extensions: [pkg], mcp: [], systemPrompt: "Fixture prompt.", filePath: pkg };
-	const context = { cwd: root } as ExtensionContext;
+	const context = { cwd: root, isProjectTrusted: () => false } as ExtensionContext;
 	const plan = await buildSpawn(role, instance, root, context, undefined, () => pool.assertOwned(instance));
 	const projection = plan.args.find(value => path.basename(value).startsWith(".cli-package-"));
 	const guardEntry = plan.args.find(value => path.basename(value).startsWith(".delete-guard-"));
@@ -204,10 +204,11 @@ test("an ID-only warm RPC check retains the approved startup path", async t => {
 	const client = new RpcSubprocess(process.cwd(), [], undefined, undefined, { id: "child", file });
 	client.alive = true;
 	const wire = client as unknown as { sendWithTimeout(): Promise<unknown> };
-	const state = t.mock.method(wire, "sendWithTimeout", async () => ({ sessionId: "child", sessionFile: copy }));
+	const idle = { sessionId: "child", isStreaming: false, isCompacting: false, pendingMessageCount: 0 };
+	const state = t.mock.method(wire, "sendWithTimeout", async () => ({ ...idle, sessionFile: copy }));
 	await assert.rejects(client.verifySession({ id: "child" }), /sessionFile mismatch/);
 	assert.equal(state.mock.callCount(), 1);
-	state.mock.mockImplementation(async () => ({ sessionId: "child", sessionFile: file }));
+	state.mock.mockImplementation(async () => ({ ...idle, sessionFile: file }));
 	assert.equal(await client.verifySession({ id: "child" }), file);
 });
 

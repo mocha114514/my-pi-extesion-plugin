@@ -1,4 +1,4 @@
-/** Exclusive lifecycle leases and the compatibility protocol for old Pi clients. */
+/** Exclusive lifecycle leases, including coordination with older Christina writers. */
 
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";

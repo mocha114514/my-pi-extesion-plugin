@@ -4,7 +4,7 @@
 // userMessageText after send. Re-render link inners without the default fg.
 
 import { getCapabilities, hyperlink, Markdown, type MarkdownTheme } from "@earendil-works/pi-tui";
-import { wrapMethod } from "./method-wrappers.ts";
+import { wrapMethod } from "../shared/method-wrappers.ts";
 
 const patchSlot = Symbol.for("mpep.path-links.link-color");
 const patches = globalThis as unknown as Record<symbol, (() => void) | undefined>;

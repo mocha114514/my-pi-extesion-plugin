@@ -1,9 +1,8 @@
 /**
- * Pi runtime capability detection and CLI flag inheritance for spawning the
+ * CLI flag inheritance for spawning the
  * symbiotic christina worker process.
  */
 
-import * as piSdk from "@earendil-works/pi-coding-agent";
 import { homedir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,35 +12,7 @@ import type { LaunchModelTarget } from "./launch-settings.ts";
 export { splitThinkingSuffix } from "./launch-settings.ts";
 import { isSamePath, normalizeWindowsShellPath } from "./types.ts";
 
-export interface PiRuntimeCapabilities {
-	hasSettleCredentialWrites: boolean;
-	runsBeforeAgentStartOnCustomWakeup: boolean;
-	supportsBuiltinResourcePrefix: boolean;
-	supportsToolExposure: boolean;
-	supportsOverlayHandleDone: boolean;
-}
-
-function implementation(prototype: object | undefined, method: string): string {
-	const member = prototype && Object.getOwnPropertyDescriptor(prototype, method)?.value;
-	return typeof member === "function" ? Function.prototype.toString.call(member) : "";
-}
-
-/** Use the live SDK rather than stale sibling build files or a guessed version threshold. */
-export function detectPiRuntimeCapabilities(): PiRuntimeCapabilities {
-	const dispose = implementation(piSdk.AgentSessionRuntime?.prototype, "dispose");
-	const wakeup = implementation(piSdk.AgentSession?.prototype, "sendCustomMessage");
-	const resolveExtensions = implementation(piSdk.DefaultResourceLoader?.prototype, "loadExtensionPaths");
-	const showCustom = implementation(piSdk.InteractiveMode?.prototype, "showExtensionCustom");
-	return {
-		hasSettleCredentialWrites: /\.settleCredentialWrites\s*\(/.test(dispose),
-		runsBeforeAgentStartOnCustomWakeup: /messageType\s*:\s*["']custom["']/.test(wakeup),
-		supportsBuiltinResourcePrefix: resolveExtensions.includes("Unknown built-in extension:"),
-		supportsToolExposure: typeof Object.getOwnPropertyDescriptor(piSdk.AgentSession?.prototype ?? {}, "_getToolExposure")?.value === "function",
-		supportsOverlayHandleDone: showCustom.includes("extensionOverlays") && /\.hide\s*\(/.test(showCustom),
-	};
-}
-
-function isCliLocalResourcePath(value: string, supportsBuiltinPrefix: boolean): boolean {
+function isCliLocalResourcePath(value: string): boolean {
 	// Mirror Pi's `isLocalPath` (`utils/paths.ts`, case-sensitive scheme prefixes).
 	const trimmed = value.trim();
 	if (
@@ -51,7 +22,7 @@ function isCliLocalResourcePath(value: string, supportsBuiltinPrefix: boolean): 
 		trimmed.startsWith("http:") ||
 		trimmed.startsWith("https:") ||
 		trimmed.startsWith("ssh:") ||
-		(supportsBuiltinPrefix && trimmed.startsWith("builtin:"))
+		trimmed.startsWith("builtin:")
 	) {
 		return false;
 	}
@@ -61,12 +32,11 @@ function isCliLocalResourcePath(value: string, supportsBuiltinPrefix: boolean): 
 function resolveCliExtensionSource(
 	source: string,
 	launchCwd: string,
-	supportsBuiltinPrefix: boolean,
 ): string {
 	// Mirror Pi's `resolveCliPaths` -> `resolvePath(value, cwd)` in `main.ts`
 	// (no Unicode-space normalization, case-sensitive `file://` and package
 	// prefixes, and child-side resource loaders keep their own normalization).
-	if (!isCliLocalResourcePath(source, supportsBuiltinPrefix)) return source;
+	if (!isCliLocalResourcePath(source)) return source;
 	const normalized = normalizeWindowsShellPath(source);
 	const home = homedir();
 	if (normalized === "~") return home;
@@ -107,7 +77,6 @@ export function buildInheritedCliArgs(
 		if (arg === "--agent-dir") i++;
 		else if (!arg.startsWith("--agent-dir=")) argv.push(arg);
 	}
-	const supportsBuiltinPrefix = detectPiRuntimeCapabilities().supportsBuiltinResourcePrefix;
 	const args: string[] = [];
 	const trailingFlags: string[] = [];
 	let cliTrust: "--approve" | "--no-approve" | undefined;
@@ -202,13 +171,13 @@ export function buildInheritedCliArgs(
 			args.push("--exclude-tools", argv[++i]!);
 		} else if ((arg === "--extension" || arg === "-e") && i + 1 < argv.length) {
 			const value = argv[++i];
-			if (value) extensions.push(resolveCliExtensionSource(value, launchCwd, supportsBuiltinPrefix));
+			if (value) extensions.push(resolveCliExtensionSource(value, launchCwd));
 		} else if (arg === "--skill" && i + 1 < argv.length) {
 			const value = argv[++i];
-			if (value) args.push("--skill", resolveCliExtensionSource(value, launchCwd, supportsBuiltinPrefix));
+			if (value) args.push("--skill", resolveCliExtensionSource(value, launchCwd));
 		} else if (arg === "--prompt-template" && i + 1 < argv.length) {
 			const value = argv[++i];
-			if (value) args.push("--prompt-template", resolveCliExtensionSource(value, launchCwd, supportsBuiltinPrefix));
+			if (value) args.push("--prompt-template", resolveCliExtensionSource(value, launchCwd));
 		} else if (arg === "--api-key" || arg.startsWith("--api-key=")) {
 			// Pi binds this generic key to its own startup selection. Even an exact
 			// foreground provider match cannot prove the child's catalog or fallback.

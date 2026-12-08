@@ -372,7 +372,6 @@ test("SDK rebinding uses the exact file identity and returns the claim on UI ini
 		const fallback = shared.sessionStateFallback.get(first.key);
 		assert.ok(typeof fallback === "object" && fallback.enabled);
 		assert.equal(manager.getLeafId(), originalLeaf, "Pi rolls back the failed append");
-		assert.equal(fallback.unsafeLegacyLeaf, false);
 		manager.setSessionFile(fileB);
 		assert.equal(manager.getSessionId(), id);
 		await session.bindExtensions({ mode: "tui", uiContext: fixtureUI(notices) });
@@ -418,7 +417,7 @@ test("SDK print rebind preserves the ephemeral archive and retries a rolled-back
 		assert.equal(shared.fleet, undefined);
 		assert.equal(existsSync(archive), true);
 		const fallback = shared.sessionStateFallback.get(first.key);
-		assert.ok(typeof fallback === "object" && fallback.enabled && !fallback.unsafeLegacyLeaf);
+		assert.ok(typeof fallback === "object" && fallback.enabled);
 		persist.mock.restore();
 		await session.bindExtensions({ mode: "tui", uiContext: ui });
 		const reopened = shared.fleet!;

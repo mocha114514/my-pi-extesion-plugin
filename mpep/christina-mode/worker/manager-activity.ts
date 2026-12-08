@@ -42,8 +42,8 @@ function formatToolCallSummary(toolName: string, args: Record<string, unknown>):
 }
 
 function isStateBusy(state: Record<string, unknown>): boolean {
-	return Boolean(state.isStreaming) || Boolean(state.isCompacting) || state.isRetrying === true ||
-		Number(state.pendingMessageCount ?? 0) > 0;
+	// Pi 1.8 keeps isStreaming true through retry backoff and continuation.
+	return Boolean(state.isStreaming) || Boolean(state.isCompacting) || Number(state.pendingMessageCount ?? 0) > 0;
 }
 
 interface ActivitySample {
@@ -502,8 +502,7 @@ export class WorkerActivity {
 				}
 				break;
 			}
-			case "compaction_start":
-			case "auto_compaction_start": {
+			case "compaction_start": {
 				this.clearCompactionTimer();
 				this.compactionRevision++;
 				this.touchHeartbeat();
@@ -511,8 +510,7 @@ export class WorkerActivity {
 				this.setStatus("compacting");
 				break;
 			}
-			case "compaction_end":
-			case "auto_compaction_end": {
+			case "compaction_end": {
 				this.compactionRevision++;
 				this.touchHeartbeat();
 				this.pushActivity({
@@ -822,7 +820,7 @@ export class WorkerActivity {
 
 	private settlementBusy(state: Record<string, unknown>): boolean {
 		const wasAborted = this.runSettlement?.aborted || this.abortRequested;
-		return Boolean(state.isStreaming) || Boolean(state.isCompacting) || state.isRetrying === true ||
+		return Boolean(state.isStreaming) || Boolean(state.isCompacting) ||
 			(!wasAborted && Number(state.pendingMessageCount ?? 0) > 0);
 	}
 

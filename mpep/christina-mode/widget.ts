@@ -94,7 +94,6 @@ export interface ChristinaBorderBadgeOptions {
 
 export interface ChristinaBorderBadgeHandle {
 	sync(): void;
-	getTui(): TUI | undefined;
 	dispose(): void;
 }
 
@@ -203,9 +202,6 @@ export function createChristinaBorderBadge(
 			if (tui) syncHover(tui);
 			syncTimer();
 			tui?.requestRender();
-		},
-		getTui() {
-			return disposed ? undefined : tui;
 		},
 		dispose() {
 			if (disposed) return;

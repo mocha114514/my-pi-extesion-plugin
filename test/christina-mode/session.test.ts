@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { getPiInvocation, setChristinaPiEntryForTest } from "../../mpep/christina-mode/rpc-client.ts";
-import { isCurrentBranchUnsafeLegacy, readSessionLeaf } from "../../mpep/christina-mode/foreground-session-state.ts";
+import { readSessionChristinaState, SESSION_STATE_ENTRY } from "../../mpep/christina-mode/foreground-session-state.ts";
 import { saveChristinaPreferences } from "../../mpep/christina-mode/preferences.ts";
 import {
 	attachWorkerId,
@@ -17,7 +17,7 @@ import { ReloadWatch } from "../../mpep/christina-mode/reload-watch.ts";
 import type { ChristinaUnreadEvent } from "../../mpep/christina-mode/unread-events.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { InteractiveMode, type BeforeAgentStartUserEvent, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { type BeforeAgentStartUserEvent, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 function parseWakeupBatch(raw: string): ChristinaWakeupBatchEnvelope {
 	const parsed = JSON.parse(raw) as ChristinaWakeupBatchEnvelope;
@@ -39,15 +39,11 @@ test("a missing launcher script resolves the installed Pi CLI directly, not a sh
 	} finally { process.argv = argv; }
 });
 
-test("legacy session-state retry distinguishes an unknown branch from a safe sibling", () => {
-	const record = { enabled: true, unsafeLegacyLeaf: true, failedEntryIds: ["failed-entry"] };
-	const ctx = (manager: object) => ({ sessionManager: manager }) as unknown as ExtensionContext;
-	assert.equal(readSessionLeaf(ctx({ getLeafId() { throw new Error("stale context"); } })), undefined);
-	assert.equal(readSessionLeaf(ctx({ getLeafId: () => null })), null);
-	assert.equal(readSessionLeaf(ctx({ getLeafId: () => "" })), undefined);
-	assert.equal(isCurrentBranchUnsafeLegacy(undefined, record, ctx({ getLeafId: () => "sibling" })), true);
-	assert.equal(isCurrentBranchUnsafeLegacy(undefined, record, ctx({ getBranch: () => [{ id: "failed-entry" }] })), true);
-	assert.equal(isCurrentBranchUnsafeLegacy(undefined, record, ctx({ getBranch: () => [{ id: "sibling" }] })), false);
+test("session state uses the latest persisted toggle even on a sibling branch", () => {
+	const enabled = { type: "custom", customType: SESSION_STATE_ENTRY, data: { enabled: true } };
+	const disabled = { ...enabled, data: { enabled: false } };
+	const ctx = { sessionManager: { getEntries: () => [enabled, disabled], getBranch: () => [enabled] } } as unknown as ExtensionContext;
+	assert.deepEqual(readSessionChristinaState(ctx, undefined), { value: false, needsPersistence: false });
 });
 
 test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold reopen", async (t) => {
@@ -83,7 +79,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 			mode?: "print" | "tui"; independent?: boolean; deferStart?: boolean;
 			expectInactive?: boolean; expectWarning?: RegExp;
 			failPreBind?: boolean; install?: typeof install;
-			customOverlay?: boolean; readModel?: () => ExtensionContext["model"];
+			readModel?: () => ExtensionContext["model"];
 		} = {}) => {
 			const warnings: string[] = [];
 			const events = new Map<string, (event: object, ctx: ExtensionContext) => Promise<void>>();
@@ -96,7 +92,6 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 			const hostTui = {
 				get mode() { inputHostReads++; return "normal"; },
 				terminal: { rows: 30 }, requestRender() {},
-				showOverlay(component: typeof panel) { panel = component; return { hide() {} }; },
 			};
 			const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
 			const sessionManager = options.independent ? newManager(ephemeral) : managers[Number(ephemeral)];
@@ -118,16 +113,17 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 			const ctx = {
 				hasUI: options.mode !== "print", mode: options.mode ?? "tui", cwd: dir,
 				isIdle: () => true,
+				isProjectTrusted: () => true,
 				get model() { return options.readModel?.(); },
 				ui: {
 					notify: (message: string) => warnings.push(message), theme,
-					setWidget: (name: string, factory?: (tui: unknown) => void) => {
-						if (!options.customOverlay && name === "mpep-christina-mode-tui-probe") factory?.(hostTui);
-					},
+					setWidget() {},
 					custom: (factory: (tui: unknown, theme: unknown, keys: unknown, done: () => void) => NonNullable<typeof panel>) =>
 						new Promise<void>(resolve => {
-							assert.ok(options.customOverlay);
-							panel = factory(hostTui, theme, { matches: () => false, getKeys: () => [] }, resolve);
+							panel = factory(hostTui, theme, {
+								matches: (data: string, action: string) => data === "\r" && action === "tui.select.confirm",
+								getKeys: () => [],
+							}, () => { panel = undefined; resolve(); });
 						}),
 				},
 				sessionManager,
@@ -196,6 +192,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 			};
 			return {
 				call, manage, roster, summary, close, identity, start, emit, unread, pressShortcut, usePanel,
+				isPanelOpen: () => Boolean(panel),
 				activeTools: () => active,
 			};
 		};
@@ -458,6 +455,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 			let shortcutModelReads = 0;
 			const opening = host.pressShortcut(() => { shortcutModelReads++; });
 			host.usePanel("\r");
+			host.usePanel("\x03");
 			await opening;
 			for (let n = 0; n < 50 && !persisted.at(-1)?.data.enabled; n++) await delay(30);
 			assert.equal(persisted.at(-1)?.data.enabled, true);
@@ -518,26 +516,13 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 			now = 120_000;
 			abandoned.reloadWatch.expireIfDue();
 			assert.equal(getSharedLifecycle().owner, undefined);
-			await deferred.pressShortcut();
+			const opening = deferred.pressShortcut();
+			for (let n = 0; n < 50 && !deferred.isPanelOpen(); n++) await delay(30);
 			assert.ok(getSharedLifecycle().owner?.runtime);
 			assert.deepEqual(deferred.activeTools(), ["christina_worker", "christina_send", "christina_status", "christina_control", "christina_approval"]);
-			deferred.usePanel();
-		} finally { await deferred.close("quit"); }
-
-		// Model the newer live SDK's handle-owned overlay capability (not a CLI file probe).
-		const prototype = InteractiveMode.prototype;
-		const original = Object.getOwnPropertyDescriptor(prototype, "showExtensionCustom")!;
-		// This capability inspects the installed implementation. A mock wrapper
-		// exposes its trampoline source, not the replacement method body.
-		Object.defineProperty(prototype, "showExtensionCustom", { ...original, value() {
-			const extensionOverlays = { hide() {} }; extensionOverlays.hide();
-		} });
-		try {
-			host = await open("startup", false, false, { expectInactive: true, customOverlay: true });
-			const opening = host.pressShortcut();
-			host.usePanel("\x03");
+			deferred.usePanel("\x03");
 			await opening;
-		} finally { Object.defineProperty(prototype, "showExtensionCustom", original); }
+		} finally { await deferred.close("quit"); }
 	} finally {
 		try {
 			await shutdown?.();

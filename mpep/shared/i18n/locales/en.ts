@@ -242,7 +242,6 @@ export const en = {
   "plugin.compact-forewarn.desc": "Warns near the context limit and lets the AI compact at safe milestones; adds one continuation guide after native auto-compaction only when Pi leaves unfinished work idle",
   "plugin.drop-useless-reasoning-item-before-compact.name": "Thinking-only response cleanup before compaction",
   "plugin.drop-useless-reasoning-item-before-compact.desc": "Scans effective context at completed turn boundaries and omits thinking-only responses without body, tool calls, or other output; preserves original records and never retries",
-  "reasoningCleanup.unsupported": "This Pi runtime has no editable context boundary support. Thinking-only responses will not be omitted (verified with Pi 1.1.0).",
   "plugin.stderr-guard.name": "Library stderr Output Guard (/m-stderr)",
   "plugin.stderr-guard.desc": "Intercepts raw library stderr writes to prevent TUI screen tearing, shows a 10s toast alert, and provides an interactive terminal log modal",
   "plugin.user-bubble.name": "User message rounded border bubble",

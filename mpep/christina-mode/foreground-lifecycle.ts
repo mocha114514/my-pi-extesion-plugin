@@ -14,25 +14,6 @@ const FOREGROUND_VALIDITY_CHECK_MS = 1_000;
 
 export interface SessionStateFallbackRecord {
 	enabled: boolean;
-	/**
-	 * True on Pi 0.85.1 where a failed `appendEntry()` advances the in-memory
-	 * `leafId` without rolling it back. Retrying `appendEntry()` onto a branch
-	 * containing that unsaved leaf would persist a child whose parent does not
-	 * exist on disk and disconnect the saved conversation.
-	 */
-	unsafeLegacyLeaf: boolean;
-	/**
-	 * Specific unsaved in-memory entry IDs created by failed appends on Pi 0.85.1.
-	 * If the user later navigates (`/tree`) back to a persisted ancestor or
-	 * sibling branch that does not contain any of these IDs, writing is safe again.
-	 */
-	failedEntryIds?: string[];
-	/**
-	 * True when a failed legacy append could not capture a specific unsaved leaf
-	 * ID (e.g. migrated from an older bare-boolean fallback record), conservatively
-	 * blocking retries for this session on Pi 0.85.1.
-	 */
-	unsafeSessionWide?: boolean;
 }
 
 export interface ForegroundOwner {
@@ -46,8 +27,6 @@ export interface ForegroundOwner {
 	onInvalidated?: (reason: "pause" | "exit") => void;
 	reloadWatch?: ReloadWatch;
 	activation?: { persistEntry: boolean; key?: string };
-	releasePromptGate?: () => void;
-	legacyFallbackPending?: boolean;
 }
 
 export interface ParkedFleet {
@@ -74,13 +53,6 @@ interface SharedLifecycleState {
 	preservedEphemeralKeys: Set<string>;
 	ephemeralTokens: Map<string, string>;
 	sessionStateFallback: Map<string, SessionStateFallbackRecord | boolean>;
-	/**
-	 * Track unsaved Pi 0.85.1 leaf entry IDs independently from
-	 * `sessionStateFallback` so that a successful retry on another persisted
-	 * branch clears the pending value while still remembering the broken
-	 * in-memory entry ID if the user navigates back to it via `/tree`.
-	 */
-	unsafeLegacyLeafIdsBySession: Map<string, Set<string>>;
 	preservedPendingToolsBySession: Map<string, Set<string>>;
 	activeEphemeralKey: string | undefined;
 	exitListener: (() => void) | undefined;
@@ -102,7 +74,6 @@ export function getSharedLifecycle(): SharedLifecycleState {
 			preservedEphemeralKeys: new Set<string>(),
 			ephemeralTokens: new Map<string, string>(),
 			sessionStateFallback: new Map<string, SessionStateFallbackRecord | boolean>(),
-			unsafeLegacyLeafIdsBySession: new Map<string, Set<string>>(),
 			preservedPendingToolsBySession: new Map<string, Set<string>>(),
 			activeEphemeralKey: undefined,
 			exitListener: undefined,
@@ -127,17 +98,6 @@ export function getSharedLifecycle(): SharedLifecycleState {
 		if (!state.preservedEphemeralKeys) state.preservedEphemeralKeys = new Set<string>();
 		if (!state.ephemeralTokens) state.ephemeralTokens = new Map<string, string>();
 		if (!state.sessionStateFallback) state.sessionStateFallback = new Map<string, SessionStateFallbackRecord | boolean>();
-		if (!state.unsafeLegacyLeafIdsBySession) {
-			state.unsafeLegacyLeafIdsBySession = new Map<string, Set<string>>();
-			// Live-upgrade migration: seed the new hazard map from any structured
-			// fallback records already retained in `sessionStateFallback` before
-			// any read or retry can overwrite or delete them.
-			for (const [sid, raw] of state.sessionStateFallback) {
-				if (raw && typeof raw === "object" && Array.isArray(raw.failedEntryIds) && raw.failedEntryIds.length > 0) {
-					state.unsafeLegacyLeafIdsBySession.set(sid, new Set(raw.failedEntryIds));
-				}
-			}
-		}
 		if (!state.preservedPendingToolsBySession) state.preservedPendingToolsBySession = new Map<string, Set<string>>();
 	}
 	return state;
@@ -289,7 +249,6 @@ function migrateLegacySessionState(owner: ForegroundOwner): void {
 	if (!storageKey || storageKey === sessionId) return;
 	const shared = getSharedLifecycle();
 	moveLegacyValue(shared.sessionStateFallback, sessionId, storageKey);
-	moveLegacyValue(shared.unsafeLegacyLeafIdsBySession, sessionId, storageKey);
 	moveLegacyValue(shared.preservedPendingToolsBySession, sessionId, storageKey);
 }
 
@@ -300,10 +259,7 @@ export function releaseForeground(owner: ForegroundOwner): void {
 	clearForegroundObservation(owner);
 	owner.reloadWatch?.finish();
 	owner.reloadWatch = undefined;
-	const unpinPrompt = owner.releasePromptGate;
-	owner.releasePromptGate = undefined;
 	state.owner = undefined;
-	try { unpinPrompt?.(); } catch { /* A host descriptor cannot keep the owner registered. */ }
 }
 
 export function suspendForeground(owner: ForegroundOwner): void {
@@ -371,7 +327,6 @@ export function forgetForegroundArchive(owner: ForegroundOwner): void {
 	const token = state.managerTokens.get(owner.sessionManager);
 	if (token && buildWorkerSessionKey(token.sessionId, undefined, token.token) === key) state.managerTokens.delete(owner.sessionManager);
 	state.sessionStateFallback.delete(key);
-	state.unsafeLegacyLeafIdsBySession.delete(key);
 	state.preservedPendingToolsBySession.delete(key);
 	purgePreservedEphemeralKeys(state.activeEphemeralKey);
 	maybeDetachGlobalSignalHandlers();

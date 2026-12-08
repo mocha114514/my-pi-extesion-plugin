@@ -69,7 +69,6 @@ export default function turnNotify(pi: ExtensionAPI): void {
 	const handler = createTurnNotify(notifyTurnComplete);
 	pi.on("agent_start", handler.agentStart);
 	pi.on("agent_settled", (event) => {
-		// SDK 0.85.1 lacks this newer flag; Pi 1.1.0 supplies it at runtime.
-		handler.agentSettled("aborted" in event && event.aborted === true);
+		handler.agentSettled(event.aborted);
 	});
 }

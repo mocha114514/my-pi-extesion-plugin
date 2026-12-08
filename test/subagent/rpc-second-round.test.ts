@@ -17,6 +17,8 @@ import { mainSessionKey } from "../../mpep/subagent/paths.ts";
 import { emptyUsage, InstancePool, type Instance } from "../../mpep/subagent/pool.ts";
 import { createRunDispatcher } from "../../mpep/subagent/run-dispatcher.ts";
 
+const idleState = { isStreaming: false, isCompacting: false, pendingMessageCount: 0 };
+
 /** Use the real JSONL request matching, watchdog, and mailbox; replace only Pi's stdio. */
 function fixture(t: TestContext, structured = false, task = "Do the task", token?: string) {
 	const root = fs.mkdtempSync(path.join(tmpdir(), "mpep-rpc-second-round-"));
@@ -52,7 +54,7 @@ function fixture(t: TestContext, structured = false, task = "Do the task", token
 	const send = (frame: object) => wire.handleData(`${JSON.stringify(frame)}\n`);
 	const prompts: Array<{ id: string; message: string }> = [];
 	let probes = 0;
-	let state: object | undefined = { isStreaming: false };
+	let state: object | undefined = idleState;
 	wire.proc = {
 		stdin: {
 			write(line: string, written: (error?: Error) => void) {
@@ -82,7 +84,7 @@ function fixture(t: TestContext, structured = false, task = "Do the task", token
 		kills: () => kill.mock.callCount(),
 		probes: () => probes,
 		setState: (value: object | undefined) => { state = value; },
-		ack(disposition: "started" | "handled") {
+		ack(disposition: "started" | "queued" | "handled") {
 			send({ type: "response", command: "prompt", id: prompts.at(-1)?.id, success: true, data: { disposition } });
 		},
 		startNext(task: string) {
@@ -90,7 +92,7 @@ function fixture(t: TestContext, structured = false, task = "Do the task", token
 			dispatch(instance, structured, task, pool);
 		},
 		end(reason: string, text = "") {
-			state = { isStreaming: false };
+			state = idleState;
 			send({ type: "agent_end", messages: [{ role: "assistant", stopReason: reason, content: [{ type: "text", text }] }] });
 			send({ type: "agent_settled", aborted: reason === "aborted" });
 		},
@@ -110,15 +112,12 @@ function fixture(t: TestContext, structured = false, task = "Do the task", token
 	};
 }
 
-test("handled /ask waits for derived work and delivers its native structured submission", async t => {
+test("handled /ask delivers its derived turn's native structured submission", async t => {
 	const run = fixture(t, true, "/ask Work through this");
 	run.send({ type: "extension_error", event: "command", extensionPath: "command:other", error: "unrelated" });
-	run.ack("handled");
-	await run.tick(4);
-	assert.equal(run.instance.meta.status, "running");
-	assert.deepEqual(run.notices, []);
 	run.send({ type: "agent_start" });
-	run.setState({ isStreaming: true });
+	run.setState({ ...idleState, isStreaming: true });
+	run.ack("handled");
 	await run.tick(1, 600_000);
 	assert.equal(run.kills(), 0);
 	assert.equal(run.instance.meta.status, "running");
@@ -143,7 +142,6 @@ for (const task of ["/ask late", "plain input handled by a hook\nwith another li
 		let oldPending: string | undefined;
 		const notice = (message: string) => run.send({ type: "extension_ui_request", id: randomUUID(), method: "notify", message });
 		const session = {
-			extensionRunner: { getCommand: () => ({}) },
 			async prompt(text: string, options: { source: string }) {
 				if (options.source === "rpc") {
 					if (text === "next task") return;
@@ -193,7 +191,7 @@ for (const task of ["/ask late", "plain input handled by a hook\nwith another li
 test("a handled reply after a derived turn never triggers a second prompt", async t => {
 	const run = fixture(t, true, "/ask Do the work");
 	run.send({ type: "turn_start" });
-	run.setState({ isStreaming: true });
+	run.setState({ ...idleState, isStreaming: true });
 	await run.tick(1, 600_000);
 	assert.equal(run.probes(), 1);
 	assert.equal(run.kills(), 0);
@@ -278,7 +276,6 @@ test("an aborted Pi run suppresses earlier assistant prose", async t => {
 	run.ack("started");
 	run.send({ type: "agent_end", messages: [
 		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "old prose" }] },
-		{ role: "assistant", stopReason: "aborted", content: [] },
 	] });
 	run.send({ type: "agent_settled", aborted: true });
 	await run.tick(2);
@@ -288,6 +285,49 @@ test("an aborted Pi run suppresses earlier assistant prose", async t => {
 	assert.match(run.instance.meta.lastError!, /aborted internally/);
 	assert.equal(run.prompts.length, 1);
 });
+
+test("agent_end cannot deliver until the child settles and queued work drains", async t => {
+	const run = fixture(t);
+	run.ack("queued");
+	run.send({ type: "agent_end", messages: [
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "settled answer" }] },
+	] });
+	await run.tick(5);
+	assert.equal(run.instance.meta.status, "running", "agent_end is not the end of the run");
+	run.send({ type: "agent_settled", aborted: false });
+	run.setState({ ...idleState, pendingMessageCount: 1 });
+	await run.tick(5);
+	assert.equal(run.instance.meta.status, "running");
+	run.setState({ ...idleState, isCompacting: true });
+	await run.tick(5);
+	assert.equal(run.instance.meta.status, "running");
+	run.setState(idleState);
+	await run.tick(2);
+	await run.instance.runPromise;
+	assert.equal(run.instance.finalOutput, "settled answer");
+	assert.equal(run.kills(), 0);
+});
+
+for (const [description, event] of [
+	["missing", undefined],
+	["without an aborted flag", { type: "agent_settled" }],
+	["with a non-boolean aborted flag", { type: "agent_settled", aborted: "false" }],
+] as const) {
+	test(`settlement ${description} interrupts delivery rather than publishing agent_end`, async t => {
+		const run = fixture(t);
+		run.ack("started");
+		run.send({ type: "agent_end", messages: [
+			{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "not yet settled" }] },
+		] });
+		if (event) run.send(event);
+		await run.tick(20);
+		await run.instance.runPromise;
+		assert.equal(run.kills(), 1);
+		assert.equal(run.instance.meta.status, "recovered");
+		assert.equal(run.instance.finalOutput, "");
+		assert.match(run.instance.meta.lastError!, /agent_settled/);
+	});
+}
 
 test("a real structured submission and its length flag survive a failed read and pool handoff", async t => {
 	const run = fixture(t, true);
@@ -343,7 +383,7 @@ for (const { handled, structured } of [
 		try {
 			run.ack(handled ? "handled" : "started");
 			if (!handled) run.end("length", "genuine partial text");
-			await run.tick(handled ? 20 : 2);
+			await run.tick(handled ? 1 : 2);
 			assert.equal(failures, 1);
 			assert.equal(run.instance.meta.status, "running");
 			assert.equal(fs.existsSync(path.join(run.instance.dir, TERMINAL_FILE)), true);

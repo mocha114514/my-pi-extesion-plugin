@@ -11,17 +11,6 @@ import { DeleteApprovalPanel, type DeleteApprovalPrompt } from "./panel.ts";
 export const HUMAN_APPROVAL_TIMEOUT_MS = 60_000;
 export type HumanDecision = "approved" | "denied" | "cancelled" | "timeout";
 
-// Workspace SDK 0.85.1 predates Pi 1.6.x program-status dialog options
-// (OSC 7501). Keep a narrow local bridge so older hosts ignore the fields
-// while newer Pi versions report the dialog as waiting for permission.
-type BlockedStatusKind = "permission" | "question" | "auth";
-type CustomDialogOptions = NonNullable<Parameters<ExtensionUIContext["custom"]>[1]> & {
-	blocked?: { kind: BlockedStatusKind; message: string };
-};
-type SelectDialogOptions = NonNullable<Parameters<ExtensionUIContext["select"]>[2]> & {
-	blockedKind?: BlockedStatusKind;
-};
-
 /** One visible human dialog at a time; queued requests do not spend their 60s. */
 export class ApprovalQueue {
 	private tail: Promise<void> = Promise.resolve();
@@ -104,19 +93,19 @@ export function askHuman(
 						margin: { left: 1, right: 1 },
 					},
 					onHandle: () => {
-						// Pi mounts custom components asynchronously. Do not call
-						// done before mounting: it could hide an unrelated overlay.
+						// Pi mounts the overlay asynchronously. If approval already
+						// settled, close this dialog as soon as its handle is assigned.
 						closePanel = cancelPanel;
 						if (settled) closePanel?.();
 					},
-				} as CustomDialogOptions);
+				});
 			} else {
 				// RPC clients own their UI and cannot render terminal components.
 				choice = ui.select(`${prompt.title}\n${prompt.body}`, [prompt.labels.deny, prompt.labels.approve], {
 					timeout: HUMAN_APPROVAL_TIMEOUT_MS,
 					signal: controller.signal,
 					blockedKind: "permission",
-				} as SelectDialogOptions);
+				});
 			}
 			choice.then(value => {
 				finish(value === prompt.labels.approve ? "approved" : value === prompt.labels.deny ? "denied" : "cancelled");

@@ -7,21 +7,16 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as Pi from "@earendil-works/pi-coding-agent";
-import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, McpExtensionOptions } from "@earendil-works/pi-coding-agent";
 import { DELETE_GUARD_CHILD_ENV } from "../shared/delete-approval.ts";
 import { installMcpRegistryPolicy } from "./child-mcp-registry.ts";
 import {
 	isMcpDiscoveryTool, MCP_DIAGNOSTICS, MCP_DISCOVERY_EXTENSIONS, MCP_SERVERS_ENV,
-	mcpGenerations, readMcpNames, selectMcpServers, type ConfiguredMcpServer, type McpDiagnostic,
+	mcpGenerations, readMcpNames, selectMcpServers, type McpDiagnostic,
 } from "./mcp.ts";
 import { hostPackageRoot, usesHostSource } from "./pi-sdk-host.ts";
 
-interface LoadedMcpConfig {
-	servers: ConfiguredMcpServer[];
-	errors: string[];
-	autoEnableCodemode?: boolean;
-	projectConfig?: string;
-}
+type LoadedMcpConfig = ReturnType<NonNullable<McpExtensionOptions["loadConfig"]>>;
 
 type LoadMcpConfig = (options: {
 	agentDir: string;
@@ -29,18 +24,10 @@ type LoadMcpConfig = (options: {
 	projectTrusted: boolean;
 }) => LoadedMcpConfig;
 
-/** The repository's older type-check dependency predates these host runtime APIs. */
-interface McpHost {
-	createMcpExtension?: (options: {
-		loadConfig: (ctx: ExtensionContext) => LoadedMcpConfig;
-		updateConfig: () => void;
-	}) => ExtensionFactory;
-}
-
 /**
  * Pi exports the MCP factory but not its config loader. Keep this one internal
  * dependency isolated rather than duplicating validation, project overrides and
- * trust handling. Resolve against the host, never the project's older dependency.
+ * trust handling. Resolve against the host's loaded SDK.
  * If an install does not ship the loader, fail closed instead of loading all MCPs.
  */
 async function nativeConfigLoader(): Promise<LoadMcpConfig> {
@@ -78,22 +65,17 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	const names = readMcpNames(process.env[MCP_SERVERS_ENV]);
 	if (names.length === 0) return;
 
-	const { createMcpExtension } = Pi as unknown as McpHost;
-	if (typeof createMcpExtension !== "function") {
-		throw new Error("Subagent MCP requires a Pi version with createMcpExtension support.");
-	}
 	const loadMcpConfig = await nativeConfigLoader();
 	const registry = installMcpRegistryPolicy();
 	const configured = new WeakSet<ExtensionContext>();
 	const discoveryActivation = new AsyncLocalStorage<boolean>();
 	const reporters = new WeakMap<ExtensionContext, (code: McpDiagnostic) => void>();
-	const extension = createMcpExtension({
+	const extension = Pi.createMcpExtension({
 		loadConfig(ctx) {
-			const trustedContext = ctx as ExtensionContext & { isProjectTrusted?: () => boolean };
 			const loaded = loadMcpConfig({
 				agentDir: Pi.getAgentDir(),
 				cwd: ctx.cwd,
-				projectTrusted: trustedContext.isProjectTrusted?.() === true,
+				projectTrusted: ctx.isProjectTrusted(),
 			});
 			const servers = selectMcpServers(loaded.servers, names);
 			const report = reporters.get(ctx);

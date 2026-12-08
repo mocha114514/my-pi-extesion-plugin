@@ -17,10 +17,8 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import type { OverlayHandle, TUI } from "@earendil-works/pi-tui";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { TUI } from "@earendil-works/pi-tui";
+import { SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { t } from "../shared/i18n/index.ts";
 import { buildReminderMilestones, loadChristinaConfig, type ChristinaConfig } from "./config.ts";
@@ -33,10 +31,8 @@ import {
 	watchPausedForeground, type ForegroundOwner, type ParkedFleet,
 } from "./foreground-lifecycle.ts";
 import {
-	getNormalizedSessionFallback, isCurrentBranchUnsafeLegacy, readSessionLeaf, readSessionChristinaState,
-	recordUnsafeLegacyLeafId, resolveInitialChristinaEnabled, SESSION_STATE_ENTRY, type SessionChristinaStateEntry,
+	readSessionChristinaState, resolveInitialChristinaEnabled, SESSION_STATE_ENTRY, type SessionChristinaStateEntry,
 } from "./foreground-session-state.ts";
-import { observeLegacyPrompt } from "./legacy-prompt-gate.ts";
 import { ChristinaModePanel, type ChristinaModePanelOptions } from "./panel.ts";
 import { buildLegacyWindowsWorkerSessionKey, legacyWorkerSessionKeys } from "./paths.ts";
 import { loadChristinaPreferences, saveChristinaPreferences } from "./preferences.ts";
@@ -56,7 +52,6 @@ import { registerChristinaTools, type ChristinaToolsHost } from "./tools.ts";
 import { createChristinaBorderBadge, type ChristinaBorderBadgeHandle } from "./widget.ts";
 import { sampleForegroundLaunch, verifyForegroundApiKey } from "./worker/launch-settings.ts";
 import {
-	detectPiRuntimeCapabilities,
 	isSamePath,
 	CHRISTINA_COMPACT_PREFIX,
 	CHRISTINA_TRUSTED_CWD_ENV,
@@ -77,7 +72,6 @@ const globals = globalThis as unknown as Record<symbol, unknown>;
 const registeredWorkerApis = (globals[WORKER_APIS_SLOT] ??= new WeakSet<object>()) as WeakSet<object>;
 
 const COMPACT_PENDING_SLOT = Symbol.for("mpep.compact-forewarn.pending");
-const DEFAULT_RESERVE_TOKENS = 16_384;
 const REMIND_TYPE = "mpep-christina-remind";
 const NOTICE_TYPE = "mpep-christina-notice";
 const CHRISTINA_TOOL_NAMES = CHRISTINA_TOOL_NAME_SET;
@@ -127,35 +121,17 @@ function findPendingBranchTools(
 ): string[] {
 	if (!ctx) return [];
 	try {
-		const branch = ctx.sessionManager.getBranch?.() ?? [];
 		const restored = new Set<string>();
-		for (const raw of branch) {
-			const entry = raw as {
-				type?: unknown;
-				message?: {
-					role?: unknown;
-					toolsAdded?: Array<{ name?: unknown }>;
-					toolsRemoved?: Array<{ name?: unknown }>;
-				};
-			};
-			if (entry?.type !== "message" || entry.message?.role !== "system") continue;
-			// Apply removals BEFORE additions to match Pi's transcript replay semantics.
-			for (const tool of entry.message.toolsRemoved ?? []) {
-				if (typeof tool?.name === "string") {
-					restored.delete(tool.name);
-				}
-			}
+		for (const entry of ctx.sessionManager.getBranch()) {
+			if (entry.type !== "message" || entry.message.role !== "system") continue;
+			// Apply removals before additions to match Pi's transcript replay semantics.
+			for (const tool of entry.message.toolsRemoved ?? []) restored.delete(tool.name);
 			for (const tool of entry.message.toolsAdded ?? []) {
-				if (typeof tool?.name === "string" && !CHRISTINA_TOOL_NAMES.has(tool.name)) {
-					restored.add(tool.name);
-				}
+				if (!CHRISTINA_TOOL_NAMES.has(tool.name)) restored.add(tool.name);
 			}
 		}
 		if (restored.size === 0) return [];
-		const exposureByName = new Map<string, string | undefined>();
-		for (const tool of pi.getAllTools?.() ?? []) {
-			exposureByName.set(tool.name, (tool as { exposure?: string }).exposure);
-		}
+		const exposureByName = new Map(pi.getAllTools().map(tool => [tool.name, tool.exposure]));
 		return [...restored].filter((name) => {
 			if (activeOrRevivedNonChristina.has(name)) return false;
 			// If the tool is already registered and NOT hidden, it is a visible tool
@@ -168,85 +144,6 @@ function findPendingBranchTools(
 	} catch {
 		return [];
 	}
-}
-
-function detectModelOverridesSupport(): boolean {
-	try {
-		const cliEntry = process.argv[1];
-		if (!cliEntry) return true;
-		// Check package.json up to 2 levels above the running Pi entry script.
-		for (const rel of ["../package.json", "../../package.json"]) {
-			try {
-				const pkgPath = resolve(dirname(cliEntry), rel);
-				const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: unknown; version?: unknown };
-				if (pkg.name === "@earendil-works/pi-coding-agent" && typeof pkg.version === "string") {
-					const major = Number.parseInt(pkg.version.split(".")[0] ?? "", 10);
-					return Number.isFinite(major) ? major >= 1 : true;
-				}
-			} catch {
-				// Keep probing parent directory.
-			}
-		}
-	} catch {
-		// Default to supporting modelOverrides.
-	}
-	return true;
-}
-
-const SUPPORTS_COMPACTION_MODEL_OVERRIDES = detectModelOverridesSupport();
-
-function deepMergePlain(base: Record<string, unknown>, over: Record<string, unknown>): Record<string, unknown> {
-	const result: Record<string, unknown> = { ...base };
-	for (const [key, val] of Object.entries(over)) {
-		if (val && typeof val === "object" && !Array.isArray(val) &&
-			result[key] && typeof result[key] === "object" && !Array.isArray(result[key])) {
-			result[key] = deepMergePlain(result[key] as Record<string, unknown>, val as Record<string, unknown>);
-		} else {
-			result[key] = val;
-		}
-	}
-	return result;
-}
-
-function getProjectTrusted(ctx: ExtensionContext): boolean | undefined {
-	const fn = (ctx as unknown as { isProjectTrusted?: () => boolean }).isProjectTrusted;
-	return typeof fn === "function" ? fn.call(ctx) : undefined;
-}
-
-function getCompactionReserveTokens(ctx: ExtensionContext): number {
-	const trusted = getProjectTrusted(ctx) ?? true;
-	const paths = [
-		join(resolve(LAUNCH_CWD, getAgentDir()), "settings.json"),
-		trusted && ctx.cwd ? join(ctx.cwd, ".pi", "settings.json") : null,
-	].filter((p): p is string => Boolean(p));
-
-	let mergedCompaction: Record<string, unknown> = {};
-	for (const settingsPath of paths) {
-		try {
-			const content = readFileSync(settingsPath, "utf8").replace(/^\uFEFF/, "");
-			const parsed = JSON.parse(content) as { compaction?: unknown };
-			if (parsed?.compaction && typeof parsed.compaction === "object" && !Array.isArray(parsed.compaction)) {
-				mergedCompaction = deepMergePlain(mergedCompaction, parsed.compaction as Record<string, unknown>);
-			}
-		} catch {
-			// Missing or invalid settings keep the current merged value.
-		}
-	}
-
-	let reserveTokens = DEFAULT_RESERVE_TOKENS;
-	const baseReserve = mergedCompaction.reserveTokens;
-	if (typeof baseReserve === "number" && Number.isSafeInteger(baseReserve) && baseReserve >= 0) {
-		reserveTokens = baseReserve;
-	}
-	if (SUPPORTS_COMPACTION_MODEL_OVERRIDES && ctx.model) {
-		const modelKey = `${ctx.model.provider}/${ctx.model.id}`;
-		const overrides = mergedCompaction.modelOverrides as Record<string, { reserveTokens?: unknown } | undefined> | undefined;
-		const override = overrides?.[modelKey]?.reserveTokens;
-		if (typeof override === "number" && Number.isSafeInteger(override) && override >= 0) {
-			reserveTokens = override;
-		}
-	}
-	return reserveTokens;
 }
 
 function buildPeriodicReminderMessage(remindPrompt: string, reason: string, issuedAt: string): string {
@@ -350,11 +247,6 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 					shared.sessionStateFallback.delete(sid);
 				}
 			}
-			for (const sid of [...shared.unsafeLegacyLeafIdsBySession.keys()]) {
-				if (!incomingKey || sid !== incomingKey) {
-					shared.unsafeLegacyLeafIdsBySession.delete(sid);
-				}
-			}
 			purgePreservedEphemeralKeys();
 			maybeDetachGlobalSignalHandlers();
 			if (retiring) await waitForForegroundStop(retiring.disposal);
@@ -376,9 +268,6 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			if (!claimed || owner === claimed) return;
 			owner = claimed;
 			claimed.onInvalidated = () => { void releaseDisabledOwner(claimed); };
-			owner.releasePromptGate?.();
-			owner.releasePromptGate = undefined;
-			owner.legacyFallbackPending = undefined;
 			recoverEphemeralRosterCleanup(LAUNCH_CWD);
 			await cleanupDisabledState(owner.storageKey);
 		});
@@ -429,15 +318,11 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 
 	// Pi has one foreground agent. Batch simultaneous worker events into one
 	// single JSON wakeup_batch envelope without replacing earlier messages.
-	let promptPreflightTimer: ReturnType<typeof setTimeout> | undefined;
-	let flushPassively = false;
-	let observedPreflight = false;
-	let stopObservingLegacy: ReturnType<typeof observeLegacyPrompt>;
 	const isNormalNotice = (notice: ChristinaNoticeEvent) => notice.eventType === "worker_finished" ||
 		(notice.eventType === "worker_late_navigation_receipt" && (notice.outcome === "navigated" || notice.outcome === "noop")) ||
 		notice.eventType === "worker_transcript_recovery";
 	const scheduleFlushHeldNotices = (retryDelay?: number) => {
-		if (!heldNotices.length || compactionInFlight || treeNavInFlight || promptPreflightTimer || observedPreflight) return;
+		if (!heldNotices.length || compactionInFlight || treeNavInFlight) return;
 		const now = Date.now();
 		// Urgent events can advance the timer without moving the existing normal deadline.
 		const urgent = heldNotices.some(notice => !isNormalNotice(notice));
@@ -447,7 +332,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		scheduledFlushAt = due;
 		flushTimer = setTimeout(() => {
 			flushTimer = undefined;
-			if (!activeInSession || compactionInFlight || treeNavInFlight || promptPreflightTimer || observedPreflight) return;
+			if (!activeInSession || compactionInFlight || treeNavInFlight) return;
 			const includeNormal = normalNoticeDeadline === undefined || Date.now() >= normalNoticeDeadline;
 			const batch = heldNotices.splice(0).filter(notice => {
 				if (includeNormal || !isNormalNotice(notice)) return true;
@@ -457,14 +342,12 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			if (!batch.length) { scheduleFlushHeldNotices(); return; }
 			if (includeNormal) normalNoticeDeadline = undefined;
 			try {
-				const passive = flushPassively || Boolean(globals[COMPACT_PENDING_SLOT]);
+				const passive = Boolean(globals[COMPACT_PENDING_SLOT]);
 				const message = { customType: NOTICE_TYPE, display: false, content: formatWakeupBatchJson(batch) };
 				if (passive) {
 					pi.sendMessage(message, { triggerTurn: false });
 				} else {
-					const trigger = () => pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" });
-					if (stopObservingLegacy) stopObservingLegacy.sendWakeup(trigger);
-					else trigger();
+					pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" });
 				}
 			} catch {
 				heldNotices.unshift(...batch);
@@ -474,29 +357,6 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			scheduleFlushHeldNotices();
 		}, Math.max(0, due - now));
 		flushTimer.unref?.();
-	};
-
-	const finishFallbackPreflight = () => {
-		if (promptPreflightTimer) clearTimeout(promptPreflightTimer);
-		promptPreflightTimer = undefined;
-		flushPassively = false;
-		scheduleFlushHeldNotices();
-	};
-
-	const prepareForegroundPrompt = () => {
-		if (!activeInSession || runtimeCaps.runsBeforeAgentStartOnCustomWakeup || stopObservingLegacy) return;
-		if (promptPreflightTimer) clearTimeout(promptPreflightTimer);
-		// Legacy Pi reports idle until the run actually starts. If prompt
-		// validation fails there is no settlement event; deliver the held batch
-		// passively rather than starting a competing turn on the deadline.
-		promptPreflightTimer = setTimeout(() => {
-			promptPreflightTimer = undefined;
-			// An unsupported host may still be inside a slow input hook. A timer
-			// cannot prove it returned: keep *all* further notices passive until a real boundary.
-			flushPassively = true;
-			scheduleFlushHeldNotices();
-		}, 1_000);
-		promptPreflightTimer.unref?.();
 	};
 
 	const sendWakeup = (notice: ChristinaNoticeEvent) => {
@@ -531,7 +391,9 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		const usage = ctx.getContextUsage();
 		if (!usage || usage.tokens === null || !usage.contextWindow || usage.contextWindow <= 0) return;
 
-		const reserveTokens = getCompactionReserveTokens(ctx);
+		// Pi already resolved trust and merged project settings. Use its model override resolver.
+		const settings = SettingsManager.inMemory({ compaction: pi.getSettings().compaction });
+		const reserveTokens = settings.getCompactionReserveTokens(ctx.model);
 		const effectiveWindow = Math.max(1, usage.contextWindow - reserveTokens);
 		const percent = Math.floor((usage.tokens / effectiveWindow) * 100);
 
@@ -562,9 +424,6 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			clearTimeout(treeNavSafetyTimer);
 			treeNavSafetyTimer = undefined;
 		}
-		if (promptPreflightTimer) clearTimeout(promptPreflightTimer);
-		promptPreflightTimer = undefined;
-		flushPassively = false;
 		heldNotices.length = 0;
 		normalNoticeDeadline = undefined;
 	};
@@ -586,7 +445,6 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		}
 		return fleet;
 	};
-	const runtimeCaps = detectPiRuntimeCapabilities();
 	const christinaHost: ChristinaToolsHost = {
 		isActive: () => activeInSession,
 		useWorker: (ctx, id, operation, proof) => sessionFleet(ctx).roster.useWorker(id, operation, proof),
@@ -604,16 +462,11 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		getLatestOutput: (ctx, id) => sessionFleet(ctx).getLatestOutput(id),
 		listScope: (ctx) => sessionFleet(ctx).key,
 	};
-	const christinaTools = registerChristinaTools(pi, christinaHost, { supportsToolExposure: runtimeCaps.supportsToolExposure });
+	const christinaTools = registerChristinaTools(pi, christinaHost);
 
-	// Re-registering tools on Pi >= 1.5 runs `refreshTools()`, which reactivates
-	// any allowlisted (`--tools`) non-christina tools that were previously disabled.
-	// Capture the pre-toggle non-christina set and prune only unintended revivals so
-	// ordinary sessions without `--tools` still avoid calling `setActiveTools()`.
-	// When pruning IS needed on shipped Pi 1.5.2 (which clears `_pendingToolNames`
-	// on any removal), capture still-pending restored branch tools ONLY when Pi
-	// actually restored the transcript loadout (e.g. `/tree` navigation, NOT an
-	// explicit `--tools` startup where Pi intentionally skips transcript restore).
+	// Registering an exposure change refreshes the tool loadout. Pi can reactivate
+	// disabled tools from --tools during that refresh. Prune only unintended
+	// revivals, and preserve pending names only if Pi restored a branch loadout.
 	const setExposurePreservingNonChristinaTools = (next: "hidden" | "direct") => {
 		const beforeNonChristina = new Set(pi.getActiveTools().filter((name) => !CHRISTINA_TOOL_NAMES.has(name)));
 		christinaTools.setExposure(next);
@@ -640,8 +493,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		const active = pi.getActiveTools();
 		const activeSet = new Set(active);
 		const candidates = [...preservedPendingTools].filter((name) => !activeSet.has(name));
-		// Expire the preserved pending loadout at run start, matching Pi 1.5.2's
-		// `_pendingToolNames.clear()` at run start (`agent-session.js:1511`).
+		// Pi expires pending tool names at run start; expire our retained copy too.
 		preservedPendingTools.clear();
 		transcriptLoadoutRestored = false;
 		if (currentStateKey) {
@@ -687,61 +539,13 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		const ctx = currentCtx;
 		if (!ctx || !ownsContext(ctx)) return false;
 		const shared = getSharedLifecycle();
-		// Normalize any legacy bare-boolean record first, then check whether the
-		// current branch contains any unsaved failed entry on Pi 0.85.1 (including
-		// IDs remembered from earlier failures even after a retry succeeded elsewhere).
-		const existingFallback = getNormalizedSessionFallback(
-			currentStateKey,
-			runtimeCaps.hasSettleCredentialWrites,
-		);
-		if (isCurrentBranchUnsafeLegacy(currentStateKey, existingFallback, ctx)) {
-			if (currentStateKey) {
-				const trackedIds = shared.unsafeLegacyLeafIdsBySession.get(currentStateKey);
-				shared.sessionStateFallback.set(currentStateKey, {
-					enabled,
-					unsafeLegacyLeaf: true,
-					failedEntryIds: trackedIds && trackedIds.size > 0
-						? [...trackedIds]
-						: existingFallback?.failedEntryIds,
-					unsafeSessionWide: existingFallback?.unsafeSessionWide,
-				});
-			}
-			return false;
-		}
-		const legacyHost = !runtimeCaps.hasSettleCredentialWrites;
-		const leafBeforeAppend = legacyHost ? readSessionLeaf(ctx) : undefined;
 		try {
 			pi.appendEntry(SESSION_STATE_ENTRY, { enabled } satisfies SessionChristinaStateEntry);
-			if (currentStateKey) {
-				// Clear only the pending fallback value; keep `unsafeLegacyLeafIdsBySession`
-				// intact so navigating back to an earlier failed node via `/tree` stays guarded.
-				shared.sessionStateFallback.delete(currentStateKey);
-			}
+			if (currentStateKey) shared.sessionStateFallback.delete(currentStateKey);
 			return true;
 		} catch (error) {
-			// Retain an in-process session-scoped fallback across `/reload` so a
-			// failed disk/session write never silently flips this open session back.
-			// On Pi 0.85.1, record the exact unsaved leaf ID (when advanced) both in
-			// the fallback record and in `unsafeLegacyLeafIdsBySession` so writes
-			// stay blocked on that node even if another branch later writes safely.
-			if (currentStateKey) {
-				const leafAfterAppend = legacyHost ? readSessionLeaf(ctx) : undefined;
-				const unknownLeaf = leafBeforeAppend === undefined || leafAfterAppend === undefined;
-				if (legacyHost && !unknownLeaf && typeof leafAfterAppend === "string" && leafAfterAppend !== leafBeforeAppend) {
-					recordUnsafeLegacyLeafId(currentStateKey, leafAfterAppend);
-				}
-				const trackedIds = shared.unsafeLegacyLeafIdsBySession.get(currentStateKey);
-				const nextFailedIds = trackedIds && trackedIds.size > 0
-					? [...trackedIds]
-					: [...(existingFallback?.failedEntryIds ?? [])];
-				const unsafeSessionWide = legacyHost && (Boolean(existingFallback?.unsafeSessionWide) || unknownLeaf);
-				shared.sessionStateFallback.set(currentStateKey, {
-					enabled,
-					unsafeLegacyLeaf: legacyHost && (unsafeSessionWide || nextFailedIds.length > 0),
-					failedEntryIds: nextFailedIds.length > 0 ? nextFailedIds : undefined,
-					unsafeSessionWide,
-				});
-			}
+			// Keep the live toggle across reload; Pi rolls back the failed append.
+			if (currentStateKey) shared.sessionStateFallback.set(currentStateKey, { enabled });
 			if (notifyOnError) {
 				ctx.ui.notify(
 					t("christina.panel.saveFailed", {
@@ -840,13 +644,13 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 					const launch = sampleForegroundLaunch(live, pi);
 					return Object.assign(new ChristinaWorkerManager(
 						sessionId, storageKey, live.cwd, LAUNCH_CWD, config, launch.model,
-						launch.thinking, getProjectTrusted(live), ephemeral, hooks, launch.provider,
+						launch.thinking, live.isProjectTrusted(), ephemeral, hooks, launch.provider,
 						launch.modelId, launch.catalog, verifyApiKeyForProvider, legacyWindowsKey, sessionFile, id,
 						launchOverrides,
 					), { [TREE_INSTANCE_PROTOCOL]: true });
 				},
 				refresh: (manager: ChristinaWorkerManager) => refreshFleetWorker(
-					manager, config, sampleForegroundLaunch(liveContext(), pi).catalog, getProjectTrusted(liveContext()), verifyApiKeyForProvider,
+					manager, config, sampleForegroundLaunch(liveContext(), pi).catalog, liveContext().isProjectTrusted(), verifyApiKeyForProvider,
 				),
 				wake: sendWakeup,
 				reportUnreadError: (message: string) => liveContext().ui.notify(message, "error"),
@@ -1018,99 +822,37 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			margin: { left: 1, right: 1 },
 		};
 
-		// Prefer direct TUI overlay handle (`handle.hide()`) so closing our panel
-		// removes ONLY our overlay even if another extension (e.g. `list`) opened a
-		// second overlay on top. If the border widget has not yet supplied a TUI,
-		// probe synchronously via `setWidget` so legacy Pi 0.85.1 never falls back
-		// to `ctx.ui.custom`'s stack-popping `done()`.
-		let tui: TUI | undefined = borderBadge?.getTui();
-		if (!tui) {
-			try {
-				const probeKey = "mpep-christina-mode-tui-probe";
-				ctx.ui.setWidget(probeKey, (host) => {
-					tui = host;
-					return { render: () => [], invalidate() {} };
-				});
-				ctx.ui.setWidget(probeKey, undefined);
-			} catch {
-				// Ignore probe failures and fall through.
-			}
-		}
-
-		if (tui) {
-			const ownedTui = tui;
-			panelTui = ownedTui;
-			let overlay: OverlayHandle | undefined;
-			let closed = false;
-			const closeOverlay = () => {
-				if (closed) return;
-				closed = true;
-				overlay?.hide();
-				overlay = undefined;
-				if (activePanelToken === openToken) {
-					if (closeActivePanel === closeOverlay) closeActivePanel = undefined;
-					panelOpen = false;
-					panelTui = undefined;
-					borderBadge?.sync();
-				}
-				ownedTui.requestRender();
-			};
-			closeActivePanel = closeOverlay;
-			try {
-				const panel = buildPanel(ownedTui, ctx.ui.theme, closeOverlay);
-				overlay = ownedTui.showOverlay(panel, overlayOptions);
-			} catch (error) {
-				closeOverlay();
-				ctx.ui.notify(
-					`Failed to open Christina Mode panel: ${error instanceof Error ? error.message : String(error)}`,
-					"error",
-				);
-			}
-			return;
-		}
-
-		if (!runtimeCaps.supportsOverlayHandleDone) {
-			// On Pi 0.85.1 without a direct TUI handle, avoid `ctx.ui.custom({ overlay: true })`
-			// whose `done()` pops the global overlay stack top indiscriminately.
-			if (activePanelToken === openToken) {
-				panelOpen = false;
-				panelTui = undefined;
-				borderBadge?.sync();
-			}
-			return;
-		}
-
-		// Pi >= 1.5 fallback (where `done()` closes strictly by its own handle).
-		let fallbackDone: (() => void) | undefined;
-		let fallbackClosed = false;
-		const cleanupFallbackState = () => {
+		// Pi's overlay done() closes its own handle, even with another panel above it.
+		let panelDone: (() => void) | undefined;
+		let panelClosed = false;
+		const cleanupPanelState = () => {
 			if (activePanelToken !== openToken) return;
-			if (closeActivePanel === closeFallback) closeActivePanel = undefined;
-			fallbackDone = undefined;
+			if (closeActivePanel === closePanel) closeActivePanel = undefined;
+			panelDone = undefined;
 			panelOpen = false;
 			const tuiToRender = panelTui;
 			panelTui = undefined;
 			borderBadge?.sync();
 			tuiToRender?.requestRender();
 		};
-		const closeFallback = () => {
-			if (fallbackClosed) return;
-			fallbackClosed = true;
-			const done = fallbackDone;
-			fallbackDone = undefined;
-			cleanupFallbackState();
+		const closePanel = () => {
+			if (panelClosed) return;
+			panelClosed = true;
+			const done = panelDone;
+			panelDone = undefined;
+			cleanupPanelState();
 			done?.();
 		};
-		closeActivePanel = closeFallback;
+		closeActivePanel = closePanel;
 		try {
 			await ctx.ui.custom<void>(
 				(hostTui, theme, keys, done) => {
 					panelTui = hostTui;
-					fallbackDone = done;
+					panelDone = done;
 					return buildPanel(
 						hostTui,
 						theme,
-						closeFallback,
+						closePanel,
 						(data, action) => keys.matches(data, action),
 						(action) => keys.getKeys(action),
 					);
@@ -1120,8 +862,13 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 					overlayOptions,
 				},
 			);
+		} catch (error) {
+			ctx.ui.notify(
+				`Failed to open Christina Mode panel: ${error instanceof Error ? error.message : String(error)}`,
+				"error",
+			);
 		} finally {
-			cleanupFallbackState();
+			cleanupPanelState();
 		}
 	};
 
@@ -1154,16 +901,6 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		recoverEphemeralRosterCleanup(LAUNCH_CWD);
 		if (seq !== sessionStartSeq || !ownsContext(ctx)) return;
 		clearPendingUiAndTimers();
-		if (!runtimeCaps.runsBeforeAgentStartOnCustomWakeup) {
-			stopObservingLegacy ??= observeLegacyPrompt(ctx,
-				() => { observedPreflight = true; },
-				() => { observedPreflight = false; scheduleFlushHeldNotices(); },
-			);
-			if (!stopObservingLegacy) flushPassively = Boolean(claimed.legacyFallbackPending);
-		}
-		claimed.releasePromptGate?.();
-		claimed.releasePromptGate = undefined;
-		claimed.legacyFallbackPending = undefined;
 
 		const incomingKey = claimed.storageKey!;
 		currentCtx = ctx;
@@ -1196,11 +933,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		maybeDetachGlobalSignalHandlers();
 		attachForegroundUi(ctx);
 
-		const sessionLookup = readSessionChristinaState(
-			ctx,
-			incomingKey,
-			runtimeCaps.hasSettleCredentialWrites,
-		);
+		const sessionLookup = readSessionChristinaState(ctx, incomingKey);
 		const defaultEnabled = loadChristinaPreferences().defaultEnabled;
 		const shouldEnable = Boolean(claimed.activation) || resolveInitialChristinaEnabled(sessionLookup.value, defaultEnabled);
 
@@ -1325,9 +1058,8 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		});
 		const baseMessages = changed ? cleaned : event.messages;
 
-		// Inject a request-only policy message whenever `before_agent_start` did
-		// not run with christina mode active (e.g. Pi 0.85.1 custom wakeups OR the user
-		// enabled christina mode mid-turn), keeping persisted transcripts clean.
+		// If Christina was enabled mid-turn, the prompt hook has already run. Add
+		// the policy to the request without changing the persisted transcript.
 		if (!promptHookActiveForRun && currentConfig?.christinaPrompt) {
 			return {
 				messages: [
@@ -1348,7 +1080,6 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("before_agent_start", (event) => {
-		prepareForegroundPrompt();
 		reconcilePreservedPendingTools();
 		if (!activeInSession || !currentConfig?.christinaPrompt) {
 			promptHookActiveForRun = false;
@@ -1358,7 +1089,6 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		const resumeNotice = pendingResumeNotice;
 		pendingResumeNotice = undefined;
 		const insertion = `\n\n${currentConfig.christinaPrompt}`;
-		stopObservingLegacy?.recordPolicyInsertion(event.systemPrompt, insertion);
 		return {
 			systemPrompt: event.systemPrompt + insertion,
 			...(resumeNotice ? {
@@ -1374,12 +1104,8 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 	// Reset only at the logical run settlement boundary (`agent_settled`), NOT
 	// on inner `agent_end`, because retries / continuations reuse the active
 	// system prompt override without re-running `before_agent_start`.
-	// Agent events cannot settle an observed prompt: another prompt could
-	// already be in preflight while an older turn starts or settles.
-	pi.on("agent_start", finishFallbackPreflight);
 	pi.on("agent_settled", () => {
 		promptHookActiveForRun = false;
-		finishFallbackPreflight();
 	});
 
 	pi.on("tool_result", (event) => {
@@ -1464,7 +1190,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		const pollIdle = () => {
 			treeNavSafetyTimer = undefined;
 			if (!treeNavInFlight) return;
-			if (currentCtx?.isIdle?.() === true) {
+			if (currentCtx?.isIdle() === true) {
 				release();
 				return;
 			}
@@ -1499,9 +1225,8 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		scheduleFlushHeldNotices();
 	});
 
-	pi.on("input", (_event, ctx) => {
-		if (activeInSession && ctx.isIdle()) prepareForegroundPrompt();
-		if (treeNavInFlight && currentCtx?.isIdle?.() === true) {
+	pi.on("input", () => {
+		if (treeNavInFlight && currentCtx?.isIdle() === true) {
 			treeNavInFlight = false;
 			if (treeNavSafetyTimer) {
 				clearTimeout(treeNavSafetyTimer);
@@ -1535,14 +1260,6 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		sessionToggleInFlight = false;
 		++sessionStartSeq;
 		++toggleSeq;
-		try {
-			if (reason === "reload") {
-				claimed.legacyFallbackPending = !stopObservingLegacy && Boolean(promptPreflightTimer || flushPassively);
-				claimed.releasePromptGate = stopObservingLegacy?.stop(true);
-			} else stopObservingLegacy?.stop();
-		} catch { /* Host prompt restoration must not retain foreground ownership. */ }
-		stopObservingLegacy = undefined;
-		observedPreflight = false;
 		const current = fleet ?? shared.fleet;
 		fleet = undefined;
 		if (current && reason !== "exit") {

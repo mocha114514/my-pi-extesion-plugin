@@ -205,7 +205,8 @@ const ctx = {
 createInterface({ input: process.stdin }).on("line", async line => {
 	const req = JSON.parse(line);
 	if (!req.id) return;
-	const reply = (data, success = true) => send({ type: "response", id: req.id, command: req.type, success, data });
+	const reply = (data) => send({ type: "response", id: req.id, command: req.type, success: true, data });
+	const reject = (error) => send({ type: "response", id: req.id, command: req.type, success: false, error });
 	if (req.type === "get_state") {
 		if (has("crash-without-release")) return process.exit(7);
 		const override = has("state.json") && !(has("refresh-actual") && has("commit-seen"))
@@ -223,7 +224,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
 		return setTimeout(() => { put("stats-end"); reply({}); }, 250);
 	}
 	if (req.type === "get_messages") return reply({ messages: entries });
-	if (req.type === "abort") return reply({});
+	if (req.type === "abort") return reply();
 	if (req.type === "prompt" && req.message.startsWith("/fixture-lazy ")) {
 		id = req.message.split(" ")[1];
 		file = path.join(dir, id + ".jsonl");
@@ -252,16 +253,16 @@ createInterface({ input: process.stdin }).on("line", async line => {
 	}
 	if (req.type === "prompt" && req.message === "/hold-remote") {
 		put("remote-seen");
-		return setTimeout(() => reply({}), 350);
+		return setTimeout(() => reply({ disposition: "handled" }), 350);
 	}
 	if (req.type !== "prompt" || !req.message.startsWith("/" + RELEASE_COMMAND + " ")) return reply({});
 	put("commit-seen");
-	if (has("slow-stats") && !has("stats-end")) return reply({}, false);
+	if (has("slow-stats") && !has("stats-end")) return reject("Earlier stats request is still active");
 	put("meta-at-commit", fs.readFileSync(inside(${JSON.stringify(META_FILE)}), "utf8"));
 	if (has(${JSON.stringify(RELEASE_IDENTITY_FENCE)})) put("fence-at-commit");
 	if (has("uncertain")) {
 		setInterval(() => { if (has("crash-now")) process.exit(7); }, 20).unref();
-		return reply({}, false); // Cannot confirm whether the requested shutdown started.
+		return reject("Synthetic release failure"); // Cannot confirm whether shutdown started.
 	}
 	if (has("resident-child") && !child) {
 		child = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
@@ -270,7 +271,7 @@ createInterface({ input: process.stdin }).on("line", async line => {
 		put("resident-pid", String(child.pid));
 	}
 	await commands.get(RELEASE_COMMAND)(req.message.slice(RELEASE_COMMAND.length + 2), ctx);
-	reply({});
+	reply({ disposition: "handled" });
 	if (shutdown) {
 		if (has("damage-at-quit")) fs.appendFileSync(file, "{broken}\\n");
 		handlers.get("session_shutdown")({ reason: "quit" }, ctx);

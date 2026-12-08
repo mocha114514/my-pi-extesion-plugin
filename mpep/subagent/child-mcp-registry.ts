@@ -9,7 +9,7 @@ interface Runner {
 	getAllRegisteredTools(): { definition: Tool; sourceInfo?: { path?: string } }[];
 }
 
-/** Pi 1.6's runtime registry; the 0.85.1 host has no native MCP bridge. */
+/** Private tool-registry members used to filter the child bridge. */
 interface McpSession {
 	_refreshToolRegistry(options?: unknown): void;
 	_isAllowedTool: Matcher;

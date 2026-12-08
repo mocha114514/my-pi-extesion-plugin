@@ -336,7 +336,7 @@ test("RPC readiness is required at startup and invalidated until the next genera
 	const token = client.capabilityToken = "mac:test-client";
 	client.alive = true;
 	const proc = client.proc = { unref() {}, stdin: { write() { assert.fail("Readiness failure must not dispatch work"); } } };
-	t.mock.method(client, "sendWithTimeout", async () => ({ sessionId: "fixture" }));
+	t.mock.method(client, "sendWithTimeout", async () => ({ sessionId: "fixture", isStreaming: false, isCompacting: false, pendingMessageCount: 0 }));
 	const signal = new AbortController().signal;
 	const notice = (generation, phase, fields) => client.handleLine(JSON.stringify({
 		type: "extension_ui_request", id: `${generation}-${phase}`, method: "notify",

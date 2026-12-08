@@ -1,5 +1,5 @@
-import { UserMessageComponent } from "@earendil-works/pi-coding-agent";
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import { UserMessageComponent, type Theme } from "@earendil-works/pi-coding-agent";
+import { Markdown } from "@earendil-works/pi-tui";
 import { installSelectionCopy } from "../shared/selection-copy.ts";
 import { UserBubbleBox } from "./bubble_component.ts";
 
@@ -39,58 +39,40 @@ export function setupUserBubble(): () => void {
 	// frame is written even when the markdown enhancer is disabled.
 	const releaseSelection = installSelectionCopy();
 
-	const proto = UserMessageComponent.prototype as unknown as {
-		rebuild: () => void;
-		clear: () => void;
-		addChild: (child: unknown) => void;
-		children: unknown[];
-		outputPad?: number;
+	const proto = UserMessageComponent.prototype as unknown as Pick<
+		UserMessageComponent,
+		"children" | "clear" | "addChild"
+	> & {
+		rebuild(): void;
+		outputPad: number;
 	};
 
 	const originalRebuild = proto.rebuild;
 
 	proto.rebuild = function (this: typeof proto) {
-		// Run original rebuild to ensure markdown transformers, styles,
-		// and text content components are fully constructed.
 		originalRebuild.call(this);
 
-		const firstChild = this.children?.[0] as { children?: unknown[] } | undefined;
-		// Component tree differs across pi versions:
-		//   pi < 1.0:  UserMessageComponent -> Box -> Markdown
-		//   pi >= 1.0: UserMessageComponent -> Markdown
-		// (upstream commit e792ba131 removed the Box wrapper; the Markdown
-		// now paints its own background and padding instead).
-		const markdownChild = (firstChild?.children?.[0] ?? firstChild) as
-			| {
-					paddingX?: number;
-					paddingY?: number;
-					defaultTextStyle?: { bgColor?: (text: string) => string };
-					invalidate?: () => void;
-				}
-			| undefined;
+		// Reuse Pi's Markdown to keep its transformers and message metadata. The
+		// outer UserMessageComponent still renders the OSC 133 zone markers.
+		const markdown = this.children[0];
+		if (!(markdown instanceof Markdown)) return;
 
-		if (markdownChild) {
-			// On pi >= 1.0 the Markdown fills a solid userMessageBg background
-			// and adds output padding on its own. Strip both so the bubble keeps
-			// its original transparent look; the border provides the framing.
-			// These are no-ops on older versions (no bgColor, padding already 0).
-			// The defaultTextStyle object is freshly created per rebuild, so
-			// mutating it affects only this message instance.
-			if (markdownChild.defaultTextStyle) {
-				delete markdownChild.defaultTextStyle.bgColor;
-			}
-			markdownChild.paddingX = 0;
-			markdownChild.paddingY = 0;
-			markdownChild.invalidate?.();
+		// The bubble supplies the padding and keeps a transparent background.
+		// Pi creates a fresh text style in each rebuild, so this affects only this message.
+		const style = markdown as unknown as {
+			paddingX: number;
+			paddingY: number;
+			defaultTextStyle?: { bgColor?: (text: string) => string };
+		};
+		style.paddingX = 0;
+		style.paddingY = 0;
+		if (style.defaultTextStyle) delete style.defaultTextStyle.bgColor;
+		markdown.invalidate();
 
-			this.clear();
-			const bubbleBox = new UserBubbleBox(
-				this.outputPad ?? 1,
-				(text: string) => formatBorder(text),
-			);
-			bubbleBox.addChild(markdownChild as any);
-			this.addChild(bubbleBox);
-		}
+		this.clear();
+		const bubbleBox = new UserBubbleBox(this.outputPad, formatBorder);
+		bubbleBox.addChild(markdown);
+		this.addChild(bubbleBox);
 	};
 
 	const installedRebuild = proto.rebuild;

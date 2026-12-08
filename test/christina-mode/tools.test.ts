@@ -47,7 +47,6 @@ function snapshot(status: WorkerSnapshot["status"] = "idle"): WorkerSnapshot {
 
 function fixture(options: {
 	active?: boolean;
-	exposure?: boolean;
 	rows?: ChristinaRosterRow[];
 	workers?: Record<string, WorkerStub>;
 	manage?: ChristinaToolsHost["manage"];
@@ -111,7 +110,7 @@ function fixture(options: {
 			return { workers: rows, aliveCount: rows.filter(({ state }) => state === "live").length, limit: 3 };
 		}),
 	};
-	const controller = registerChristinaTools(pi, host, { supportsToolExposure: options.exposure });
+	const controller = registerChristinaTools(pi, host);
 	const tool = (name: string) => {
 		const definition = registrations.findLast((entry) => entry.name === name);
 		assert.ok(definition, `Missing ${name}`);
@@ -164,7 +163,7 @@ async function expectToolError(
 	return parsed;
 }
 
-test("registers five tools and retains old/new Pi exposure behavior", () => {
+test("registers five tools and switches Pi 1.8 exposure without duplicate registrations", () => {
 	const { controller, registrations } = fixture();
 	assert.deepEqual(registrations.map(({ name }) => name), TOOL_NAMES);
 	for (const tool of registrations) {
@@ -183,11 +182,6 @@ test("registers five tools and retains old/new Pi exposure behavior", () => {
 		...TOOL_NAMES.map(() => "direct"),
 		...TOOL_NAMES.map(() => "hidden"),
 	]);
-
-	const legacy = fixture({ exposure: false });
-	legacy.controller.setExposure("direct");
-	assert.equal(legacy.registrations.length, 5);
-	assert.ok(legacy.registrations.every((tool) => !("exposure" in tool)));
 });
 
 test("lists compact roster status and forwards create/release/wake with the right target", async () => {

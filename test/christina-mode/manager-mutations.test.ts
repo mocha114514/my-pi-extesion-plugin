@@ -130,7 +130,7 @@ test("a cancelled compact fences mutations until both its ACK and correlated rec
 	await assert.rejects(compact, /outcome is unknown.*Do not retry/);
 	assert.equal(f.state.compaction.snapshot().pending, true);
 	await assert.rejects(f.worker.control("compact"), /outcome is unknown/);
-	f.reply(1, {});
+	f.reply(1, { disposition: "handled" });
 	await assert.rejects(f.worker.sendInstruction("must not write", "prompt"), /not reached a confirmed terminal response/);
 	assert.equal((await f.worker.navigate({
 		targetId: "entry", expectedSessionId: f.worker.getSnapshot().sessionId, expectedInstanceId: "fixture-writer",
@@ -151,7 +151,7 @@ test("compaction waits for the matching receipt and reports unknown on confirmed
 	const unknown = () => new Error("unknown compaction");
 	const pending = f.state.compaction.dispatch(f.state.client, unknown);
 	const nonce = String(f.requests[0]?.message).split(" ")[1];
-	f.reply(0, {});
+	f.reply(0, { disposition: "handled" });
 	await tick();
 	f.state.compaction.notify(f.state.client, `${CHRISTINA_COMPACT_PREFIX}wrong:ok`);
 	assert.equal(f.state.compaction.snapshot().pending, true);
@@ -169,7 +169,7 @@ test("compaction waits for the matching receipt and reports unknown on confirmed
 	f.state.compaction.retire(); // The manager calls this only after confirming the writer has stopped.
 	assert.equal(f.state.compaction.snapshot().pending, false);
 	assert.match(f.state.compaction.snapshot().lastOutcome!, /^unknown:/);
-	f.reply(1, {});
+	f.reply(1, { disposition: "handled" });
 	assert.match(f.state.compaction.snapshot().lastOutcome!, /^unknown:/);
 });
 
@@ -179,7 +179,7 @@ test("compaction preserves correlated outcomes when local cancellation races the
 	const first = new AbortController();
 	const committed = f.state.compaction.dispatch(f.state.client, unknown, first.signal);
 	const nonce = String(f.requests[0]?.message).split(" ")[1];
-	f.reply(0, {});
+	f.reply(0, { disposition: "handled" });
 	first.abort();
 	f.state.compaction.notify(f.state.client, `${CHRISTINA_COMPACT_PREFIX}${nonce}:ok`);
 	assert.equal(await committed, "ok");
@@ -332,7 +332,7 @@ test("settlement recovers once an exhausted confirmation observes an idle heartb
 	assert.equal(f.notices.length, 0);
 
 	const stillBusy = activity.checkHeartbeat();
-	f.reply(settledProbes, { isRetrying: true });
+	f.reply(settledProbes, { isStreaming: true });
 	await stillBusy;
 	t.mock.timers.tick(500);
 	assert.equal(f.requests.length, settledProbes + 1, "busy heartbeats do not restart the retry burst");
@@ -646,7 +646,7 @@ test("stats hydration limits background retries and can resume on a fresh observ
 	for (const [index, delay] of retryDelays.entries()) {
 		t.mock.timers.tick(delay);
 		assert.equal(f.requests[index + 1]?.type, "get_state");
-		f.reply(index + 1, { isRetrying: true });
+		f.reply(index + 1, { isStreaming: true });
 		await tick();
 	}
 	t.mock.timers.tick(60_000);
@@ -667,8 +667,8 @@ test("stats hydration limits background retries and can resume on a fresh observ
 test("compaction uses a single state sample and refuses to override newer activity", async t => {
 	const f = managed(t);
 	const { activity } = f.state;
-	f.inject({ type: "compaction_start" });
-	f.inject({ type: "compaction_end" });
+	f.inject({ type: "compaction_start", reason: "manual" });
+	f.inject({ type: "compaction_end", reason: "manual", aborted: false, willRetry: false });
 	f.reply(0, { isStreaming: false, isCompacting: false });
 	await tick();
 	assert.deepEqual(f.requests.map(request => request.type), ["get_state", "get_session_stats"]);
@@ -677,8 +677,8 @@ test("compaction uses a single state sample and refuses to override newer activi
 	await tick();
 	assert.equal(activity.turns, 3);
 
-	f.inject({ type: "auto_compaction_start" });
-	f.inject({ type: "auto_compaction_end" });
+	f.inject({ type: "compaction_start", reason: "threshold" });
+	f.inject({ type: "compaction_end", reason: "threshold", aborted: false, willRetry: false });
 	f.inject({ type: "agent_start" });
 	f.inject({ type: "auto_retry_start", attempt: 1 });
 	f.reply(2, { isStreaming: true });
@@ -691,8 +691,8 @@ test("compaction uses a single state sample and refuses to override newer activi
 test("compaction status waits for Pi to clear its transient compacting flag", async t => {
 	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const f = managed(t);
-	f.inject({ type: "compaction_start" });
-	f.inject({ type: "compaction_end" });
+	f.inject({ type: "compaction_start", reason: "overflow" });
+	f.inject({ type: "compaction_end", reason: "overflow", aborted: false, willRetry: true });
 	f.reply(0, { isCompacting: true });
 	await tick();
 	assert.equal(f.state.status, "compacting");

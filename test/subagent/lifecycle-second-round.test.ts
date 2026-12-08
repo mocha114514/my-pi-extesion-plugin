@@ -33,7 +33,7 @@ function sandbox(t: TestContext) {
 		const handlers = new Map<string, Handler[]>();
 		const tools = new Map<string, { execute: (...args: any[]) => Promise<any> }>();
 		const context = {
-			cwd: root, hasUI: false, isIdle: () => false,
+			cwd: root, hasUI: false, isIdle: () => false, isProjectTrusted: () => false,
 			sessionManager: { getSessionFile: () => undefined, getSessionId: () => sessionId },
 		} as unknown as ExtensionContext;
 		extension({
