@@ -96,7 +96,17 @@ export function buildInheritedCliArgs(
 	args: string[];
 	trailingFlags: string[];
 } {
-	const argv = foregroundPiArgs(inspectPiRuntime());
+	const foregroundArgs = foregroundPiArgs(inspectPiRuntime());
+	const argv: string[] = [];
+	// Pi consumes --agent-dir before its normal parser and stores the absolute
+	// result in PI_CODING_AGENT_DIR. The launch plan already carries that value;
+	// forwarding a relative flag could override it from the worker's cwd.
+	for (let i = 0; i < foregroundArgs.length; i++) {
+		const arg = foregroundArgs[i]!;
+		if (arg === "--") break;
+		if (arg === "--agent-dir") i++;
+		else if (!arg.startsWith("--agent-dir=")) argv.push(arg);
+	}
 	const supportsBuiltinPrefix = detectPiRuntimeCapabilities().supportsBuiltinResourcePrefix;
 	const args: string[] = [];
 	const trailingFlags: string[] = [];
@@ -164,7 +174,6 @@ export function buildInheritedCliArgs(
 
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i]!;
-		if (arg === "--") break;
 		if (arg === "--approve" || arg === "-a") {
 			cliTrust = "--approve";
 		} else if (arg === "--no-approve" || arg === "-na") {

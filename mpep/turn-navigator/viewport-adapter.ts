@@ -1,3 +1,4 @@
+import { wrapMethod } from "../path-links/method-wrappers.ts";
 import { t } from "../shared/i18n/index.ts";
 import { UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import {
@@ -31,7 +32,8 @@ interface LayoutBox {
 	scrollContentLines?: readonly string[];
 }
 
-// Pi 1.6.x has no transcript-layout extension API. Keep all internal access here.
+// Pi 1.8.0 exposes widget and overlay APIs, but not the interactive transcript
+// layout or its turn anchors. Keep the fullscreen renderer access in this adapter.
 interface FullscreenInternals {
 	layoutRoot?: Component;
 	currentLayout?: { root: LayoutBox; primaryScrollView?: ScrollView };
@@ -129,11 +131,13 @@ class ViewportAttachment {
 			render.call(tui);
 			if (!this.disposed) this.sync();
 		});
-		const input = this.internals.handleViewportInput;
-		this.replace(this.internals, "handleViewportInput", (data: string) => {
-			this.observeInput(data);
-			return input.call(tui, data);
-		});
+		const unwrapInput = wrapMethod<TuiAltScreen, [data: string], ReturnType<FullscreenInternals["handleViewportInput"]>>(
+			tui, "handleViewportInput", (next, data) => {
+				this.observeInput(data);
+				return next(data);
+			},
+		);
+		this.restorers.push(unwrapInput);
 		tui.requestRender();
 	}
 
@@ -311,7 +315,6 @@ class ViewportAttachment {
 
 export function installNavigator(options: NavigatorOptions): { attach(tui: TUI): boolean; dispose(): void } {
 	const attachments = new Map<TuiAltScreen, ViewportAttachment>();
-	const original = TuiAltScreen.prototype.setLayoutRoot;
 	let disposed = false;
 	let reported = false;
 	const attach = (reference: TUI): boolean => {
@@ -334,19 +337,22 @@ export function installNavigator(options: NavigatorOptions): { attach(tui: TUI):
 		attachments.set(tui, new ViewportAttachment(tui, root, entries, index, options));
 		return true;
 	};
-	const setLayoutRoot = function (this: TuiAltScreen, component: Component | undefined): void {
-		attachments.get(this)?.dispose();
-		attachments.delete(this);
-		original.call(this, component);
-		if (component) attach(this);
-	};
-	TuiAltScreen.prototype.setLayoutRoot = setLayoutRoot;
+	const unwrapLayout = wrapMethod<TuiAltScreen, [component: Component | undefined], void>(
+		TuiAltScreen.prototype,
+		"setLayoutRoot",
+		function (next, component) {
+			attachments.get(this)?.dispose();
+			attachments.delete(this);
+			next(component);
+			if (component) attach(this);
+		},
+	);
 	return {
 		attach,
 		dispose() {
 			if (disposed) return;
 			disposed = true;
-			if (TuiAltScreen.prototype.setLayoutRoot === setLayoutRoot) TuiAltScreen.prototype.setLayoutRoot = original;
+			unwrapLayout();
 			for (const attachment of attachments.values()) attachment.dispose();
 			attachments.clear();
 		},

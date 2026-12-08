@@ -778,6 +778,7 @@ export async function buildSpawn(
 	const args = [
 		"--mode", "rpc",
 		"--no-extensions", // no plugin discovery: prevents recursive subagent loading
+		"--no-mcp", // disable even explicit builtin:mcp; only the role-filtered bridge may connect
 		inheritTrust ? "--approve" : "--no-approve",
 		"--session-dir", instance.dir,
 		...(history ? ["--session", history] : ["--session-id", instance.meta.sessionId]),

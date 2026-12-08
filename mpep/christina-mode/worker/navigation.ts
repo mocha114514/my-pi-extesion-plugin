@@ -431,12 +431,14 @@ export function registerWorkerNavigation(pi: ExtensionAPI): void {
 					reply({ outcome: "not_found", oldLeafId, newLeafId: oldLeafId });
 					return;
 				}
-				if (targetId === oldLeafId) {
+				base = selectedBase(entry);
+				// A selected user/custom message is restored to the editor and the
+				// tree moves to its parent, even when that message is the current leaf.
+				if (targetId === oldLeafId && base === targetId) {
 					reply({ outcome: "noop", oldLeafId, newLeafId: oldLeafId });
 					return;
 				}
 				if (request.summarize && !ctx.model) throw new Error("No worker model is available for summarization.");
-				base = selectedBase(entry);
 				if (!isLeafId(base)) throw new Error("Navigation target has an invalid parent ID.");
 				editor = readEditorContent(entry);
 			} catch (error) {

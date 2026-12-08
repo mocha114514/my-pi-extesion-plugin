@@ -1,11 +1,12 @@
 import { t } from "../shared/i18n/index.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type OverlayHandle, Text } from "@earendil-works/pi-tui";
+import { combine } from "./data.ts";
 import type { UsageLedger } from "./ledger.ts";
 import { UsagePanel } from "./panel.ts";
 import { PriceEditor } from "./price-editor.ts";
 import type { PriceActions } from "./pricing.ts";
-import type { Progress } from "./types.ts";
+import type { Bucket, Progress } from "./types.ts";
 
 export { formatNumber, renderReport } from "./table.ts";
 
@@ -22,7 +23,11 @@ export class UsageJob {
 	readonly promise: Promise<void>;
 	private listeners = new Set<() => void>();
 
-	constructor(store: UsageLedger, before: Promise<void> = Promise.resolve()) {
+	constructor(
+		store: UsageLedger,
+		before: Promise<void> = Promise.resolve(),
+		readSessionUsage?: (timeZone: string) => Promise<Bucket[]>,
+	) {
 		this.promise = before
 			.then(() =>
 				store.run((state) => {
@@ -30,7 +35,13 @@ export class UsageJob {
 					this.emit();
 				}),
 			)
-			.then(() => {})
+			.then(async (ledger) => {
+				if (!readSessionUsage) return;
+				const daily = combine(ledger.daily, await readSessionUsage(ledger.timeZone));
+				// Only the report merges the two sources. Writing this back would
+				// charge the Pi session entries again on the next scan.
+				this.state = { ...this.state, ledger: { ...ledger, daily } };
+			})
 			.catch((error) => {
 				this.error = error instanceof Error ? error.message : String(error);
 			})

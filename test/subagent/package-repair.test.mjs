@@ -151,6 +151,21 @@ test("Pi 1.8 validates tool selectors before startup and preserves structured de
 	assert.equal(plan.args[plan.args.indexOf("--exclude-tools") + 1], "bash");
 });
 
+test("role-builtins are kept verbatim and MCP still uses the role-filtered path", async (t) => {
+	const options = fixture(t);
+	const plan = await buildSpawn(agent(options, {
+		extensions: ["builtin:llama.cpp", "builtin:tool-search", "builtin:llama.cpp", "builtin:mcp"],
+	}), instance(options), options.cwd, { cwd: options.cwd });
+	const extensions = plan.args.flatMap((arg, index) => arg === "--extension" ? [plan.args[index + 1]] : []);
+	assert.deepEqual(extensions.filter(source => source.startsWith("builtin:")), [
+		"builtin:llama.cpp", "builtin:tool-search", "builtin:mcp",
+	]);
+	assert.equal(extensions.at(-1), plan.env.MPEP_DELETE_GUARD_CHILD);
+	assert.ok(plan.args.includes("--no-mcp"));
+	assert.equal(plan.env.MPEP_SUBAGENT_MCP_SERVERS, "[]");
+	assert.doesNotThrow(plan.assertCwd);
+});
+
 test("concurrent fixed Git repairs pick one valid winner without overwriting the earlier checkout", (t) => {
 	const options = fixture(t);
 	const head = "b".repeat(40);

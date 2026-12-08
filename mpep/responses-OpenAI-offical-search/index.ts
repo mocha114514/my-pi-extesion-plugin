@@ -13,29 +13,7 @@ import {
     type SearchRules,
 } from "./config.ts";
 import { injectWebSearch, shouldUseOfficialSearch } from "./payload.ts";
-
-/**
- * Pi added this public hook in 0.99. The repository's older development SDK
- * does not declare it, so describe only this event locally instead of upgrading
- * every extension's dependencies or casting all extension methods to any.
- */
-interface ProviderStreamEvent {
-    type: "provider_stream_event";
-    api: string;
-    provider: string;
-    model: string;
-    data: unknown;
-}
-
-interface ProviderStreamHooks {
-    on(
-        event: "provider_stream_event",
-        handler: (
-            event: ProviderStreamEvent,
-            ctx: ExtensionContext,
-        ) => void | Promise<void>,
-    ): () => void;
-}
+import { installSearchRouting } from "./request-routing.ts";
 
 export default function responsesOfficialSearchExtension(pi: ExtensionAPI): void {
     if (!isPluginEnabled("responses-OpenAI-offical-search")) return;
@@ -44,6 +22,8 @@ export default function responsesOfficialSearchExtension(pi: ExtensionAPI): void
     let sessionId: string | undefined;
     let generation = 0;
     const collectors = new Map<string, CitationCollector>();
+    const routing = new Map<string, () => void>();
+    const inactiveRules = emptySearchRules();
 
     const clearCitations = () => {
         for (const collector of collectors.values()) collector.clear();
@@ -52,9 +32,11 @@ export default function responsesOfficialSearchExtension(pi: ExtensionAPI): void
 
     const reset = () => {
         generation++;
-        rules = emptySearchRules();
+        rules = inactiveRules;
         sessionId = undefined;
         clearCitations();
+        for (const dispose of routing.values()) dispose();
+        routing.clear();
     };
 
     const syncSession = (ctx: ExtensionContext) => {
@@ -84,16 +66,28 @@ export default function responsesOfficialSearchExtension(pi: ExtensionAPI): void
         }
     });
 
+    pi.on("before_agent_start", (_event, ctx) => {
+        if (ctx.model?.api !== "pi-virtual") return;
+        // Install after all session_start handlers (including Responses WS),
+        // but before Pi resolves the virtual selection for its first request.
+        const installedGeneration = generation;
+        for (const providerId of rules.providers) {
+            if (routing.has(providerId)) continue;
+            const dispose = installSearchRouting(pi, ctx.modelRegistry, providerId,
+                () => generation === installedGeneration ? rules : inactiveRules);
+            if (dispose) routing.set(providerId, dispose);
+        }
+    });
+
     pi.on("before_provider_request", (event, ctx) => {
         syncSession(ctx);
-        if (!shouldUseOfficialSearch(ctx.model, rules)) return;
-        // No new provider or transport: existing HTTP/WS code sends this payload.
-        // The server chooses whether to search; tool_choice is left untouched.
+        if (!ctx.model || routing.has(ctx.model.provider) || !shouldUseOfficialSearch(ctx.model, rules)) return;
+        // A physical selection needs no provider overlay. For virtual runs,
+        // this event has no target identity; the stream callback handles them.
         return injectWebSearch(event.payload);
     });
 
-    const streamHooks = pi as ExtensionAPI & ProviderStreamHooks;
-    streamHooks.on("provider_stream_event", (event, ctx) => {
+    pi.on("provider_stream_event", (event, ctx) => {
         syncSession(ctx);
         if (!shouldUseOfficialSearch({
             api: event.api,

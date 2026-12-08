@@ -24,12 +24,11 @@ export function isEditableBoundary(value: unknown): value is EditableBoundary {
 }
 
 /**
- * Classify the entire response, not individual reasoning blocks. A tool-only
- * response is productive too; unknown or malformed output must be retained.
- * Stop reasons, visible thinking length, and opaque signatures are irrelevant.
+ * Classify an entire completed response, never individual reasoning blocks.
+ * Keep truncated and failed responses in projection for Pi's native recovery.
  */
 export function isThinkingOnlyAssistantMessage(value: unknown): boolean {
-	if (!isRecord(value) || value.role !== "assistant" || !Array.isArray(value.content)) {
+	if (!isRecord(value) || value.role !== "assistant" || value.stopReason !== "stop" || !Array.isArray(value.content)) {
 		return false;
 	}
 

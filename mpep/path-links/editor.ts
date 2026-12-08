@@ -2,7 +2,7 @@
 // The buffer always keeps the original text; sent transcript uses the full rules.
 
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { Editor, hyperlink } from "@earendil-works/pi-tui";
+import { Editor, getCapabilities, hyperlink } from "@earendil-works/pi-tui";
 import { type EditorVisualLineMap, setEditorVisualMapProvider } from "../shared/editor-visual-map.ts";
 import {
 	collapseLineVisual,
@@ -105,7 +105,7 @@ export function installEditorPathChips(theme: () => PathTheme): () => void {
 	// Publish the maps of the frame that is currently on screen, so other plugins can translate screen
 	// cells back into buffer positions (see mpep/shared/editor-visual-map.ts).
 	const disposeVisualMap = setEditorVisualMapProvider((editor) =>
-		editor instanceof Editor ? frames.get(editor)?.maps : undefined,
+		editor instanceof Editor && getCapabilities().hyperlinks ? frames.get(editor)?.maps : undefined,
 	);
 	const proto = Editor.prototype as unknown as {
 		layoutText: (width: number) => unknown;
@@ -117,6 +117,11 @@ export function installEditorPathChips(theme: () => PathTheme): () => void {
 	const originalRender = proto.render;
 
 	proto.layoutText = function (this: Editor, width: number): unknown {
+		// Keep the full path visible when Pi cannot emit a clickable/copyable chip.
+		if (!getCapabilities().hyperlinks) {
+			frames.delete(this);
+			return originalLayoutText.call(this, width);
+		}
 		const frame = applyVisual(this);
 		try {
 			return originalLayoutText.call(this, width);
@@ -126,6 +131,7 @@ export function installEditorPathChips(theme: () => PathTheme): () => void {
 	};
 
 	proto.handleMouse = function (this: Editor, event: unknown): unknown {
+		if (!getCapabilities().hyperlinks) return originalHandleMouse.call(this, event);
 		const internals = this as unknown as EditorInternals;
 		const frame = applyVisual(this);
 		try {
@@ -143,6 +149,7 @@ export function installEditorPathChips(theme: () => PathTheme): () => void {
 	};
 
 	proto.render = function (this: Editor, width: number): string[] {
+		if (!getCapabilities().hyperlinks) return originalRender.call(this, width);
 		const internals = this as unknown as EditorInternals;
 		const chips = chipsFor(internals.state);
 		const lines = originalRender.call(this, width);

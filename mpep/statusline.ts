@@ -9,6 +9,7 @@ import { t } from "./shared/i18n/index.ts";
 import { setEditorStatusSlot } from "./shared/editor-status-row.ts";
 import { isPluginEnabled } from "./manager/preferences.ts";
 import { showGitPreview } from "./statusline/git-preview.ts";
+import { summarizeSessionUsage } from "./statusline/session-usage.ts";
 import {
 	formatGitStatus,
 	GitStatusTracker,
@@ -162,44 +163,9 @@ export default function (pi: ExtensionAPI) {
 				},
 				invalidate() {},
 				render(width: number): string[] {
-					// ── 1. Aggregate cumulative tokens (keep top five: ↑input ↓output Rcache-read Wcache-write CH hit-rate) ──
-					let input = 0;
-					let output = 0;
-					let cacheRead = 0;
-					let cacheWrite = 0;
-					let latestCacheHitRate: number | undefined;
-
-					for (const entry of ctx.sessionManager.getEntries()) {
-						if (entry.type === "message" && entry.message.role === "assistant") {
-							const u = entry.message.usage;
-							if (u) {
-								input += u.input || 0;
-								output += u.output || 0;
-								cacheRead += u.cacheRead || 0;
-								cacheWrite += u.cacheWrite || 0;
-								const promptTokens = (u.input || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
-								if (promptTokens > 0) {
-									latestCacheHitRate = ((u.cacheRead || 0) / promptTokens) * 100;
-								}
-							}
-						} else if (
-							entry.type === "message" &&
-							entry.message.role === "toolResult" &&
-							entry.message.usage
-						) {
-							const u = entry.message.usage;
-							input += u.input || 0;
-							output += u.output || 0;
-							cacheRead += u.cacheRead || 0;
-							cacheWrite += u.cacheWrite || 0;
-						} else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
-							const u = entry.usage;
-							input += u.input || 0;
-							output += u.output || 0;
-							cacheRead += u.cacheRead || 0;
-							cacheWrite += u.cacheWrite || 0;
-						}
-					}
+					// ── 1. Aggregate cumulative tokens and cost from the whole session ──
+					const { input, output, cacheRead, cacheWrite, cost, latestCacheHitRate } =
+						summarizeSessionUsage(ctx.sessionManager.getEntries());
 
 					const totalPromptTokens = input + cacheRead + cacheWrite;
 					const overallCacheHitRate =
@@ -251,12 +217,13 @@ export default function (pi: ExtensionAPI) {
 					gitRegion =
 						gitText === "" ? null : { start: Math.max(0, width - visibleWidth(gitText)), end: width };
 
-					// ── 4. Line 2: input/output • cache • context tokens ──
+					// ── 4. Line 2: input/output • cache • context tokens • cost ──
 					const usageParts = [
 						`${YELLOW}${cumulativeStr}${RESET}`,
 						`${YELLOW}${cacheParts.join(" ")}${RESET}`,
 						`${contextColor}${contextText}${RESET}`,
 					];
+					if (cost) usageParts.push(`${YELLOW}$${cost.toFixed(3)}${RESET}`);
 					const line2Left = usageParts.join(` ${GRAY}•${RESET} `);
 
 					const line1 = composeLeftRight(line1Left, gitText, width);

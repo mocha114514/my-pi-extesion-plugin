@@ -137,8 +137,11 @@ test("worker refuses legacy, missing, and stale provenance before reading or mov
 	const notices: string[] = [];
 	let entryReads = 0;
 	let moves = 0;
-	let leaf = "other-leaf";
-	const entry = { id: targetId, type: "message", message: { role: "assistant" } };
+	let leaf: string | null = "other-leaf";
+	let entry: { id: string; parentId: string | null } & (
+		{ type: "message"; message: { role: "assistant" | "user"; content?: string } } |
+		{ type: "custom_message"; content: string }
+	) = { id: targetId, parentId: null, type: "message", message: { role: "assistant" } };
 	const ctx = {
 		ui: { notify: (message: string) => notices.push(message) },
 		sessionManager: {
@@ -150,7 +153,15 @@ test("worker refuses legacy, missing, and stale provenance before reading or mov
 		},
 		isIdle: () => true,
 		hasPendingMessages: () => false,
-		navigateTree: async (id: string) => { moves++; leaf = id; return { cancelled: false }; },
+		navigateTree: async (id: string) => {
+			moves++;
+			const oldLeafId = leaf;
+			const restoresDraft = entry.type === "custom_message" || entry.message.role === "user";
+			await events.get("session_before_tree")!({ preparation: { targetId: id, oldLeafId } }, ctx);
+			leaf = restoresDraft ? entry.parentId : id;
+			await events.get("session_tree")!({ oldLeafId, newLeafId: leaf }, ctx);
+			return { cancelled: false };
+		},
 	} as unknown as ExtensionCommandContext;
 	const shutdown = () => { events.get("session_shutdown")!(undefined); };
 	t.after(shutdown);
@@ -192,6 +203,33 @@ test("worker refuses legacy, missing, and stale provenance before reading or mov
 	assert.equal((await run(newSession, current))?.outcome, "navigated");
 	assert.equal(entryReads, 1);
 	assert.equal(moves, 1);
+
+	await t.test("selected assistant leaf is a genuine no-op", async () => {
+		const receipt = await run(newSession, current);
+		assert.equal(receipt?.outcome, "noop");
+		assert.equal(receipt.newLeafId, targetId);
+		assert.equal(receipt.editorText, undefined);
+		assert.equal(moves, 1);
+	});
+	await t.test("selected user leaf branches to its parent and returns the draft", async () => {
+		entry = { id: targetId, parentId: "parent", type: "message", message: { role: "user", content: "user draft" } };
+		const receipt = await run(newSession, current);
+		assert.equal(receipt?.outcome, "navigated");
+		assert.equal(receipt.oldLeafId, targetId);
+		assert.equal(receipt.newLeafId, "parent");
+		assert.equal(receipt.editorText, "user draft");
+		assert.equal(moves, 2);
+	});
+	await t.test("selected root custom leaf resets the leaf and returns the draft", async () => {
+		leaf = targetId;
+		entry = { id: targetId, parentId: null, type: "custom_message", content: "custom draft" };
+		const receipt = await run(newSession, current);
+		assert.equal(receipt?.outcome, "navigated");
+		assert.equal(receipt.oldLeafId, targetId);
+		assert.equal(receipt.newLeafId, null);
+		assert.equal(receipt.editorText, "custom draft");
+		assert.equal(moves, 3);
+	});
 });
 
 test("an abort acknowledgement or timeout during navigation does not prove cancellation", async () => {

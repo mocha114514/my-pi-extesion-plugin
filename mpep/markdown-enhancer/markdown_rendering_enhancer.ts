@@ -11,6 +11,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import { wrapMethod } from "../path-links/method-wrappers.ts";
 import { installSelectionCopy } from "../shared/selection-copy.ts";
 import {
 	allocSelectionBlockId,
@@ -114,9 +115,21 @@ export function applyCodeBlockPatch(): () => void {
 				const rawText = token.text ?? "";
 				const sourceLines = rawText.split("\n");
 				const highlightLang = resolveCodeBlockHighlightLang(token.lang);
-				const highlightedLines: string[] = this.theme.highlightCode
-					? this.theme.highlightCode(rawText, highlightLang)
-					: sourceLines.map((line: string) => (this.theme.codeBlock ? this.theme.codeBlock(line) : line));
+				let highlightedLines: string[];
+				if (this.theme.highlightCode) {
+					// Pi supplies the current Markdown block's cache during renderBlock(). Use
+					// the effective language so width-only reflows reuse the same highlighting.
+					const cache: Map<string, string[]> | undefined = this.blockHighlightedCode;
+					const key = `${highlightLang ?? ""}\0${rawText}`;
+					let highlighted = cache?.get(key);
+					if (!highlighted) {
+						highlighted = this.theme.highlightCode(rawText, highlightLang) as string[];
+						cache?.set(key, highlighted);
+					}
+					highlightedLines = highlighted;
+				} else {
+					highlightedLines = sourceLines.map((line: string) => (this.theme.codeBlock ? this.theme.codeBlock(line) : line));
+				}
 				const mapped = highlightedLines.length === sourceLines.length;
 				const body: FramePiece[] = [];
 				let visualIndex = 0;
@@ -193,6 +206,9 @@ function applyListPatch(): () => void {
 					bullet = this.options?.preserveOrderedListMarkers
 						? (this.getOrderedListMarker(item) ?? `${startNumber + i}. `)
 						: `${startNumber + i}. `;
+				} else if (this.options?.preserveOrderedListMarkers) {
+					// Despite the name, Pi also uses this option to preserve unordered markers.
+					bullet = this.getUnorderedListMarker(item) ?? "- ";
 				} else if (item.task) {
 					bullet = "";
 				} else {
@@ -793,12 +809,11 @@ export function applyMathPatch(): () => void {
 	let active = true;
 
 	const originalRenderToken = proto.renderToken;
-	const originalRenderInlineTokens = proto.renderInlineTokens;
 
 	// 1. Intercept block-level LaTeX math: token.type === "latexBlock"
 	proto.renderToken = function (token: any, width: number, nextTokenType?: string, styleContext?: any): string[] {
 		if (active && token?.type === "latexBlock") {
-			if (token.pending || width < 10) {
+			if (this.options?.renderLatex === false || token.pending || width < 10) {
 				return originalRenderToken.call(this, token, width, nextTokenType, styleContext);
 			}
 
@@ -810,14 +825,23 @@ export function applyMathPatch(): () => void {
 					rendered = renderLatex(rawMath, { display: true });
 				}
 
-				const isRendered = Boolean(rendered);
-				const rawLines = (rendered ?? rawMath).trimEnd().split("\n");
-				while (rawLines.length > 0 && rawLines[0].trim() === "") rawLines.shift();
+				const formulaLines = rendered?.split("\n");
+				const innerWidth = width - 4;
+				if (!formulaLines || formulaLines.some((line) => visibleWidth(line) > innerWidth)) {
+					// If only the border would cause an overflow, omit it. Like Pi, fall
+					// back to the original source (with delimiters) if the formula itself
+					// cannot fit; wrapping its rows independently breaks the 2D layout.
+					const unboxed = formulaLines && formulaLines.every((line) => visibleWidth(line) <= width)
+						? formulaLines
+						: (token.raw ?? rawMath).trim().split("\n") as string[];
+					const lines = unboxed.map((line) => this.applyBlockTextStyle(line, styleContext));
+					if (nextTokenType && nextTokenType !== "space") lines.push("");
+					return lines;
+				}
 
 				const lines: string[] = [];
 				const border = (text: string) => (this.theme.codeBlockBorder ? this.theme.codeBlockBorder(text) : text);
-				const innerWidth = Math.max(1, width - 4);
-				const displayTitle = isRendered ? " ∑ math " : " ∑ math (raw) ";
+				const displayTitle = " ∑ math ";
 				const titleWidth = visibleWidth(displayTitle);
 				const minHeaderWidth = 3 + titleWidth;
 
@@ -830,33 +854,22 @@ export function applyMathPatch(): () => void {
 					topHeader = border("╭" + "─".repeat(Math.max(0, width - 2)) + "╮");
 				}
 				const mathTextColor = (line: string) => `\x1b[38;5;153m${line}\x1b[0m`;
-				const body: FramePiece[] = [];
-				for (let index = 0; index < rawLines.length; index++) {
-					const rawLine = rawLines[index] ?? "";
-					const styled = isRendered ? mathTextColor(rawLine) : rawLine;
-					const wrapped = wrapTextWithAnsi(styled, innerWidth);
-					const parts = wrapped.length === 0 ? [""] : wrapped;
-					for (let part = 0; part < parts.length; part++) {
-						const subLine = parts[part] ?? "";
-						const padLen = Math.max(0, innerWidth - visibleWidth(subLine));
-						body.push({
-							role: "body",
-							line: border("│ ") + subLine + " ".repeat(padLen) + border(" │"),
-							left: 2,
-							right: 2,
-							src: index,
-							part,
-							partCount: parts.length,
-						});
-					}
-				}
+				const body: FramePiece[] = formulaLines.map((line, index) => ({
+					role: "body",
+					line: border("│ ") + mathTextColor(line) + " ".repeat(innerWidth - visibleWidth(line)) + border(" │"),
+					left: 2,
+					right: 2,
+					src: index,
+					part: 0,
+					partCount: 1,
+				}));
 				lines.push(
 					...boxedFrame(
 						topHeader,
 						body,
 						border("╰" + "─".repeat(Math.max(0, width - 2)) + "╯"),
 						width,
-						rawLines,
+						formulaLines,
 					),
 				);
 
@@ -874,66 +887,68 @@ export function applyMathPatch(): () => void {
 	};
 
 	// 2. Intercept inline LaTeX math: token.type === "latex"
-	proto.renderInlineTokens = function (tokens: any[], styleContext?: any): string {
-		if (!active || !tokens || !tokens.some((t: any) => t.type === "latex")) {
-			return originalRenderInlineTokens.call(this, tokens, styleContext);
-		}
+	const disposeInline = wrapMethod<typeof proto, [tokens: any[], styleContext?: any], string>(
+		proto,
+		"renderInlineTokens",
+		function (next, tokens, styleContext) {
+			if (this.options?.renderLatex === false || !tokens || !tokens.some((t: any) => t.type === "latex")) {
+				return next(tokens, styleContext);
+			}
 
-		try {
-			const resolvedStyleContext = styleContext ?? this.getDefaultInlineStyleContext();
-			const { stylePrefix } = resolvedStyleContext;
+			try {
+				const resolvedStyleContext = styleContext ?? this.getDefaultInlineStyleContext();
+				const { stylePrefix } = resolvedStyleContext;
 
-			let result = "";
-			let nonLatexRun: any[] = [];
+				let result = "";
+				let nonLatexRun: any[] = [];
 
-			const flush = () => {
-				if (nonLatexRun.length > 0) {
-					result += originalRenderInlineTokens.call(this, nonLatexRun, styleContext);
-					nonLatexRun = [];
-				}
-			};
+				const flush = () => {
+					if (nonLatexRun.length > 0) {
+						result += next(nonLatexRun, styleContext);
+						nonLatexRun = [];
+					}
+				};
 
-			for (const token of tokens) {
-				if (token.type !== "latex") {
-					nonLatexRun.push(token);
-					continue;
+				for (const token of tokens) {
+					if (token.type !== "latex") {
+						nonLatexRun.push(token);
+						continue;
+					}
+
+					flush();
+					const latexToken = token;
+					if (latexToken.pending) {
+						result += latexToken.raw;
+						continue;
+					}
+
+					const rawMath = latexToken.text ?? "";
+					const cleaned = cleanLatex(rawMath);
+					let rendered = renderLatex(cleaned, { display: false });
+					if (!rendered && cleaned !== rawMath) {
+						rendered = renderLatex(rawMath, { display: false });
+					}
+
+					if (rendered) {
+						result += `\x1b[3m\x1b[38;5;153m${rendered}\x1b[0m` + stylePrefix;
+					} else {
+						result += latexToken.raw;
+					}
 				}
 
 				flush();
-				const latexToken = token;
-				if (latexToken.pending) {
-					result += latexToken.raw;
-					continue;
-				}
-
-				const rawMath = latexToken.text ?? "";
-				const cleaned = cleanLatex(rawMath);
-				let rendered = renderLatex(cleaned, { display: false });
-				if (!rendered && cleaned !== rawMath) {
-					rendered = renderLatex(rawMath, { display: false });
-				}
-
-				if (rendered) {
-					result += `\x1b[3m\x1b[38;5;153m${rendered}\x1b[0m` + stylePrefix;
-				} else {
-					result += latexToken.raw;
-				}
+				return result;
+			} catch {
+				return next(tokens, styleContext);
 			}
-
-			flush();
-			return result;
-		} catch {
-			return originalRenderInlineTokens.call(this, tokens, styleContext);
-		}
-	};
+		},
+	);
 
 	const installedRenderToken = proto.renderToken;
-	const installedRenderInlineTokens = proto.renderInlineTokens;
-
 	return () => {
 		active = false;
+		disposeInline();
 		if (proto.renderToken === installedRenderToken) proto.renderToken = originalRenderToken;
-		if (proto.renderInlineTokens === installedRenderInlineTokens) proto.renderInlineTokens = originalRenderInlineTokens;
 	};
 }
 
@@ -996,19 +1011,22 @@ export function applyHtmlBreakPatch(): () => void {
 	const proto = Markdown.prototype as any;
 	let active = true;
 
-	const originalRenderInlineTokens = proto.renderInlineTokens;
 	const originalRenderToken = proto.renderToken;
 
-	proto.renderInlineTokens = function (tokens: any[], styleContext?: any): string {
-		if (!active || !Array.isArray(tokens) || !tokens.some(isInlineHtmlBreak)) {
-			return originalRenderInlineTokens.call(this, tokens, styleContext);
-		}
-		try {
-			return originalRenderInlineTokens.call(this, normalizeInlineHtmlBreaks(tokens), styleContext);
-		} catch {
-			return originalRenderInlineTokens.call(this, tokens, styleContext);
-		}
-	};
+	const disposeInline = wrapMethod<Markdown, [tokens: any[], styleContext?: any], string>(
+		proto,
+		"renderInlineTokens",
+		function (next, tokens, styleContext) {
+			if (!Array.isArray(tokens) || !tokens.some(isInlineHtmlBreak)) {
+				return next(tokens, styleContext);
+			}
+			try {
+				return next(normalizeInlineHtmlBreaks(tokens), styleContext);
+			} catch {
+				return next(tokens, styleContext);
+			}
+		},
+	);
 
 	proto.renderToken = function (token: any, width: number, nextTokenType?: string, styleContext?: any): string[] {
 		if (
@@ -1023,14 +1041,11 @@ export function applyHtmlBreakPatch(): () => void {
 		return originalRenderToken.call(this, token, width, nextTokenType, styleContext);
 	};
 
-	const installedRenderInlineTokens = proto.renderInlineTokens;
 	const installedRenderToken = proto.renderToken;
 
 	return () => {
 		active = false;
-		if (proto.renderInlineTokens === installedRenderInlineTokens) {
-			proto.renderInlineTokens = originalRenderInlineTokens;
-		}
+		disposeInline();
 		if (proto.renderToken === installedRenderToken) {
 			proto.renderToken = originalRenderToken;
 		}

@@ -8,6 +8,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { emptyTotals, report } from "./data.ts";
 import type { ModelTarget } from "./pricing.ts";
+import { isModelUsage } from "./session-usage.ts";
 import { type Bucket, fields, type Progress, type Totals } from "./types.ts";
 
 export const columns = [
@@ -94,16 +95,12 @@ export function modelRows(
 		Totals & { modelKey: string; target?: ModelTarget }
 	>();
 	for (const bucket of buckets) {
-		const modelKey =
-			bucket.kind === "assistant"
-				? `${bucket.provider}/${bucket.model}`
-				: "Tools/summaries";
+		const modelUsage = isModelUsage(bucket.kind);
+		const modelKey = modelUsage ? `${bucket.provider}/${bucket.model}` : "Tools/summaries";
 		const row = grouped.get(modelKey) ?? {
 			...emptyTotals(),
 			modelKey,
-			...(bucket.kind === "assistant"
-				? { target: { provider: bucket.provider, model: bucket.model } }
-				: {}),
+			...(modelUsage ? { target: { provider: bucket.provider, model: bucket.model } } : {}),
 		};
 		for (const field of fields) row[field] += bucket[field];
 		grouped.set(modelKey, row);

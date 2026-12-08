@@ -12,19 +12,20 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { openLocalPath } from "../shared/open-local-path.ts";
+import { wrapMethod } from "./method-wrappers.ts";
 import { decodePathHref, isCompletePath, isWebHref, resolveOpenTarget } from "./paths.ts";
 
 type PathTheme = Pick<Theme, "fg">;
+type ViewportInputResult = { consume?: boolean } | undefined;
 
 interface TuiInternals {
 	previousScreen?: string[];
-	handleViewportInput?: (data: string) => { consume?: boolean } | undefined;
+	handleViewportInput?: (data: string) => ViewportInputResult;
 	openUrl?: (url: string) => void;
 	flash?: (message: string, durationMs?: number) => void;
 	isOverlayFocused?: () => boolean;
 }
 
-const ATTACHED = Symbol.for("mpep.path-links.attached");
 const HOVER_DELAY_MS = 160;
 
 class PathPreview implements Component {
@@ -67,7 +68,6 @@ interface PointerState {
 
 export function installPathLinkInteraction(options: { theme(): PathTheme }): { attach(tui: TUI): boolean; dispose(): void } {
 	const attachments = new Map<TuiAltScreen, () => void>();
-	const originalSetLayoutRoot = TuiAltScreen.prototype.setLayoutRoot;
 	let disposed = false;
 
 	const attach = (reference: TUI): boolean => {
@@ -77,7 +77,6 @@ export function installPathLinkInteraction(options: { theme(): PathTheme }): { a
 
 		const internals = tui as unknown as TuiInternals;
 		if (typeof internals.handleViewportInput !== "function") return false;
-		if (Reflect.get(tui, ATTACHED)) return true;
 
 		const pointer: PointerState = { dragged: false };
 		let preview: OverlayHandle | undefined;
@@ -109,12 +108,11 @@ export function installPathLinkInteraction(options: { theme(): PathTheme }): { a
 			});
 		};
 
-		const originalInput = internals.handleViewportInput;
-		const wrappedInput = (data: string): { consume?: boolean } | undefined => {
+		const unwrapInput = wrapMethod<TuiAltScreen, [data: string], ViewportInputResult>(tui, "handleViewportInput", (next, data) => {
 			const mouse = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(data);
 			if (!mouse) {
 				hidePreview();
-				return originalInput.call(tui, data);
+				return next(data);
 			}
 			const button = Number(mouse[1]);
 			const x = Number(mouse[2]) - 1;
@@ -146,15 +144,14 @@ export function installPathLinkInteraction(options: { theme(): PathTheme }): { a
 				}
 				hidePreview();
 			}
-			return originalInput.call(tui, data);
-		};
-		internals.handleViewportInput = wrappedInput;
+			return next(data);
+		});
 
 		const originalOpenUrl = internals.openUrl;
 		function wrappedOpenUrl(url: string): void {
 			const path = decodePathHref(url);
 			if (!path) {
-				originalOpenUrl?.(url);
+				originalOpenUrl?.call(tui, url);
 				return;
 			}
 			if (pointer.dragged || !isCompletePath(path)) return;
@@ -162,30 +159,34 @@ export function installPathLinkInteraction(options: { theme(): PathTheme }): { a
 		}
 		internals.openUrl = wrappedOpenUrl;
 
-		const restore = () => {
+		attachments.set(tui, () => {
 			hidePreview();
-			if (internals.handleViewportInput === wrappedInput) internals.handleViewportInput = originalInput;
+			unwrapInput();
 			if (internals.openUrl === wrappedOpenUrl) internals.openUrl = originalOpenUrl;
-			Reflect.deleteProperty(tui, ATTACHED);
-		};
-
-		Reflect.set(tui, ATTACHED, true);
-		attachments.set(tui, restore);
+		});
 		return true;
 	};
 
-	const setLayoutRoot = function (this: TuiAltScreen, component: Parameters<TuiAltScreen["setLayoutRoot"]>[0]): void {
-		originalSetLayoutRoot.call(this, component);
-		if (component) attach(this);
-	};
-	TuiAltScreen.prototype.setLayoutRoot = setLayoutRoot;
+	const unwrapLayout = wrapMethod<TuiAltScreen, [component: Component | undefined], void>(
+		TuiAltScreen.prototype,
+		"setLayoutRoot",
+		function (next, component) {
+			// Pi clears the root when unmounting a fullscreen renderer on a mode switch.
+			if (!component) {
+				attachments.get(this)?.();
+				attachments.delete(this);
+			}
+			next(component);
+			if (component) attach(this);
+		},
+	);
 
 	return {
 		attach,
 		dispose() {
 			if (disposed) return;
 			disposed = true;
-			if (TuiAltScreen.prototype.setLayoutRoot === setLayoutRoot) TuiAltScreen.prototype.setLayoutRoot = originalSetLayoutRoot;
+			unwrapLayout();
 			for (const restore of attachments.values()) restore();
 			attachments.clear();
 		},

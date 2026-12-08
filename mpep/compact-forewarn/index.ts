@@ -1,6 +1,4 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { isPluginEnabled } from "../manager/preferences.ts";
@@ -12,11 +10,10 @@ import { buildCompactionCompletedNotice, NativeCompactionContinuation } from "./
  *
  * Fires a forewarning before Pi's own auto-compaction kicks in. When the
  * estimated context usage crosses `contextWindow - reserveTokens - margin`
- * (margin defaults to 30000 tokens, adjustable via /m-ask), the next completed
- * tool execution arms the extension: a short "asking before compact..." entry
- * is shown to the user and a <system-reminder> message is steered into the
- * conversation, asking the model to finish its current atomic unit of work and
- * then call the `request_compaction` tool. The tool itself is NOT gated: the
+ * (margin defaults to 30000 tokens, adjustable via /m-ask), the extension
+ * records one warning and adds a <system-reminder> to the conversation. Tool
+ * runs receive it as steering; a finished text reply adds it to context
+ * without starting another turn. The tool itself is NOT gated: the
  * model may call it at any time, ideally at clean milestones or major task
  * boundaries, and the forewarning simply nudges it to do so near the limit.
  * The forewarn flag resets as soon as Pi reports the compaction (manual,
@@ -33,7 +30,6 @@ const COMMAND = "m-ask";
 const TOOL_NAME = "request_compaction";
 const ENTRY_TYPE = "compact-forewarn";
 const DEFAULT_MARGIN_TOKENS = 30_000;
-const DEFAULT_RESERVE_TOKENS = 16_384;
 
 /**
  * Cross-plugin slot: while a compaction request is queued and waiting for the
@@ -45,28 +41,6 @@ const DEFAULT_RESERVE_TOKENS = 16_384;
  */
 export const PENDING_SLOT = Symbol.for("mpep.compact-forewarn.pending");
 const sharedState = globalThis as unknown as Record<symbol, boolean | undefined>;
-
-function getCompactionReserveTokens(cwd?: string): number {
-	const paths = [
-		join(getAgentDir(), "settings.json"),
-		cwd ? join(cwd, ".pi", "settings.json") : null,
-	].filter((p): p is string => Boolean(p));
-
-	let reserveTokens = DEFAULT_RESERVE_TOKENS;
-	for (const settingsPath of paths) {
-		try {
-			const content = readFileSync(settingsPath, "utf8").replace(/^\uFEFF/, "");
-			const parsed = JSON.parse(content);
-			const reserve = parsed?.compaction?.reserveTokens;
-			if (typeof reserve === "number" && reserve >= 0) {
-				reserveTokens = reserve;
-			}
-		} catch {
-			// ignore missing or malformed settings files
-		}
-	}
-	return reserveTokens;
-}
 
 /**
  * The reminder is always English: it is an instruction for the model, not UI
@@ -103,9 +77,6 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 	let marginTokens = DEFAULT_MARGIN_TOKENS;
 	let requestedCompactionAborted = false;
 	const nativeContinuation = new NativeCompactionContinuation();
-
-	const thresholdFor = (contextWindow: number, cwd?: string): number =>
-		contextWindow - getCompactionReserveTokens(cwd) - marginTokens;
 
 	const resetCompactionRequest = () => {
 		pending = false;
@@ -249,10 +220,14 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		}
 	});
 	pi.on("input", (event) => nativeContinuation.handleInput(event.source, event.text));
-	pi.on("turn_end", (event) => {
+	pi.on("turn_end", (event, ctx) => {
 		// Observe the raw completed response even if a later boundary handler
 		// omits it. Length is a continuation signal, not a cleanup condition.
 		nativeContinuation.recordTurn(event.message, TOOL_NAME);
+		if (event.message.role === "assistant" && event.message.stopReason === "stop" && event.toolResults.length === 0 &&
+			!event.message.content.some((block) => block.type === "toolCall")) {
+			checkForewarning(ctx, false);
+		}
 	});
 
 	pi.on("agent_settled", (event, ctx) => {
@@ -277,14 +252,20 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		if (notice) pi.sendUserMessage(notice, { deliverAs: "followUp" });
 	});
 
-	pi.on("tool_execution_end", (_event, ctx) => {
-		if (armed) return;
+	function checkForewarning(ctx: ExtensionContext, steer: boolean): void {
+		if (armed || pending) return;
 		const usage = ctx.getContextUsage();
 		// tokens is null right after a compaction, before the next LLM response.
 		if (!usage || usage.tokens === null) return;
-		const threshold = thresholdFor(usage.contextWindow, ctx.cwd);
-		if (threshold <= 0) return;
-		if (usage.tokens <= threshold) return;
+
+		// The effective settings already exclude untrusted project settings.
+		// Reuse Pi's resolver for validation, model overrides, and defaults;
+		// inMemory does not consult project settings or the trust store on disk.
+		const settings = SettingsManager.inMemory(pi.getSettings()).getCompactionSettings(ctx.model);
+		if (!settings.enabled) return;
+		const autoThreshold = usage.contextWindow - settings.reserveTokens;
+		const warningThreshold = autoThreshold - marginTokens;
+		if (warningThreshold <= 0 || usage.tokens <= warningThreshold || usage.tokens > autoThreshold) return;
 
 		armed = true;
 		pi.appendEntry(ENTRY_TYPE, { tokens: usage.tokens, contextWindow: usage.contextWindow });
@@ -294,9 +275,11 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 				content: buildReminder(marginTokens, new Date().toISOString()),
 				display: false,
 			},
-			{ deliverAs: "steer" },
+			steer ? { deliverAs: "steer" } : { triggerTurn: false },
 		);
-	});
+	}
+
+	pi.on("tool_execution_end", (_event, ctx) => checkForewarning(ctx, true));
 
 	// Any successful compaction (ours, /compact, threshold, or overflow) resets
 	// the forewarn flag so the extension can warn again as usage climbs back up.

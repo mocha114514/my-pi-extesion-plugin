@@ -20,8 +20,9 @@
  *                 defaults. bundled: paths resolve from the MPEP package; bare
  *                 paths from Pi's global agent/extensions; ./ and ../ from the
  *                 dispatch cwd; absolute paths stay unchanged; native npm/git/URL
- *                 sources are expanded through Pi's package resolver. Discovery stays disabled
- *                 (--no-extensions); each plugin keeps its own guards.
+ *                 sources are expanded through Pi's package resolver. builtin:<name> selects
+ *                 a Pi factory; MCP connections still require the role's mcp list. Discovery
+ *                 stays disabled (--no-extensions); each plugin keeps its own guards.
  */
 
 import { randomUUID } from "node:crypto";

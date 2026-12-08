@@ -19,6 +19,7 @@ import { matchesStartupDirectory } from "./startup-directory.ts";
 const BUNDLED_PREFIX = "bundled:";
 const MPEP_ROOT = fileURLToPath(new URL("../", import.meta.url));
 const NATIVE_EXTENSION_SOURCE = /^(?:npm|git|github|https?|ssh):/;
+const BUILTIN_EXTENSION_PREFIX = "builtin:";
 const RESOURCE_TYPES = ["extensions", "skills", "prompts", "themes"] as const;
 
 type ResourcePaths = { [Type in (typeof RESOURCE_TYPES)[number]]: string[] };
@@ -36,9 +37,10 @@ function isProjectRelative(source: string): boolean {
  * - Explicit ./ and ../ paths resolve from the dispatching project's cwd.
  * - Absolute paths stay unchanged.
  * - Native npm/git/URL sources are passed to Pi's package resolver.
+ * - Built-in sources name Pi factories, not files.
  */
 export function resolveAgentExtension(source: string, cwd: string): string {
-	if (NATIVE_EXTENSION_SOURCE.test(source)) return source;
+	if (source.startsWith(BUILTIN_EXTENSION_PREFIX) || NATIVE_EXTENSION_SOURCE.test(source)) return source;
 	if (source.startsWith("file://")) return fileURLToPath(source);
 
 	if (source.startsWith(BUNDLED_PREFIX)) {
@@ -260,9 +262,15 @@ async function resolveSpawnExtensionPlan(
 	const paths: string[] = [];
 	const projections: { source: string; reloadSource: string; resources: ResourcePaths; plan: ReturnType<typeof planPackageProjection> }[] = [];
 	for (const source of sources) {
+		signal?.throwIfAborted();
+		if (source.startsWith(BUILTIN_EXTENSION_PREFIX)) {
+			// The child resource loader validates built-in names. There is no file
+			// to watch, hash, or compare against the managed guard entry.
+			paths.push(source);
+			continue;
+		}
 		const remote = NATIVE_EXTENSION_SOURCE.test(source);
 		// A remote resolve may start a new install or refresh in Pi's cache.
-		signal?.throwIfAborted();
 		if (remote) beforeWrite();
 		try {
 			const resolved: PreflightResolution = remote

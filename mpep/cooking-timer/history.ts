@@ -1,4 +1,4 @@
-import { parseSkillBlock, type SessionEntry, type SessionMessageEntry } from "@earendil-works/pi-coding-agent";
+import { parseSkillBlock, type CustomMessageEntry, type SessionEntry, type SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 
 type UserMessage = Extract<SessionMessageEntry["message"], { role: "user" }>;
 export type AssistantMessage = Extract<SessionMessageEntry["message"], { role: "assistant" }>;
@@ -6,22 +6,43 @@ type UserEntry = SessionMessageEntry & { message: UserMessage };
 type AssistantEntry = SessionMessageEntry & { message: AssistantMessage };
 
 export interface CookedTurn {
-	user: UserEntry;
+	start: UserEntry | CustomMessageEntry;
 	assistant?: AssistantEntry;
+}
+
+function isFinalReply(message: AssistantMessage): boolean {
+	return message.stopReason !== "pending" && message.stopReason !== "toolUse" &&
+		!message.content.some((block) => block.type === "toolCall");
 }
 
 /** Derive rounds from the active branch, without storing another history or duration cache. */
 export function collectTurns(entries: readonly SessionEntry[]): CookedTurn[] {
 	const turns: CookedTurn[] = [];
 	let current: CookedTurn | undefined;
+	let pendingCustom: CustomMessageEntry | undefined;
 	for (const entry of entries) {
+		if (entry.type === "custom_message") {
+			// Pi persists custom triggers and context injections in the same shape.
+			// After a completed reply, hold the next custom message as a possible
+			// start until an assistant reply confirms it. Before the initial reply
+			// or between tool calls and replies, keep it in the existing round.
+			if (!current || (current.assistant && isFinalReply(current.assistant.message))) {
+				pendingCustom ??= entry;
+			}
+			continue;
+		}
 		if (entry.type !== "message") continue;
 		if (entry.message.role === "user") {
-			current = { user: entry as UserEntry };
+			pendingCustom = undefined;
+			current = { start: entry as UserEntry };
 			turns.push(current);
-		} else if (entry.message.role === "assistant" && current) {
-			// Only the last assistant before the next user can be this round's final reply.
-			current.assistant = entry as AssistantEntry;
+		} else if (entry.message.role === "assistant") {
+			if (pendingCustom) {
+				current = { start: pendingCustom };
+				turns.push(current);
+				pendingCustom = undefined;
+			}
+			if (current) current.assistant = entry as AssistantEntry;
 		}
 	}
 	return turns;
@@ -29,15 +50,10 @@ export function collectTurns(entries: readonly SessionEntry[]): CookedTurn[] {
 
 export function elapsedForTurn(turn: CookedTurn | undefined): number | undefined {
 	const assistant = turn?.assistant;
-	if (!turn || !assistant) return undefined;
-	if (
-		assistant.message.stopReason === "pending" ||
-		assistant.message.stopReason === "toolUse" ||
-		assistant.message.content.some((block) => block.type === "toolCall")
-	) return undefined;
+	if (!turn || !assistant || !isFinalReply(assistant.message)) return undefined;
 	// Outer entry timestamps are written at message_end. Inner message timestamps can
 	// mark request creation/queueing and would omit generation or include queue wait.
-	const elapsed = Date.parse(assistant.timestamp) - Date.parse(turn.user.timestamp);
+	const elapsed = Date.parse(assistant.timestamp) - Date.parse(turn.start.timestamp);
 	return Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : undefined;
 }
 

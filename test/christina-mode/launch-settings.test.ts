@@ -114,6 +114,31 @@ test("verified Pi CLI flags remain usable but never forward generic inline authe
 	}
 });
 
+test("worker keeps Pi's absolute agent directory without inheriting relative CLI spellings", async () => {
+	const previous = process.argv;
+	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const launchCwd = process.cwd();
+	const agentDir = join(launchCwd, "foreground-agent-fixture");
+	try {
+		// Model the absolute environment value Pi sets before loading extensions.
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		process.argv = [process.execPath, piCli, "--agent-dir", "foreground-agent-fixture",
+			"--agent-dir=not-a-worker-setting", "--offline", "--no-tools", "--", "--no-mcp"];
+		const cwd = join(launchCwd, "different-worker-cwd");
+		const launch = await planLaunch({ cwd, launchCwd });
+		assert.equal(launch.env.PI_CODING_AGENT_DIR, agentDir);
+		assert.ok(!launch.args.some(arg => arg === "--agent-dir" || arg.startsWith("--agent-dir=")));
+		assert.ok(!launch.args.includes("foreground-agent-fixture"));
+		assert.ok(launch.args.includes("--offline"));
+		assert.ok(launch.args.includes("--no-tools"));
+		assert.ok(!launch.args.includes("--no-mcp"));
+	} finally {
+		process.argv = previous;
+		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+	}
+});
+
 test("SDK host flags cannot affect worker trust, tools, resource discovery, or credentials", async () => {
 	const previous = process.argv;
 	try {

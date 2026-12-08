@@ -102,7 +102,7 @@ export class StderrModalComponent implements Component {
 			if (entry) {
 				const timePart = `${timeStyle}${entry.timeStr}${reset} `;
 				const availableLogWidth = Math.max(10, this.viewportWidth - 10);
-				const logPart = truncateToWidth(entry.raw, availableLogWidth, "…");
+				const logPart = truncateToWidth(entry.plain, availableLogWidth, "…");
 				lineContent = `${timePart}${logPart}`;
 			} else if (entries.length === 0 && i === 2) {
 				lineContent = `${metaStyle}  (No stderr output captured yet. System is clean.)${reset}`;

@@ -1,7 +1,7 @@
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-	getAgentDir,
+	SettingsManager,
+	type ContextEvent,
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
@@ -45,40 +45,12 @@ const REMINDER_TYPE = "tips-reminder";
 const REMINDER_SECTION_HEADER = "Session reminders (tips):";
 const REMINDER_FOOTER =
 	"Manage session-owned reminders with the `tips` tool (add / list / update / remove) only when the user asks. Template reminders are read-only and automatically matched by startup directory and provider/model ID. Use /m-tips to view them or edit session reminders.";
-const DEFAULT_RESERVE_TOKENS = 16_384;
 const MILESTONES = [0.25, 0.5, 0.75] as const;
 
 // Reload-safe singleton: Pi re-evaluates extension factories on /reload, so
 // the previous installation must dispose itself before the new one binds.
 const SLOT = Symbol.for("mpep.tips.dispose.v1");
 const installations = globalThis as unknown as Record<symbol, (() => void) | undefined>;
-
-/**
- * Same resolution as Pi itself: compaction fires at contextWindow minus
- * compaction.reserveTokens, where settings later in the list win. Kept local
- * because plugins in this suite never import each other.
- */
-function getCompactionReserveTokens(cwd?: string): number {
-	const paths = [
-		join(getAgentDir(), "settings.json"),
-		cwd ? join(cwd, ".pi", "settings.json") : null,
-	].filter((p): p is string => Boolean(p));
-
-	let reserveTokens = DEFAULT_RESERVE_TOKENS;
-	for (const settingsPath of paths) {
-		try {
-			const content = readFileSync(settingsPath, "utf8").replace(/^\uFEFF/, "");
-			const parsed = JSON.parse(content);
-			const reserve = parsed?.compaction?.reserveTokens;
-			if (typeof reserve === "number" && reserve >= 0) {
-				reserveTokens = reserve;
-			}
-		} catch {
-			// Missing or malformed settings files keep the default reserve.
-		}
-	}
-	return reserveTokens;
-}
 
 /** Render the canonical reminder list section shared between emission and branch comparison. */
 function renderTipsSection(state: TipsState): string {
@@ -143,6 +115,7 @@ const TipsParams = Type.Object({
 	content: Type.Optional(Type.String({ description: "Reminder text, required for add and update" })),
 });
 type TipsArgs = Static<typeof TipsParams>;
+type TipsReminder = Extract<ContextEvent["messages"][number], { role: "custom" }>;
 
 export default function tipsExtension(pi: ExtensionAPI): void {
 	installations[SLOT]?.();
@@ -154,6 +127,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 	// Pending reminder reason for idle-time changes (session start, model switch, /m-tips);
 	// flushed on the next before_agent_start so rapid pre-prompt changes coalesce into one notice.
 	let pendingReason: string | null = null;
+	let retryReminder: TipsReminder | undefined;
 	const listeners = new Set<() => void>();
 	const notifyPanels = () => {
 		for (const listener of listeners) listener();
@@ -198,6 +172,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 	const bind = (ctx: ExtensionContext, model = ctx.model): boolean => {
 		sessionId = ctx.sessionManager.getSessionId();
 		currentModel = modelKey(model);
+		retryReminder = undefined;
 		firedMilestones.clear();
 		state = emptyState();
 		const entry = ctx.sessionManager.getEntries().findLast(candidate =>
@@ -245,14 +220,15 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 	 */
 	const injectReminder = (reason: string, includeEmpty = false) => {
 		if (state.tips.length === 0 && !includeEmpty) return;
-		pi.sendMessage(
-			{
-				customType: REMINDER_TYPE,
-				content: buildReminder(state, reason, new Date().toISOString()),
-				display: false,
-			},
-			{ triggerTurn: false },
-		);
+		const reminder: TipsReminder = {
+			role: "custom",
+			customType: REMINDER_TYPE,
+			content: buildReminder(state, reason, new Date().toISOString()),
+			display: false,
+			timestamp: Date.now(),
+		};
+		pi.sendMessage(reminder, { triggerTurn: false });
+		return reminder;
 	};
 
 	/** Persist a new snapshot and notify open panels before delivering or staging a notice. */
@@ -280,7 +256,10 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		const usage = ctx.getContextUsage();
 		// tokens is null right after a compaction until the next LLM response.
 		if (!usage || usage.tokens === null) return;
-		const effectiveWindow = usage.contextWindow - getCompactionReserveTokens(ctx.cwd);
+		// The live snapshot already excludes untrusted project settings. Reuse Pi's
+		// resolver for model overrides and defaults without opening any settings files.
+		const settings = SettingsManager.inMemory({ compaction: pi.getSettings().compaction });
+		const effectiveWindow = usage.contextWindow - settings.getCompactionReserveTokens(ctx.model);
 		if (effectiveWindow <= 0) return;
 		const ratio = usage.tokens / effectiveWindow;
 		const crossed = MILESTONES.filter(m => ratio >= m && !firedMilestones.has(m));
@@ -353,7 +332,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		description: t("tips.command"),
 		async handler(_args, ctx) {
 			ensureBound(ctx);
-			if (!ctx.hasUI) {
+			if (ctx.mode !== "tui" || !ctx.hasUI) {
 				ctx.ui.notify(t("tips.uiRequired"), "warning");
 				return;
 			}
@@ -441,6 +420,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 	});
 	pi.on("session_tree", (_event, ctx) => {
 		if (!active) return;
+		retryReminder = undefined;
 		ensureBound(ctx);
 		const activeEntries = activeBranchSlice(ctx);
 		const latestReminder = activeEntries.findLast(
@@ -468,6 +448,7 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		sessionId = undefined;
 		currentModel = undefined;
 		pendingReason = null;
+		retryReminder = undefined;
 		state = emptyState();
 		firedMilestones.clear();
 		notifyPanels();
@@ -478,15 +459,24 @@ export default function tipsExtension(pi: ExtensionAPI): void {
 		checkMilestones(ctx);
 	});
 	pi.on("session_compact", (event, ctx) => {
-		if (!active || event.willRetry) return;
+		if (!active) return;
 		ensureBound(ctx);
-		// Successful compaction: old in-context copies were summarized away, so
-		// re-inject the current tips immediately and let milestones fire again
-		// as the context grows back.
 		firedMilestones.clear();
 		pendingReason = null;
-		injectReminder("This is the post-compaction reminder: the context was just compacted");
+		const reminder = injectReminder("This is the post-compaction reminder: the context was just compacted");
+		// Pi queues passive messages while streaming, but an overflow retry can
+		// request the model before it flushes that queue. Bridge the same notice
+		// into those requests without starting a turn or rewriting history.
+		retryReminder = event.willRetry ? reminder : undefined;
 	});
+	pi.on("context", (event, ctx) => {
+		const reminder = retryReminder;
+		if (!active || !reminder || sessionId !== ctx.sessionManager.getSessionId()) return;
+		if (event.messages.some(message => message.role === "custom" &&
+			message.customType === reminder.customType && message.content === reminder.content)) return;
+		return { messages: [...event.messages, reminder] };
+	});
+	pi.on("agent_settled", () => { retryReminder = undefined; });
 
 	const dispose = () => {
 		if (!active) return;

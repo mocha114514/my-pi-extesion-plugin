@@ -4,6 +4,7 @@
 // userMessageText after send. Re-render link inners without the default fg.
 
 import { getCapabilities, hyperlink, Markdown, type MarkdownTheme } from "@earendil-works/pi-tui";
+import { wrapMethod } from "./method-wrappers.ts";
 
 const patchSlot = Symbol.for("mpep.path-links.link-color");
 const patches = globalThis as unknown as Record<symbol, (() => void) | undefined>;
@@ -36,7 +37,7 @@ function paintLink(
 	render: MarkdownInternals["renderInlineTokens"],
 	token: LinkToken,
 ): string {
-	const inner = render.call(markdown, token.tokens ?? [], NEUTRAL_STYLE);
+	const inner = render(token.tokens ?? [], NEUTRAL_STYLE);
 	const styled = markdown.theme.link(markdown.theme.underline(inner));
 	if (getCapabilities().hyperlinks) return hyperlink(styled, token.href ?? "");
 	const href = token.href ?? "";
@@ -52,36 +53,35 @@ function stylePrefixOf(markdown: MarkdownInternals, styleContext?: InlineStyleCo
 /** Re-paint markdown links so mdLink is the innermost (winning) foreground. */
 export function installMarkdownLinkColor(): () => void {
 	patches[patchSlot]?.();
-	const proto = Markdown.prototype as unknown as MarkdownInternals;
-	const original = proto.renderInlineTokens;
-
-	function installed(this: MarkdownInternals, tokens: unknown[] | undefined, styleContext?: InlineStyleContext): string {
-		if (!tokens?.some((token) => (token as LinkToken)?.type === "link")) {
-			return original.call(this, tokens, styleContext);
-		}
-		let out = "";
-		let run: unknown[] = [];
-		const flush = (): void => {
-			if (run.length === 0) return;
-			out += original.call(this, run, styleContext);
-			run = [];
-		};
-		for (const token of tokens) {
-			if ((token as LinkToken)?.type !== "link") {
-				run.push(token);
-				continue;
+	const unwrap = wrapMethod<MarkdownInternals, Parameters<MarkdownInternals["renderInlineTokens"]>, string>(
+		Markdown.prototype,
+		"renderInlineTokens",
+		function (next, tokens, styleContext) {
+			if (!tokens?.some((token) => (token as LinkToken)?.type === "link")) {
+				return next(tokens, styleContext);
+			}
+			let out = "";
+			let run: unknown[] = [];
+			const flush = (): void => {
+				if (run.length === 0) return;
+				out += next(run, styleContext);
+				run = [];
+			};
+			for (const token of tokens) {
+				if ((token as LinkToken)?.type !== "link") {
+					run.push(token);
+					continue;
+				}
+				flush();
+				out += paintLink(this, next, token as LinkToken) + stylePrefixOf(this, styleContext);
 			}
 			flush();
-			out += paintLink(this, original, token as LinkToken) + stylePrefixOf(this, styleContext);
-		}
-		flush();
-		return out;
-	}
-
-	proto.renderInlineTokens = installed;
+			return out;
+		},
+	);
 
 	const dispose = () => {
-		if (proto.renderInlineTokens === installed) proto.renderInlineTokens = original;
+		unwrap();
 		if (patches[patchSlot] === dispose) delete patches[patchSlot];
 	};
 	patches[patchSlot] = dispose;

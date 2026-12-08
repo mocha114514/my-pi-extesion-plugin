@@ -13,12 +13,14 @@ import {
 export interface StderrToastOptions {
 	tui: TUI;
 	onOpenModal: () => void;
+	onDispose?: () => void;
 	durationSec?: number;
 }
 
 export class StderrToastComponent implements Component {
 	private readonly tui: TUI;
 	private readonly onOpenModal: () => void;
+	private readonly onDispose?: () => void;
 	private readonly initialDurationSec: number;
 	private remainingSec: number;
 	private newCount: number;
@@ -31,6 +33,7 @@ export class StderrToastComponent implements Component {
 	constructor(options: StderrToastOptions) {
 		this.tui = options.tui;
 		this.onOpenModal = options.onOpenModal;
+		this.onDispose = options.onDispose;
 		this.initialDurationSec = options.durationSec ?? 10;
 		this.remainingSec = this.initialDurationSec;
 		this.newCount = 0;
@@ -122,6 +125,7 @@ export class StderrToastComponent implements Component {
 			clearInterval(this.timer);
 			this.timer = undefined;
 		}
+		this.onDispose?.();
 		this.handle?.hide();
 		this.handle = undefined;
 		this.tui.requestRender();
@@ -141,25 +145,22 @@ export function showStderrToast(tui: TUI, onOpenModal: () => void, addedCount: n
 
 	const toast = new StderrToastComponent({
 		tui,
-		onOpenModal: () => {
-			activeToast = undefined;
-			onOpenModal();
+		onOpenModal,
+		onDispose: () => {
+			if (activeToast === toast) activeToast = undefined;
 		},
 		durationSec: 10,
 	});
-	toast.bump(addedCount);
-
 	const handle = tui.showOverlay(toast, {
 		anchor: "top-right",
 		margin: 1,
+		nonCapturing: true,
 	});
 	toast.setHandle(handle);
 	activeToast = toast;
+	toast.bump(addedCount);
 }
 
 export function dismissStderrToast(): void {
-	if (activeToast) {
-		activeToast.dispose();
-		activeToast = undefined;
-	}
+	activeToast?.dispose();
 }

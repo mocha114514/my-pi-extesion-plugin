@@ -7,14 +7,20 @@ import {
 	type ExtensionContext,
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
-import { isObject, parseDays } from "./data.ts";
+import { parseDays } from "./data.ts";
 import { UsageLedger } from "./ledger.ts";
 import { PriceSync } from "./price-sync.ts";
 import { loadPrices, refreshPrices, savePrices } from "./pricing.ts";
 import { currentOwner } from "./process/index.ts";
 import { Recorder } from "./recorder.ts";
+import { makeUsageRow, sessionUsageSample, SessionUsageHistory } from "./session-usage.ts";
 import type { UsageRow } from "./types.ts";
 import { UsageJob, UsageUI } from "./ui.ts";
+
+const EPHEMERAL_USAGE = Symbol.for("mpep.usage.ephemeral-samples");
+const runtime = globalThis as unknown as Record<symbol, WeakMap<ExtensionContext["sessionManager"], Set<string>> | undefined>;
+// Reload replaces the recorder but keeps the same in-memory session manager.
+const recordedByManager = runtime[EPHEMERAL_USAGE] ??= new WeakMap();
 
 export default function usageExtension(pi: ExtensionAPI): void {
 	if (!isPluginEnabled("usage")) return;
@@ -47,6 +53,9 @@ export default function usageExtension(pi: ExtensionAPI): void {
 	let job: UsageJob | undefined;
 	let stopped = false;
 	const summaries = new Set<string>();
+	const history = new SessionUsageHistory();
+	let sampling: ReturnType<typeof setInterval> | undefined;
+	let sampledWrites = Promise.resolve();
 
 	const start = (ctx: ExtensionContext) => {
 		activeContext = ctx;
@@ -62,68 +71,67 @@ export default function usageExtension(pi: ExtensionAPI): void {
 		return starting;
 	};
 
-	const record = async (
-		usage: unknown,
-		kind: string,
-		provider: string,
-		model: string,
-		timestamp: number,
-		ctx: ExtensionContext,
-	) => {
-		if (stopped || !isObject(usage)) return;
+	const record = async (row: UsageRow | undefined, ctx: ExtensionContext) => {
+		if (stopped || !row) return;
 		try {
 			await start(ctx);
-			const numeric = (value: unknown) =>
-				typeof value === "number" && Number.isFinite(value) && value >= 0
-					? value
-					: 0;
-			const row: UsageRow = {
-				type: "usage",
-				timestamp: Number.isFinite(timestamp) ? timestamp : Date.now(),
-				kind,
-				provider,
-				model,
-				calls: 1,
-				input: numeric(usage.input),
-				output: numeric(usage.output),
-				cacheRead: numeric(usage.cacheRead),
-				cacheWrite: numeric(usage.cacheWrite),
-				cost: numeric(isObject(usage.cost) ? usage.cost.total : 0),
-			};
 			await recorder?.append(row);
 		} catch (error) {
 			ctx.ui.notify(t("usage.recordFailed", { error: String(error) }), "error");
 		}
 	};
 
+	const sampleEphemeral = (ctx: ExtensionContext) => {
+		// entry_appended belongs to AgentSession subscribers, not pi.on(). Pi's
+		// JSONL already records file-backed usage; sample only sessions with no file.
+		const manager = ctx.sessionManager;
+		if (stopped || manager.getSessionFile()) return;
+		let recordedEphemeral = recordedByManager.get(manager);
+		if (!recordedEphemeral) {
+			recordedEphemeral = new Set();
+			recordedByManager.set(manager, recordedEphemeral);
+		}
+		const rows: UsageRow[] = [];
+		for (const entry of manager.getEntries()) {
+			const sample = sessionUsageSample(entry);
+			if (!sample || recordedEphemeral.has(sample.key)) continue;
+			recordedEphemeral.add(sample.key);
+			rows.push(sample.row);
+		}
+		if (rows.length) {
+			const writes = rows.map((row) => record(row, ctx));
+			sampledWrites = Promise.all([sampledWrites, ...writes]).then(() => {});
+		}
+	};
+
 	pi.on("session_start", async (_event, ctx) => {
 		try {
 			await start(ctx);
+			clearInterval(sampling);
+			sampleEphemeral(ctx);
+			if (!ctx.sessionManager.getSessionFile()) {
+				sampling = setInterval(() => sampleEphemeral(ctx), 1000);
+				sampling.unref();
+			}
 		} catch (error) {
 			ctx.ui.notify(t("usage.initFailed", { error: String(error) }), "error");
 		}
 	});
 
+	pi.on("agent_settled", (_event, ctx) => sampleEphemeral(ctx));
+
 	pi.on("message_end", async (event, ctx) => {
 		const message = event.message;
 		if (message.role === "assistant") {
-			await record(
+			await record(makeUsageRow(
 				message.usage,
 				"assistant",
 				message.provider,
 				message.responseModel ?? message.model,
 				message.timestamp,
-				ctx,
-			);
+			), ctx);
 		} else if (message.role === "toolResult" && message.usage) {
-			await record(
-				message.usage,
-				"tool",
-				"Tools",
-				"summaries",
-				message.timestamp,
-				ctx,
-			);
+			await record(makeUsageRow(message.usage, "tool", "Tools", "summaries", message.timestamp), ctx);
 		}
 	});
 
@@ -131,34 +139,23 @@ export default function usageExtension(pi: ExtensionAPI): void {
 		const entry = event.compactionEntry;
 		if (!entry.usage || summaries.has(entry.id)) return;
 		summaries.add(entry.id);
-		await record(
-			entry.usage,
-			"compaction",
-			"Tools",
-			"summaries",
-			Date.parse(entry.timestamp),
-			ctx,
-		);
+		await record(makeUsageRow(entry.usage, "compaction", "Tools", "summaries", Date.parse(entry.timestamp)), ctx);
 	});
 
 	pi.on("session_tree", async (event, ctx) => {
 		const entry = event.summaryEntry;
 		if (!entry?.usage || summaries.has(entry.id)) return;
 		summaries.add(entry.id);
-		await record(
-			entry.usage,
-			"branch",
-			"Tools",
-			"summaries",
-			Date.parse(entry.timestamp),
-			ctx,
-		);
+		await record(makeUsageRow(entry.usage, "branch", "Tools", "summaries", Date.parse(entry.timestamp)), ctx);
 	});
 
-	pi.on("session_shutdown", async () => {
+	pi.on("session_shutdown", async (_event, ctx) => {
+		clearInterval(sampling);
+		sampleEphemeral(ctx);
 		stopped = true;
 		ui.dispose();
 		await starting?.catch(() => {});
+		await sampledWrites;
 		await ui.settled();
 		await sync.close();
 		await job?.promise;
@@ -183,7 +180,12 @@ export default function usageExtension(pi: ExtensionAPI): void {
 				if (!job || job.complete) {
 					job = new UsageJob(
 						new UsageLedger(root),
-						start(ctx).then(() => recorder?.flush()),
+						start(ctx).then(async () => {
+							sampleEphemeral(ctx);
+							await sampledWrites;
+							await recorder?.flush();
+						}),
+						(timeZone) => history.collect(ctx.sessionManager, timeZone),
 					);
 					ui.watch(job, ctx);
 				}

@@ -164,6 +164,20 @@ test("Pi 1.8: the embedded preflight entry resolves through Pi's loader with clo
 	assert.equal(payload.resolved?.extensions.length, 1, JSON.stringify(payload));
 });
 
+test("Pi 1.8: a planned builtin is loaded despite disabled extension discovery", { timeout: 25_000 }, async (t) => {
+	const { cwd, agentDir, instanceDir } = sandbox(t);
+	const plan = await resolveSpawnExtensions(["builtin:llama.cpp", "builtin:mcp"], {
+		cwd, instanceDir, guard, projectTrusted: false,
+	});
+	assert.deepEqual(plan.paths.slice(0, -1), ["builtin:llama.cpp", "builtin:mcp"]);
+	const rpc = launchRpc(t, cwd, agentDir, ["--no-mcp", ...plan.paths.flatMap(source => ["--extension", source])], {
+		MPEP_DELETE_GUARD_CHILD: plan.finalGuard,
+	});
+	const { commands } = await rpc({ type: "get_commands" });
+	assert.ok(commands.some(command => command.name === "llama" && command.sourceInfo.path === "builtin:llama.cpp"));
+	assert.ok(!commands.some(command => command.name === "mcp"));
+});
+
 test("Pi 1.8: mixed package reloads original resources and guard remains the final tool hook", { timeout: 40_000 }, async (t) => {
 	const { temp, cwd, agentDir, instanceDir, mkdir } = sandbox(t);
 	const pkg = mkdir("mixed");

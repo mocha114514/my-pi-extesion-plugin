@@ -3,7 +3,6 @@ import { getCapabilities } from "@earendil-works/pi-tui";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { patchSelectionCopy } from "./copy.ts";
 import { installEditorPathChips } from "./editor.ts";
-import { enablePathLinkHyperlinks } from "./hyperlinks.ts";
 import { installPathLinkInteraction } from "./interaction.ts";
 import { installMarkdownLinkColor } from "./link-color.ts";
 import { transformPathMarkdown } from "./paths.ts";
@@ -17,7 +16,6 @@ export default function pathLinks(pi: ExtensionAPI): void {
 	if (!isPluginEnabled(PLUGIN_ID)) return;
 
 	installations[SLOT]?.();
-	enablePathLinkHyperlinks();
 	let theme: () => Pick<Theme, "fg"> = () => ({ fg: (_key, text) => text });
 	const disposeCopy = patchSelectionCopy();
 	const disposeEditor = installEditorPathChips(() => theme());
@@ -43,7 +41,6 @@ export default function pathLinks(pi: ExtensionAPI): void {
 	pi.on("session_start", (_event, ctx) => {
 		interaction?.dispose();
 		interaction = undefined;
-		enablePathLinkHyperlinks();
 		if (!ctx.hasUI || ctx.mode !== "tui") return;
 		theme = () => ctx.ui.theme;
 		interaction = installPathLinkInteraction({ theme: () => ctx.ui.theme });
