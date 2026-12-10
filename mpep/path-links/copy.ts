@@ -13,6 +13,8 @@ const patches = globalThis as unknown as Record<symbol, (() => void) | undefined
 export function patchSelectionCopy(): () => void {
 	patches[patchSlot]?.();
 	const release = installSelectionCopy();
+	// The selection plan preserves OSC 8 even when it rejoins soft-wrapped rows.
+	// Read the targets here before stripping the remaining terminal sequences.
 	setCopiedTextExpander((value) => expandPathLinks(value, stripTerminalSequences));
 	const dispose = () => {
 		setCopiedTextExpander(null);

@@ -5,45 +5,45 @@ import { isPluginEnabled } from "./manager/preferences.ts";
 
 export default function (pi: ExtensionAPI) {
 	if (!isPluginEnabled("tps")) return;
-	let agentStartMs: number | null = null;
+
+	const emptyTotals = () => ({ elapsedMs: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 });
+	let pending: ReturnType<typeof emptyTotals> | undefined;
 
 	pi.on("agent_start", () => {
-		agentStartMs = Date.now();
+		// Automatic retries start another agent loop before the run settles.
+		pending ??= emptyTotals();
 	});
 
-	pi.on("agent_end", (event, ctx) => {
-		if (!ctx.hasUI) return;
-		if (agentStartMs === null) return;
+	pi.on("message_end", ({ message }) => {
+		if (!pending || message.role !== "assistant") return;
+		const { durationMs, usage } = message;
+		if (durationMs === undefined || !Number.isFinite(durationMs) || durationMs <= 0) return;
 
-		const elapsedMs = Date.now() - agentStartMs;
-		agentStartMs = null;
-		if (elapsedMs <= 0) return;
+		// Count only responses with a measured duration. Output already includes
+		// any reasoning and image-output tokens reported by the provider.
+		pending.elapsedMs += durationMs;
+		pending.input += usage.input;
+		pending.output += usage.output;
+		pending.cacheRead += usage.cacheRead;
+		pending.cacheWrite += usage.cacheWrite;
+		pending.totalTokens += usage.totalTokens;
+	});
 
-		let input = 0;
-		let output = 0;
-		let cacheRead = 0;
-		let cacheWrite = 0;
-		let totalTokens = 0;
+	pi.on("agent_settled", (_event, ctx) => {
+		const totals = pending;
+		pending = undefined;
+		if (!ctx.hasUI || !totals || totals.elapsedMs <= 0 || totals.output <= 0) return;
 
-		for (const message of event.messages) {
-			if (message.role !== "assistant") continue;
-			input += message.usage.input || 0;
-			output += message.usage.output || 0;
-			cacheRead += message.usage.cacheRead || 0;
-			cacheWrite += message.usage.cacheWrite || 0;
-			totalTokens += message.usage.totalTokens || 0;
-		}
-
-		if (output <= 0) return;
-
-		const elapsedSeconds = elapsedMs / 1000;
-		const tokensPerSecond = output / elapsedSeconds;
-		const message = t("tps.report", {
-			tps: tokensPerSecond.toFixed(1), output: output.toLocaleString(getLocale()),
-			input: input.toLocaleString(getLocale()), cacheRead: cacheRead.toLocaleString(getLocale()),
-			cacheWrite: cacheWrite.toLocaleString(getLocale()), total: totalTokens.toLocaleString(getLocale()),
-			elapsed: formatCompactDuration(elapsedSeconds),
-		});
-		ctx.ui.notify(message, "info");
+		const seconds = totals.elapsedMs / 1000;
+		const locale = getLocale();
+		ctx.ui.notify(t("tps.report", {
+			tps: (totals.output / seconds).toFixed(1),
+			output: totals.output.toLocaleString(locale),
+			input: totals.input.toLocaleString(locale),
+			cacheRead: totals.cacheRead.toLocaleString(locale),
+			cacheWrite: totals.cacheWrite.toLocaleString(locale),
+			total: totals.totalTokens.toLocaleString(locale),
+			elapsed: seconds < 1 ? `${totals.elapsedMs}ms` : formatCompactDuration(seconds),
+		}), "info");
 	});
 }

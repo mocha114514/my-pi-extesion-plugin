@@ -35,7 +35,6 @@ export default function (pi: ExtensionAPI) {
 	function dispose() {
 		if (context) {
 			stopCooking(context);
-			widget?.dispose();
 			context.ui.setWidget(WIDGET_KEY, undefined);
 		}
 		widget = undefined;

@@ -3,6 +3,7 @@ import { mkdir, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { cleanup, sweep } from "./cleanup.ts";
 import { combine, difference, newLedger } from "./data.ts";
+import { withLedgerLock } from "./ledger-lock.ts";
 import { probeOwner } from "./process/index.ts";
 import { InvalidSource, readSnapshot, sourceExists } from "./recorder.ts";
 import {
@@ -275,7 +276,14 @@ export class UsageLedger {
 	}
 
 	async run(notify: (state: Progress) => void = () => {}): Promise<Ledger> {
+		// The same writer must own recovery, journal allocation, and source deletion.
+		return withLedgerLock(this.root, () => this.runLocked(notify));
+	}
+
+	private async runLocked(notify: (state: Progress) => void): Promise<Ledger> {
 		this.notify = notify;
+		this.journalCache.clear();
+		this.progress = { phase: "recover", scanned: 0, removed: 0, swept: false, warnings: [] };
 		this.update("recover");
 		await this.initialize();
 		this.update("scan");

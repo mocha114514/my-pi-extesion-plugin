@@ -101,10 +101,11 @@ export function markerRows(
 
 export function sameAnchors(left: readonly TurnAnchor[], right: readonly TurnAnchor[]): boolean {
 	return (
-		left.length === right.length &&
-		left.every((item, index) => {
-			const other = right[index];
-			return item.key === other.key && item.row === other.row && item.text === other.text;
-		})
+		left === right ||
+		(left.length === right.length &&
+			left.every((item, index) => {
+				const other = right[index];
+				return item.key === other.key && item.row === other.row && item.text === other.text;
+			}))
 	);
 }

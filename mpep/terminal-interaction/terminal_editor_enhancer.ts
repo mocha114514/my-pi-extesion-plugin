@@ -1,7 +1,54 @@
-import { t } from "../shared/i18n/index.ts";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { getLocale, t } from "../shared/i18n/index.ts";
 import { type EditorVisualLineMap, getEditorVisualLineMaps } from "../shared/editor-visual-map.ts";
 import { CustomEditor, copyToClipboard, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { matchesKey, type TuiAltScreen, type TuiMouseEvent, type TuiMouseEventResult, visibleWidth } from "@earendil-works/pi-tui";
+import { isKeyRelease, matchesKey, type TuiAltScreen, type TuiMouseEvent, type TuiMouseEventResult, visibleWidth } from "@earendil-works/pi-tui";
+
+const PASTE_START = "\x1b[200~";
+const PASTE_MARKER = /^\[paste #\d+(?: (?:\+\d+ lines|\d+ chars))?\]$/;
+const BAR_CURSOR = "\x1b[5 q";
+const DEFAULT_CURSOR = "\x1b[0 q";
+
+type SelectionPoint = { row: number; col: number; boundary?: boolean; scrollView?: object };
+type NativeSelection = { start: SelectionPoint; end: SelectionPoint };
+
+// Pi 1.9 exposes resetting and copying, but not selection coordinates or pre-insertion hooks.
+interface NativeSelectionReader {
+	getSelectionBounds?(): NativeSelection | undefined;
+	getActiveSelectionText?(): string | undefined;
+}
+
+interface EditorInsertionInternals {
+	state: { lines: string[] };
+	isInPaste: boolean;
+	insertCharacter(text: string, skipUndoCoalescing?: boolean): void;
+	insertTextAtCursorInternal(text: string): void;
+	segment(text: string, mode: "grapheme"): Iterable<Intl.SegmentData>;
+	lastAction: string | null;
+}
+
+interface EditorServices {
+	copyText?: typeof copyToClipboard;
+	notifyError?: (message: string) => void;
+}
+
+interface SelectionSnapshot {
+	version: number;
+	buffer: string;
+	expandedBuffer: string;
+	internal: InternalSelection | null;
+	native: NativeSelection | undefined;
+	nativeText: string | undefined;
+	range: EditorRange | null;
+}
+
+interface ClipboardRequest {
+	editor: StylizedDesignEditor;
+	id: symbol;
+	selection: SelectionSnapshot;
+}
+
+const clipboardContext = new AsyncLocalStorage<ClipboardRequest>();
 
 interface EditorRange {
 	startLine: number;
@@ -14,7 +61,7 @@ interface EditorRange {
 /**
  * Editor-internal selection (logical buffer coordinates), currently only produced by Ctrl+A.
  *
- * Why not reuse the terminal-native drag selection: the TuiAltScreen selection API is private and,
+ * Why not reuse the terminal-native drag selection: its coordinate API is private and,
  * more importantly, it operates on rendered screen rows. Editor lines scrolled out of the input
  * box's visible window are not part of the rendered document at all, so a native "select all"
  * could never cover them. An internal selection covers the whole buffer and flows through the
@@ -30,22 +77,77 @@ interface InternalSelection {
 export class StylizedDesignEditor extends CustomEditor {
 	private readonly editorKeybindings: ConstructorParameters<typeof CustomEditor>[2];
 	private readonly normalBorderColor: CustomEditor["borderColor"];
+	private readonly services: EditorServices;
 	private ctrlCPending: { timer: NodeJS.Timeout } | null = null;
 	private internalSelection: InternalSelection | null = null;
+	private latestClipboardRequest: symbol | undefined;
+	private version = 0;
+	private disposed = false;
+
+	private get insertionInternals(): EditorInsertionInternals {
+		return this as unknown as EditorInsertionInternals;
+	}
+
+	private get selectionTui() {
+		return this.tui as typeof this.tui & NativeSelectionReader & Partial<Pick<TuiAltScreen,
+			"flash" | "hasActiveSelection" | "copyActiveSelectionToClipboard" | "resetTextSelection"
+		>>;
+	}
 
 	constructor(
 		tui: ConstructorParameters<typeof CustomEditor>[0],
 		theme: ConstructorParameters<typeof CustomEditor>[1],
 		keybindings: ConstructorParameters<typeof CustomEditor>[2],
 		options?: ConstructorParameters<typeof CustomEditor>[3],
+		services: EditorServices = {},
 	) {
 		super(tui, theme, keybindings, options);
+		this.services = services;
 		this.editorKeybindings = keybindings;
 		this.normalBorderColor = theme.borderColor;
-		// Enable the terminal hardware cursor display
-		tui.setShowHardwareCursor(true);
-		// Send the DECSCUSR control sequence: \x1b[5 q for a blinking bar cursor
-		tui.terminal.write("\x1b[5 q");
+
+		const editor = this.insertionInternals;
+		const insertCharacter = editor.insertCharacter.bind(this);
+		const insertText = editor.insertTextAtCursorInternal.bind(this);
+		// Commit replacement only if Pi really inserts. Remapped commands, autocomplete and
+		// Kitty/modifyOtherKeys decoding retain Pi's precedence and behavior.
+		editor.insertCharacter = (text, skipUndoCoalescing) => {
+			const range = this.getActiveEditorRange();
+			if (range) this.deleteSelectionRange(range, { notify: false });
+			insertCharacter(text, range ? true : skipUndoCoalescing);
+		};
+		editor.insertTextAtCursorInternal = (text) => {
+			if (text && (editor.isInPaste || clipboardContext.getStore()?.editor === this)) {
+				const range = this.getActiveEditorRange();
+				// Pi already captured the undo state for bracketed or programmatic paste.
+				if (range) this.deleteSelectionRange(range, { snapshot: false, notify: false });
+			}
+			insertText(text);
+		};
+	}
+
+	override setText(text: string): void {
+		this.version++;
+		super.setText(text);
+	}
+
+	override insertTextAtCursor(text: string): void {
+		if (!text || this.disposed) return;
+		const request = clipboardContext.getStore();
+		if (request) {
+			if (request.editor !== this || request.id !== this.latestClipboardRequest ||
+				!this.isCurrentSelection(request.selection)) return;
+			this.latestClipboardRequest = undefined;
+		}
+		this.version++;
+		super.insertTextAtCursor(text);
+	}
+
+	dispose(): void {
+		this.disposed = true;
+		if (this.ctrlCPending) clearTimeout(this.ctrlCPending.timer);
+		this.ctrlCPending = null;
+		this.latestClipboardRequest = undefined;
 	}
 
 	/**
@@ -53,16 +155,12 @@ export class StylizedDesignEditor extends CustomEditor {
 	 * Computes precisely via the TUI layout tree and coordinate mapping first, with string matching as a fallback.
 	 */
 	private getEditorSelectionRange(): EditorRange | null {
-		const tui = (this as any).tui;
-		if (!tui || typeof tui.hasActiveSelection !== "function" || !tui.hasActiveSelection()) {
-			return null;
-		}
-
-		const selectedText: string | undefined =
-			typeof tui.getActiveSelectionText === "function" ? tui.getActiveSelectionText() : undefined;
+		const tui = this.selectionTui;
+		const selectedText = tui.getActiveSelectionText?.();
 		if (!selectedText) return null;
 
-		const selection = typeof tui.getSelectionBounds === "function" ? tui.getSelectionBounds() : undefined;
+		const selection = tui.getSelectionBounds?.();
+		const layout = (this.tui as any).currentLayout;
 		// If the selection is inside a ScrollView (e.g. the chat history area), it can never be the input box's selection
 		if (selection?.start?.scrollView !== undefined) {
 			return null;
@@ -70,8 +168,8 @@ export class StylizedDesignEditor extends CustomEditor {
 
 		// Precise layout coordinate matching:
 		// Find the input box, or a container Box that includes it, in the layout tree
-		if (selection && tui.currentLayout) {
-			const box = this.findComponentBox(tui.currentLayout.root, this);
+		if (selection && layout) {
+			const box = this.findComponentBox(layout.root, this);
 			if (box?.rect) {
 				const topRow = box.rect.y;
 				const bottomRow = box.rect.y + box.rect.height - 1;
@@ -116,15 +214,18 @@ export class StylizedDesignEditor extends CustomEditor {
 					}
 				}
 			}
+			// A known viewport selection outside the editor must never match a coincidentally
+			// identical fragment in the buffer.
+			return null;
 		}
 
-		// Fallback: find the matching fragment in the current text (trimming possibly redundant leading/trailing whitespace)
+		// Without a layout, only accept an unambiguous fragment of the editor text.
 		const fullText = this.getText();
 		const targetMatch = selectedText.trim() || selectedText;
 		if (fullText.includes(targetMatch)) {
 			const lines: string[] = (this as any).state?.lines ?? [];
 			const idx = fullText.indexOf(targetMatch);
-			if (idx !== -1) {
+			if (idx !== -1 && fullText.lastIndexOf(targetMatch) === idx) {
 				let charCount = 0;
 				let startLine = 0;
 				let startCol = 0;
@@ -268,8 +369,13 @@ export class StylizedDesignEditor extends CustomEditor {
 	/**
 	 * Atomically excise the selected text, move the cursor exactly to the selection start, and clear the terminal's highlighted selection
 	 */
-	private deleteSelectionRange(range: EditorRange): void {
-		if (typeof (this as any).pushUndoSnapshot === "function") {
+	private deleteSelectionRange(
+		range: EditorRange,
+		{ snapshot = true, notify = true }: { snapshot?: boolean; notify?: boolean } = {},
+	): void {
+		range = this.expandMarkerBounds(range);
+		this.version++;
+		if (snapshot && typeof (this as any).pushUndoSnapshot === "function") {
 			(this as any).pushUndoSnapshot();
 		}
 
@@ -292,11 +398,9 @@ export class StylizedDesignEditor extends CustomEditor {
 			(this as any).state.cursorCol = range.startCol;
 		}
 
-		if (this.onChange) {
-			this.onChange(this.getText());
-		}
-
+		this.insertionInternals.lastAction = null;
 		this.clearActiveSelection();
+		if (notify) this.onChange?.(this.getText());
 	}
 
 	/**
@@ -306,11 +410,8 @@ export class StylizedDesignEditor extends CustomEditor {
 	 */
 	private clearActiveSelection(): void {
 		this.internalSelection = null;
-		const tui = this.tui as typeof this.tui & { clearTextSelection?: () => void };
-		if (tui && typeof tui.clearTextSelection === "function") {
-			tui.clearTextSelection();
-		}
-		tui?.requestRender?.();
+		this.selectionTui.resetTextSelection?.();
+		this.tui.requestRender();
 	}
 
 	/**
@@ -333,6 +434,7 @@ export class StylizedDesignEditor extends CustomEditor {
 		const lastCol = (lines[lastLine] ?? "").length;
 		// Empty buffer: nothing to select
 		if (lastLine === 0 && lastCol === 0) return;
+		this.clearActiveSelection();
 		this.internalSelection = { anchorLine: 0, anchorCol: 0, focusLine: lastLine, focusCol: lastCol };
 		(this as any).state.cursorLine = lastLine;
 		if (typeof (this as any).setCursorCol === "function") {
@@ -398,9 +500,130 @@ export class StylizedDesignEditor extends CustomEditor {
 		};
 	}
 
+	private getActiveEditorRange(): EditorRange | null {
+		return this.getInternalSelectionRange() ?? this.getEditorSelectionRange();
+	}
+
+	private expandMarkerBounds(range: EditorRange): EditorRange {
+		const lines = this.insertionInternals.state.lines;
+		const snap = (line: number, col: number, end: boolean): number => {
+			const text = lines[line] ?? "";
+			if (!text.includes("[paste #")) return col;
+			for (const { segment, index } of this.insertionInternals.segment(text, "grapheme")) {
+				const after = index + segment.length;
+				if (index < col && col < after && PASTE_MARKER.test(segment)) return end ? after : index;
+				if (index >= col) break;
+			}
+			return col;
+		};
+		return {
+			...range,
+			startCol: snap(range.startLine, range.startCol, false),
+			endCol: snap(range.endLine, range.endCol, true),
+		};
+	}
+
+	private getExpandedSelectionText(range: EditorRange): string {
+		const { startLine, startCol, endLine, endCol } = this.expandMarkerBounds(range);
+		const state = this.insertionInternals.state;
+		const original = state.lines;
+		const selected = original.slice(startLine, endLine + 1);
+		selected[selected.length - 1] = selected[selected.length - 1].slice(0, endCol);
+		selected[0] = selected[0].slice(startCol);
+		// Pi's public expansion reads the whole buffer. Give it only the selected slice
+		// synchronously, without setText(), which would discard the stored paste payloads.
+		try {
+			state.lines = selected;
+			return this.getExpandedText();
+		} finally {
+			state.lines = original;
+		}
+	}
+
+	private snapshotSelection(range: EditorRange | null): SelectionSnapshot {
+		return {
+			version: this.version,
+			buffer: this.getText(),
+			expandedBuffer: this.getExpandedText(),
+			internal: this.internalSelection,
+			native: this.selectionTui.getSelectionBounds?.(),
+			nativeText: this.selectionTui.getActiveSelectionText?.(),
+			range,
+		};
+	}
+
+	private isCurrentSelection(snapshot: SelectionSnapshot): boolean {
+		if (this.disposed || snapshot.version !== this.version || snapshot.buffer !== this.getText() ||
+			snapshot.expandedBuffer !== this.getExpandedText() || snapshot.internal !== this.internalSelection) return false;
+		const native = this.selectionTui.getSelectionBounds?.();
+		if (native?.start !== snapshot.native?.start || native?.end !== snapshot.native?.end ||
+			this.selectionTui.getActiveSelectionText?.() !== snapshot.nativeText) return false;
+		const before = snapshot.range;
+		const now = this.getActiveEditorRange();
+		if (!before || !now) return before === now;
+		return before.startLine === now.startLine && before.startCol === now.startCol &&
+			before.endLine === now.endLine && before.endCol === now.endCol && before.selectedText === now.selectedText;
+	}
+
+	private showClipboardError(action: "copy" | "cut", error?: unknown): void {
+		if (this.disposed) return;
+		const zh = getLocale() === "zh-CN";
+		const label = action === "cut" ? (zh ? "剪切失败" : "Cut failed") : (zh ? "复制失败" : "Copy failed");
+		const detail = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+		const message = detail ? `${label}: ${detail}` : label;
+		if (this.selectionTui.flash) this.selectionTui.flash(message, 3500);
+		else this.services.notifyError?.(message);
+	}
+
+	private async copySelection(selection: EditorRange | null, cut = false): Promise<void> {
+		const tui = this.selectionTui;
+		const snapshot = this.snapshotSelection(selection);
+		try {
+			if (selection) {
+				await (this.services.copyText ?? copyToClipboard)(this.getExpandedSelectionText(selection));
+			} else if (!tui.copyActiveSelectionToClipboard) {
+				this.showClipboardError("copy");
+				return;
+			} else if (!(await tui.copyActiveSelectionToClipboard())) {
+				// Pi's native copy already reports its error and returns false.
+				return;
+			}
+		} catch (error) {
+			this.showClipboardError(cut ? "cut" : "copy", error);
+			return;
+		}
+
+		if (this.disposed) return;
+		if (!this.isCurrentSelection(snapshot)) {
+			if (cut) {
+				const message = getLocale() === "zh-CN"
+					? "已复制；输入或选区已变化，未剪切"
+					: "Copied, but not cut: the input or selection changed";
+				if (tui.flash) tui.flash(message, 3500);
+				else this.services.notifyError?.(message);
+			} else if (selection) tui.flash?.(t("editor.copied"));
+			return;
+		}
+		if (cut && selection) this.deleteSelectionRange(selection);
+		else this.clearActiveSelection();
+		// Native transcript copy already flashes its own result.
+		if (selection) tui.flash?.(cut ? t("editor.cut") : t("editor.copied"));
+	}
+
 	override handleInput(data: string): void {
-		const tui = this.tui as typeof this.tui &
-			Partial<Pick<TuiAltScreen, "flash" | "hasActiveSelection" | "copyActiveSelectionToClipboard">>;
+		if (this.disposed) return;
+		if (this.insertionInternals.isInPaste || data.includes(PASTE_START)) {
+			if (this.ctrlCPending) {
+				clearTimeout(this.ctrlCPending.timer);
+				this.ctrlCPending = null;
+				this.tui.requestRender();
+			}
+			this.version++;
+			// Let Pi assemble chunks, filter the payload and create any large-paste markers.
+			return super.handleInput(data);
+		}
+		if (data.startsWith("\x1b") && isKeyRelease(data)) return;
+		const tui = this.selectionTui;
 
 		// 1. If the double-confirm exit is pending
 		if (this.ctrlCPending) {
@@ -435,34 +658,22 @@ export class StylizedDesignEditor extends CustomEditor {
 		// 2. Ctrl+A -> select the entire buffer. Overrides pi's default ctrl+a binding (cursor to line
 		// start); line-start movement stays reachable via Home / Ctrl+Home.
 		if (matchesKey(data, "ctrl+a")) {
+			this.version++;
 			this.selectAllBuffer();
 			return;
 		}
 
 		// 3. Check whether a selection is active: the editor-internal selection (Ctrl+A) wins over
 		// the terminal-native drag selection, and both share the same EditorRange pipeline below.
-		const selection = this.getInternalSelectionRange() ?? this.getEditorSelectionRange();
+		const selection = this.getActiveEditorRange();
 
 		// 4. Ctrl+C handling:
 		// With a selection (inside the input box or a global chat-area selection) -> copy the selection to the clipboard, never clear the input area;
 		// Without a selection -> trigger the double-confirm exit to prevent accidental clearing
 		if (this.editorKeybindings.matches(data, "app.clear")) {
-			if (selection?.selectedText) {
-				void copyToClipboard(selection.selectedText);
-				tui?.flash?.(t("editor.copied"));
-				// Clear the selection highlight after copying, returning to the natural no-selection state
-				this.clearActiveSelection();
+			if (selection || tui.hasActiveSelection?.()) {
+				void this.copySelection(selection);
 				return;
-			}
-
-			// If the current highlighted selection belongs to the chat history/output area, copy it as well
-			if (tui && typeof tui.hasActiveSelection === "function" && tui.hasActiveSelection()) {
-				if (typeof tui.copyActiveSelectionToClipboard === "function") {
-					void tui.copyActiveSelectionToClipboard();
-					// Clear the selection highlight after copying, returning to the natural no-selection state
-					this.clearActiveSelection();
-					return;
-				}
 			}
 
 			// With no selection anywhere: start the double confirmation to protect the input text!
@@ -480,13 +691,21 @@ export class StylizedDesignEditor extends CustomEditor {
 		// 5. Ctrl+X cut handling:
 		// With a selection -> copy to the clipboard + delete the selection + show only the Cut! hint
 		// Without a selection -> keep the native message-copy behavior
-		const isCtrlX = data === "\x18" || this.editorKeybindings.matches(data, "app.message.copy");
-		if (isCtrlX && selection?.selectedText) {
-			void copyToClipboard(selection.selectedText);
-			this.deleteSelectionRange(selection);
-			tui?.flash?.(t("editor.cut"));
+		const isCtrlX = matchesKey(data, "ctrl+x") || this.editorKeybindings.matches(data, "app.message.copy");
+		if (isCtrlX && selection) {
+			void this.copySelection(selection, true);
 			return;
 		}
+
+		if (this.editorKeybindings.matches(data, "app.clipboard.pasteImage")) {
+			const request = { editor: this, id: Symbol(), selection: this.snapshotSelection(selection) };
+			this.latestClipboardRequest = request.id;
+			// Pi's callback returns void and may finish without inserting. Keep the selection
+			// in place and bind any eventual insertion to this exact async clipboard request.
+			return clipboardContext.run(request, () => super.handleInput(data));
+		}
+
+		this.version++;
 
 		// 6. Backspace / delete with a selection: excise the selection content directly, leaving the cursor at its start
 		const isBackspace =
@@ -506,22 +725,14 @@ export class StylizedDesignEditor extends CustomEditor {
 			return;
 		}
 
-		// 7. Paste / typed input over a selection: excise the selection first, move the cursor back to its start, then insert the new characters
-		const isPaste = data.includes("\x1b[200~");
-		const isPrintable = !data.startsWith("\x1b") && data.length >= 1 && data.charCodeAt(0) >= 32;
-
-		if (selection && (isPaste || isPrintable)) {
-			this.deleteSelectionRange(selection);
-		}
-
-		// 8. Escape with an internal selection: collapse the selection only, instead of letting the
+		// 7. Escape with an internal selection: collapse the selection only, instead of letting the
 		// base editor trigger an interrupt (which could cancel a running generation).
 		if (this.internalSelection && (matchesKey(data, "escape") || this.editorKeybindings.matches(data, "app.interrupt"))) {
 			this.clearActiveSelection();
 			return;
 		}
 
-		// 9. Left/Right with an internal selection: collapse the selection to its edge (Left ->
+		// 8. Left/Right with an internal selection: collapse the selection to its edge (Left ->
 		// selection start, Right -> selection end) instead of letting the base editor move one
 		// grapheme from the current cursor position, mirroring desktop editors. Keybinding-aware
 		// matching keeps user-remapped cursor keys consistent.
@@ -547,15 +758,11 @@ export class StylizedDesignEditor extends CustomEditor {
 			}
 		}
 
-		// Any key that reaches the base editor (cursor moves, history navigation, etc.) collapses
-		// the internal selection first, mirroring desktop editors. (The copy/cut/delete paths above
-		// already cleared it through clearActiveSelection / deleteSelectionRange.)
-		if (this.internalSelection) {
-			this.internalSelection = null;
-			tui?.requestRender?.();
-		}
-
-		return super.handleInput(data);
+		// Let Pi process typed input while the selection still exists. If it handled a command
+		// instead of inserting, collapse the old internal selection after dispatch.
+		const internal = this.internalSelection;
+		super.handleInput(data);
+		if (internal === this.internalSelection) this.clearInternalSelection();
 	}
 
 	/**
@@ -568,6 +775,7 @@ export class StylizedDesignEditor extends CustomEditor {
 	 * 2. Press/click collapses the editor-internal selection (Ctrl+A), like desktop editors.
 	 */
 	override handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (event.type === "press" || event.type === "click") this.version++;
 		const baseResult = super.handleMouse(event);
 		if (baseResult) {
 			// A click positions the cursor -> collapse any Ctrl+A selection
@@ -748,18 +956,47 @@ export class StylizedDesignEditor extends CustomEditor {
 }
 
 export function setupEditorEnhancements(pi: ExtensionAPI): () => void {
-	// Send the sequence restoring the default cursor style to the terminal on process exit
-	const restoreCursor = () => {
-		process.stdout.write("\x1b[0 q");
+	let releaseEditor: (() => void) | undefined;
+	let disposed = false;
+	const release = () => {
+		const cleanup = releaseEditor;
+		releaseEditor = undefined;
+		cleanup?.();
 	};
-	process.on("exit", restoreCursor);
+	const onExit = () => {
+		try {
+			release();
+		} catch {
+			// The terminal can already be unavailable on an abrupt process exit.
+		}
+	};
+	process.on("exit", onExit);
 
 	pi.on("session_start", (_event, ctx) => {
-		ctx.ui.setEditorComponent(
-			(tui, theme, kb) => new StylizedDesignEditor(tui, theme, kb, { embedWorkingStatus: true }),
-		);
+		if (disposed) return;
+		ctx.ui.setEditorComponent((tui, theme, kb) => {
+			release();
+			const editor = new StylizedDesignEditor(tui, theme, kb, { embedWorkingStatus: true }, {
+				notifyError: (message) => ctx.ui.notify(message, "error"),
+			});
+			const previousVisibility = tui.getShowHardwareCursor();
+			releaseEditor = () => {
+				editor.dispose();
+				try {
+					tui.terminal.write(DEFAULT_CURSOR);
+				} finally {
+					tui.setShowHardwareCursor(previousVisibility);
+				}
+			};
+			tui.setShowHardwareCursor(true);
+			tui.terminal.write(BAR_CURSOR);
+			return editor;
+		});
 	});
 	return () => {
-		process.off("exit", restoreCursor);
+		disposed = true;
+		process.off("exit", onExit);
+		// Pi emits session_shutdown on reload, so reset now even if the process stays alive.
+		onExit();
 	};
 }

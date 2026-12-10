@@ -1,5 +1,5 @@
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
-import { getCapabilities } from "@earendil-works/pi-tui";
+import { getCapabilities, type TUI } from "@earendil-works/pi-tui";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { patchSelectionCopy } from "./copy.ts";
 import { installEditorPathChips } from "./editor.ts";
@@ -21,16 +21,21 @@ export default function pathLinks(pi: ExtensionAPI): void {
 	const disposeEditor = installEditorPathChips(() => theme());
 	const disposeLinkColor = installMarkdownLinkColor();
 	let interaction: ReturnType<typeof installPathLinkInteraction> | undefined;
+	let renderer: TUI | undefined;
 
 	pi.registerMarkdownTransformer((markdown, context) => {
 		if (context.messageType === "assistant-thinking") return markdown;
 		if (!getCapabilities().hyperlinks) return markdown;
-		return transformPathMarkdown(markdown);
+		// The widget supplies Pi's stable reference, which follows renderer switches.
+		// Emit a private href only once an opener is attached to the current renderer.
+		const mode = renderer && interaction?.attach(renderer) ? "fullscreen" : "regular";
+		return transformPathMarkdown(markdown, mode);
 	});
 
 	const dispose = () => {
 		interaction?.dispose();
 		interaction = undefined;
+		renderer = undefined;
 		disposeEditor();
 		disposeCopy();
 		disposeLinkColor();
@@ -41,10 +46,12 @@ export default function pathLinks(pi: ExtensionAPI): void {
 	pi.on("session_start", (_event, ctx) => {
 		interaction?.dispose();
 		interaction = undefined;
+		renderer = undefined;
 		if (!ctx.hasUI || ctx.mode !== "tui") return;
 		theme = () => ctx.ui.theme;
 		interaction = installPathLinkInteraction({ theme: () => ctx.ui.theme });
 		ctx.ui.setWidget(BRIDGE, (tui) => {
+			renderer = tui;
 			interaction?.attach(tui);
 			return { render: () => [], invalidate() {} };
 		});

@@ -7,7 +7,7 @@ import { isPluginEnabled } from "../manager/preferences.ts";
 import { t } from "../shared/i18n/index.ts";
 import { stderrBuffer } from "./buffer.ts";
 import { installStderrInterceptor } from "./interceptor.ts";
-import { showStderrModal } from "./modal.ts";
+import { dismissStderrModal, showStderrModal } from "./modal.ts";
 
 const BRIDGE_WIDGET_KEY = "mpep.stderr-guard.tui-bridge";
 
@@ -15,25 +15,29 @@ export default function stderrGuard(pi: ExtensionAPI): void {
 	if (!isPluginEnabled("stderr-guard")) return;
 
 	let activeTui: TUI | undefined;
-
-	// Install the interceptor immediately upon extension load to catch early MCP/library warnings
-	const uninstall = installStderrInterceptor(() => activeTui);
+	let releaseUi: (() => void) | undefined;
 
 	pi.on("session_start", (_event, ctx) => {
+		releaseUi?.();
 		if (!ctx.hasUI || ctx.mode !== "tui") return;
 
-		// Acquire TUI reference via transient widget bridge
+		// Pi disposes widgets on UI reset. The empty widget adds no lines below the editor.
 		ctx.ui.setWidget(BRIDGE_WIDGET_KEY, (tui) => {
 			activeTui = tui;
-			return { render: () => [], invalidate() {} };
-		});
-		ctx.ui.setWidget(BRIDGE_WIDGET_KEY, undefined);
+			const uninstall = installStderrInterceptor(() => activeTui);
+			const dispose = () => {
+				if (releaseUi !== dispose) return;
+				releaseUi = undefined;
+				activeTui = undefined;
+				uninstall();
+				dismissStderrModal();
+			};
+			releaseUi = dispose;
+			return { render: () => [], invalidate() {}, dispose };
+		}, { placement: "belowEditor" });
 	});
 
-	pi.on("session_shutdown", () => {
-		activeTui = undefined;
-		uninstall();
-	});
+	pi.on("session_shutdown", () => releaseUi?.());
 
 	// Register /m-stderr command so users can review captured logs at any time
 	pi.registerCommand("m-stderr", {

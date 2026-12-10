@@ -15,16 +15,20 @@
 	}
 
 	function escapeHtml(value) {
-		return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+		return String(value)
+			.replace(/&/g, '&amp;')
+			.replace(/</g, '&lt;')
+			.replace(/>/g, '&gt;')
+			.replace(/"/g, '&quot;')
+			.replace(/'/g, '&#39;');
 	}
 
 	// ── markdown ─────────────────────────────────────────────────────────────
-	function safeUrl(href, allowDataImage) {
+	function safeUrl(href) {
+		// Normalize before checking the scheme so controls cannot disguise it.
 		var value = String(href || '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
-		if (value === '') return null;
-		var lower = value.toLowerCase();
-		if (lower.indexOf('javascript:') === 0 || lower.indexOf('vbscript:') === 0) return null;
-		if (lower.indexOf('data:') === 0 && !(allowDataImage && lower.indexOf('data:image/') === 0)) return null;
+		var scheme = value.match(/^([a-z][a-z0-9+.-]*):/i);
+		if (scheme && !/^(https?|mailto|tel|ftp)$/i.test(scheme[1])) return null;
 		return value;
 	}
 
@@ -44,16 +48,18 @@
 			},
 			renderer: {
 				link: function (token) {
-					var href = safeUrl(token.href, false);
+					var href = safeUrl(token.href);
 					if (href === null) return this.parser.parseInline(token.tokens);
 					var out = '<a href="' + escapeHtml(href) + '" target="_blank" rel="noreferrer"';
 					if (token.title) out += ' title="' + escapeHtml(token.title) + '"';
 					return out + '>' + this.parser.parseInline(token.tokens) + '</a>';
 				},
 				image: function (token) {
-					var href = safeUrl(token.href, true);
+					var href = safeUrl(token.href);
 					if (href === null) return escapeHtml(token.text || '');
-					return '<img src="' + escapeHtml(href) + '" alt="' + escapeHtml(token.text || '') + '" loading="lazy">';
+					var out = '<img src="' + escapeHtml(href) + '" alt="' + escapeHtml(token.text || '') + '" loading="lazy"';
+					if (token.title) out += ' title="' + escapeHtml(token.title) + '"';
+					return out + '>';
 				},
 				code: function (token) {
 					var code = token.text || '';

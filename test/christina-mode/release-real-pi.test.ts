@@ -5,6 +5,8 @@ import * as path from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { finishReleaseArchive } from "../../mpep/christina-mode/worker/release-guard.ts";
 import type { ChristinaConfig } from "../../mpep/christina-mode/config.ts";
 import { ChristinaRosterStore } from "../../mpep/christina-mode/roster-store.ts";
 import type { WorkerActivity } from "../../mpep/christina-mode/worker/manager-activity.ts";
@@ -126,6 +128,31 @@ function hasBuiltInMcp(): boolean {
 		return source.includes("MCP servers need attention") && source.includes("startConnection");
 	});
 }
+
+test("release accepts an unchanged Pi archive containing a losslessly loaded signed zero", t => {
+	const dir = fs.mkdtempSync(path.join(tmpdir(), "mpep-release-leaf-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const sessionFile = path.join(dir, "fixture.jsonl");
+	const timestamp = "2026-01-01T00:00:00.000Z";
+	const header = JSON.stringify({ type: "session", version: 3, id: "fixture", cwd: dir, timestamp });
+	const entry = `{"type":"custom","customType":"fixture","id":"tip","parentId":null,"timestamp":"${timestamp}","data":{"offset":-0}}`;
+	const archive = `${header}\n${entry}\n`;
+	fs.writeFileSync(sessionFile, archive);
+	const session = SessionManager.open(sessionFile, dir);
+	const [tip] = session.getEntries();
+	assert.equal(session.getLeafId(), "tip");
+	assert.deepEqual(tip.type === "custom" && tip.data, { offset: -0 });
+	let stopped = false;
+	const identity = { sessionFile, sessionId: "fixture", empty: false };
+	const stop = () => { stopped = true; };
+	fs.writeFileSync(sessionFile, archive.replace('"offset":-0', '"offset":1'));
+	assert.equal(finishReleaseArchive(session, identity, stop), "leaf", "changed payload still fails with the same leaf ID");
+	assert.equal(stopped, false);
+	fs.writeFileSync(sessionFile, archive);
+	assert.equal(finishReleaseArchive(session, identity, stop), undefined);
+	assert.equal(stopped, true);
+	assert.equal(fs.readFileSync(sessionFile, "utf8"), archive);
+});
 
 test("real Pi refuses startup nextTurn work and completes actual quit handlers on ordinary release", { skip: !hasCli }, async t => {
 	const f = fixture(t, `

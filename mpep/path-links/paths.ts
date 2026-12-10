@@ -1,24 +1,26 @@
 // Path / URL detection, markdown rewriting, and OSC 8 copy expansion.
 // Tokens are split on whitespace and backticks.
-// Complete paths use file:// so the terminal can open them; relative paths keep mpep-path:.
-// Bare URLs glued to CJK prose are repaired before marked parses the line
-// (separateAutolinkTails): Pi's GFM autolink keeps everything up to the next
-// whitespace, so the Chinese would otherwise land inside the link href.
+// Let Pi tokenize expanded URLs, including Unicode and CJK punctuation.
 
 import { homedir } from "node:os";
+import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const PATH_HREF_PREFIX = "mpep-path:";
 
 const IS_WINDOWS = process.platform === "win32";
+// Pi's OSC 8 renderer does not link destinations longer than this.
+const MAX_HREF_LENGTH = 8192;
 
-const INLINE_CODE = /(`+)((?:(?!\1).|\\.)*)\1/g;
-const INLINE_MATH = /(\$(?:\\.|[^$\\\n])+\$|\\\([\s\S]*?\\\))/g;
+const INLINE_MARKER = /`+|\$\$|\\(?:\(|\[)|\$/g;
+const PENDING_MATH = /\\[A-Za-z]+|[_^=+*/<>()[\]|±≤≥≠≈∈→⇒∞∫∑√-]/;
 const MD_LINK = /!?\[(?:[^\[\]\\]|\\.)*\]\((?:<[^>]+>|[^)\s]+)(?:\s+"[^"]*")?\)/g;
+const ANGLE_AUTOLINK = /<[A-Za-z][A-Za-z0-9+.-]*:[^<>\s]*>/g;
 const OSC8 = /\x1b\]8;[^;]*;([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
 const DATE_TOKEN = /^\d{1,4}(\/\d{1,2}){1,2}$/;
 
 export type CollapseMode = "all" | "absolute-images";
+export type PathMarkdownMode = "regular" | "fullscreen";
 
 export interface CollapsibleToken {
 	start: number;
@@ -32,23 +34,6 @@ const IMAGE_EXT = /\.(?:png|jpe?g|gif|webp|bmp|svg|ico|tif|tiff)$/i;
 export function resolveOpenTarget(path: string): string {
 	if (path.startsWith("~/") || path.startsWith("~\\")) return `${homedir()}${path.slice(1)}`;
 	return path;
-}
-
-/** file:// for complete paths so WT/Pi can open them; mpep-path: otherwise to preserve relative text. */
-export function encodePathHref(path: string): string {
-	if (isCompletePath(path)) {
-		// Forward-slash drive paths (`D:/x`) stay literal on Windows:
-		// fileURLToPath would hand back backslashes, rewriting the user's
-		// original spelling on copy and hover.
-		if (!(IS_WINDOWS && /^[A-Za-z]:\//.test(path))) {
-			try {
-				return pathToFileURL(resolveOpenTarget(path)).href;
-			} catch {
-				// Fall through to the relative-path encoding.
-			}
-		}
-	}
-	return `${PATH_HREF_PREFIX}${encodeURIComponent(path)}`;
 }
 
 export function decodePathHref(href: string | undefined): string | undefined {
@@ -121,13 +106,16 @@ function markdownDestination(href: string): string {
 	return href.includes("://") || /[\s()]/.test(href) ? `<${href}>` : href;
 }
 
-export function toMarkdownLink(path: string): string {
+export function toMarkdownLink(path: string, mode: PathMarkdownMode = "fullscreen"): string {
+	const href = encodePathHref(path, mode);
+	if (!href) return path;
 	const name = displayName(path).replace(/[\[\]]/g, "");
-	return `[${name || path}](${markdownDestination(encodePathHref(path))})`;
+	return `[${name || path}](${markdownDestination(href)})`;
 }
 
 export function toWebMarkdownLink(url: string): string {
 	const href = normalizeWebUrl(url);
+	if (href.length > MAX_HREF_LENGTH || /[<>\x00-\x1f\x7f]/.test(href)) return url;
 	const name = displayNameForUrl(href).replace(/[\[\]]/g, "");
 	return `[${name || href}](<${href}>)`;
 }
@@ -138,6 +126,13 @@ function allMatches(text: string, regex: RegExp): RegExpMatchArray[] {
 
 function overlaps(start: number, end: number, ranges: Array<{ start: number; end: number }>): boolean {
 	return ranges.some((range) => start < range.end && end > range.start);
+}
+
+function existingLinkRanges(line: string): Array<{ start: number; end: number }> {
+	return [...allMatches(line, MD_LINK), ...allMatches(line, ANGLE_AUTOLINK)].map((match) => ({
+		start: match.index ?? 0,
+		end: (match.index ?? 0) + match[0].length,
+	}));
 }
 
 function isDelimiter(char: string | undefined): boolean {
@@ -233,10 +228,10 @@ export function findCollapsibleTokens(
 	// editor text, so a leading space added only to chip a clipboard image is gone
 	// in the transcript. Other paths still need a real space or backtick on both sides.
 	const edges = allowEdges === true;
-	const blocked = allMatches(line, MD_LINK).map((match) => ({
-		start: match.index ?? 0,
-		end: (match.index ?? 0) + match[0].length,
-	}));
+	const blocked = existingLinkRanges(line);
+	for (const segment of splitInline(line)) {
+		if (segment.kind === "math") blocked.push({ start: segment.start, end: segment.start + segment.raw.length });
+	}
 	const tokens: CollapsibleToken[] = [];
 	let index = 0;
 	while (index < line.length) {
@@ -272,8 +267,8 @@ export function collapseLineVisual(
 	line: string,
 	cursor?: number,
 	mode: CollapseMode = "all",
+	tokens: readonly CollapsibleToken[] = findCollapsibleTokens(line, mode),
 ): { visual: string; toLogical: number[]; toVisual: number[] } {
-	const tokens = findCollapsibleTokens(line, mode);
 	const skip = new Set(
 		tokens
 			.filter((token) => cursor === undefined || cursor < token.start || cursor >= token.end)
@@ -312,93 +307,71 @@ export function collapseLineVisual(
 	return { visual, toLogical, toVisual };
 }
 
-function replacementFor(token: CollapsibleToken): string {
-	return token.kind === "url" ? toWebMarkdownLink(token.text) : toMarkdownLink(token.text);
+function replacementFor(token: CollapsibleToken, mode: PathMarkdownMode): string {
+	return token.kind === "url" ? toWebMarkdownLink(token.text) : toMarkdownLink(token.text, mode);
 }
 
-function splitInline(line: string): Array<{ start: number; end: number; kind: "code" | "math" | "text"; raw: string }> {
-	const segments: Array<{ start: number; end: number; kind: "code" | "math" | "text"; raw: string }> = [];
-	const spans: Array<{ start: number; end: number; kind: "code" | "math" }> = [];
+interface InlineSegment {
+	kind: "code" | "math" | "text";
+	start: number;
+	raw: string;
+}
 
-	for (const match of allMatches(line, INLINE_CODE)) {
-		spans.push({ start: match.index ?? 0, end: (match.index ?? 0) + match[0].length, kind: "code" });
-	}
-	for (const match of allMatches(line, INLINE_MATH)) {
-		const start = match.index ?? 0;
-		const end = start + match[0].length;
-		if (!spans.some((s) => (start >= s.start && start < s.end) || (end > s.start && end <= s.end))) {
-			spans.push({ start, end, kind: "math" });
-		}
-	}
-	spans.sort((a, b) => a.start - b.start);
+function isEscaped(line: string, index: number): boolean {
+	let start = index;
+	while (start > 0 && line[start - 1] === "\\") start--;
+	return (index - start) % 2 === 1;
+}
 
+function findMathClose(line: string, delimiter: string, from: number): number {
+	let index = line.indexOf(delimiter, from);
+	while (index >= 0 && isEscaped(line, index)) index = line.indexOf(delimiter, index + delimiter.length);
+	return index;
+}
+
+/** Scan in source order so neither backticks inside math nor math inside code can steal a span. */
+function splitInline(line: string): InlineSegment[] {
+	const segments: InlineSegment[] = [];
+	const markers = new RegExp(INLINE_MARKER, "g");
 	let cursor = 0;
-	for (const span of spans) {
-		if (span.start > cursor) {
-			segments.push({ start: cursor, end: span.start, kind: "text", raw: line.slice(cursor, span.start) });
+	for (let match = markers.exec(line); match; match = markers.exec(line)) {
+		const start = match.index;
+		if (isEscaped(line, start)) continue;
+		const opening = match[0];
+		const bodyStart = markers.lastIndex;
+		const code = opening.startsWith("`");
+		let end: number;
+		if (code) {
+			const closing = /`+/g;
+			closing.lastIndex = bodyStart;
+			let run = closing.exec(line);
+			while (run && run[0].length !== opening.length) run = closing.exec(line);
+			if (!run) continue;
+			end = closing.lastIndex;
+		} else {
+			const closing = opening === "\\[" ? "\\]" : opening === "\\(" ? "\\)" : opening;
+			if (opening === "$" && /^\s/.test(line.slice(bodyStart))) continue;
+			const close = findMathClose(line, closing, bodyStart);
+			const body = line.slice(bodyStart, close < 0 ? undefined : close);
+			if (!body) continue;
+			if (close < 0) {
+				// Pi also treats plausible formulas without closing delimiters as pending while streaming.
+				if (!opening.startsWith("\\") && (/^\d/.test(body) || !PENDING_MATH.test(body))) continue;
+				end = line.length;
+			} else {
+				const tail = line.slice(close + closing.length);
+				const joinsIdentifier = /^[A-Z_][A-Z0-9_]*(?:[^A-Za-z0-9_\s])?$/.test(body) && /^[A-Za-z_]/.test(tail);
+				if (opening === "$" && (/\s$|`/.test(body) || /^\d/.test(tail) || joinsIdentifier)) continue;
+				end = close + closing.length;
+			}
 		}
-		segments.push({ start: span.start, end: span.end, kind: span.kind, raw: line.slice(span.start, span.end) });
-		cursor = span.end;
+		if (start > cursor) segments.push({ start: cursor, kind: "text", raw: line.slice(cursor, start) });
+		segments.push({ start, kind: code ? "code" : "math", raw: line.slice(start, end) });
+		cursor = end;
+		markers.lastIndex = end;
 	}
-	if (cursor < line.length) segments.push({ start: cursor, end: line.length, kind: "text", raw: line.slice(cursor) });
+	if (cursor < line.length) segments.push({ start: cursor, kind: "text", raw: line.slice(cursor) });
 	return segments;
-}
-
-// ---------------------------------------------------------------------------
-// Bare-URL autolink boundary repair (URL glued to CJK prose)
-// ---------------------------------------------------------------------------
-// Pi renders markdown with marked's GFM autolink rule
-// (`((?:https?|ftp)://|www\.)(?:[a-zA-Z0-9-]+\.?)+[^\s<]*`): everything up to the
-// next whitespace or `<` becomes the href, and its backpedal only strips
-// trailing ASCII punctuation — never CJK. So `…/observation.html"这里的 port
-// 要填具体值吗？` becomes ONE link whose text and href both carry the Chinese
-// (clicking it opens a percent-encoded nonsense URL).
-//
-// path-links cannot undo that downstream: its English-only gate only decides
-// whether a token is rewritten into a short markdown link, and this token fails
-// the gate (contains CJK) so it stays expanded — yet marked links it anyway.
-// The boundary is therefore repaired here, before marked parses the line, by
-// making the URL boundary explicit: a scheme URL is wrapped in an `<…>`
-// autolink and the glued tail stays plain text. Nothing is touched unless a
-// non-ASCII character is actually glued to a URL, so pure-ASCII lines
-// round-trip byte-identical and percent-encoded URLs stay untouched.
-//
-// The repair runs *after* the collapse (see transformPathMarkdown): the collapse
-// already refused this CJK token, so the token keeps the gate's "stays
-// expanded" outcome instead of gaining a fresh short chip from the repair.
-
-/** Bare-URL starts recognised by marked's GFM autolink (`protocol` alternation). */
-const AUTOLINK_START = /(?:https?:\/\/|ftp:\/\/|www\.)/gi;
-
-/**
- * Marked's host requirement after the start, reused as a guard: a URL whose own
- * host is non-ASCII (`http://例.com`) is left alone instead of being cut into a
- * broken `<http://>` autolink.
- */
-const AUTOLINK_HOST = /^(?:https?|ftp):\/\/(?:[a-zA-Z0-9-]+\.?)+|^www\.(?:[a-zA-Z0-9-]+\.?)+/;
-
-/** Quote characters that prose glues onto a URL but that never end one. */
-function isUrlTailQuote(char: string | undefined): boolean {
-	return char === '"' || char === "'";
-}
-
-/** Marked's autolink run: `[^\s<]*` after the start, i.e. up to a space or `<`. */
-function autolinkRunEnd(line: string, start: number): number {
-	let end = start;
-	while (end < line.length) {
-		const char = line[end] ?? "";
-		if (char === "<" || /\s/.test(char)) break;
-		end++;
-	}
-	return end;
-}
-
-/** Offset of the first non-ASCII character inside [start, end), or -1. */
-function firstNonAsciiOffset(line: string, start: number, end: number): number {
-	for (let index = start; index < end; index++) {
-		if (!isPrintableAscii(line[index] ?? "")) return index;
-	}
-	return -1;
 }
 
 function applyLineEdits(line: string, edits: Array<{ start: number; end: number; text: string }>): string {
@@ -406,61 +379,13 @@ function applyLineEdits(line: string, edits: Array<{ start: number; end: number;
 	let out = "";
 	let cursor = 0;
 	for (const edit of [...edits].sort((a, b) => a.start - b.start)) {
-		// Overlapping candidates (a URL inside a URL's tail) keep the leftmost one.
+		// Overlapping candidates keep the leftmost one.
 		if (edit.start < cursor) continue;
 		out += line.slice(cursor, edit.start) + edit.text;
 		cursor = edit.end;
 	}
 	return out + line.slice(cursor);
 }
-
-/**
- * Cut a bare URL away from CJK prose glued onto it so marked keeps it a single
- * valid link. Line content inside inline code spans and markdown links is left
- * untouched, as are lines without any glued non-ASCII tail.
- */
-export function separateAutolinkTails(line: string): string {
-	if (!line || (!line.includes("://") && !/www\./i.test(line))) return line;
-	const blocked = allMatches(line, MD_LINK).map((match) => ({
-		start: match.index ?? 0,
-		end: (match.index ?? 0) + match[0].length,
-	}));
-	const edits: Array<{ start: number; end: number; text: string }> = [];
-	for (const segment of splitInline(line)) {
-		if (segment.kind === "code") continue;
-		for (const match of segment.raw.matchAll(AUTOLINK_START)) {
-			const start = segment.start + (match.index ?? 0);
-			const end = autolinkRunEnd(line, start);
-			// `<-url>` is already an explicit autolink; md links own their destination.
-			if (line[start - 1] === "<" || overlaps(start, end, blocked)) continue;
-			const tail = firstNonAsciiOffset(line, start, end);
-			if (tail < 0) continue;
-			let urlEnd = tail;
-			while (urlEnd > start && isUrlTailQuote(line[urlEnd - 1])) urlEnd--;
-			const url = line.slice(start, urlEnd);
-			if (!AUTOLINK_HOST.test(url)) continue;
-			// `www.` has no scheme to wrap; a space is enough for marked to stop there.
-			const prefix = /^www\./i.test(url) ? `${url} ` : `<${url}>`;
-			edits.push({ start, end: tail, text: prefix + line.slice(urlEnd, tail) });
-		}
-	}
-	return applyLineEdits(line, edits);
-}
-
-// ---------------------------------------------------------------------------
-// Explicit-link destination repair (local paths written as markdown links)
-// ---------------------------------------------------------------------------
-// Models routinely reference code with `[name](/D:/repo/file.rs:146)`: the
-// destination is a local path, not a URI. The collapse above deliberately
-// leaves explicit markdown links alone, so this raw path reaches the terminal
-// as the OSC 8 href — where a scheme-less `/D:/...` spelling (Git Bash drive)
-// with a glued `:line` suffix is an invalid URI: hover shows "invalid URI"
-// and Ctrl+click dies. Repair the destination in place: genuine URIs
-// (scheme present) and anchors pass through untouched, local paths are
-// re-encoded through encodePathHref (Git Bash drives un-`/`ed, `:line` suffix
-// dropped) so hover previews and click-to-open work again. Image
-// destinations are left alone: mpep-path:/file: rewrites could break Pi's own
-// image rendering.
 
 /** Explicit markdown links, capturing image bang, label, destination, title. */
 const EXPLICIT_LINK = /(!?)\[((?:[^\[\]\\]|\\.)*)\]\((<[^>]+>|[^)\s]+)((?:\s+"[^"]*")?)\)/g;
@@ -469,42 +394,72 @@ const WIN_DRIVE = /^[A-Za-z]:[\\/]/;
 const GIT_BASH_DRIVE = /^\/[A-Za-z]:[\\/]/;
 const LINE_SUFFIX = /:\d+(?::\d+)?$/;
 
+/** Resolve a private href to a filesystem path, never a URL or a launcher option. */
+export function resolvePrivatePathTarget(source: string): string | undefined {
+	if (!source || /[\x00-\x1f\x7f]/.test(source)) return undefined;
+	if (!IS_WINDOWS && (WIN_DRIVE.test(source) || source.startsWith("\\\\") || source.startsWith("~\\"))) {
+		return undefined;
+	}
+	if (IS_WINDOWS && GIT_BASH_DRIVE.test(source)) source = source.slice(1);
+	const path = source.replace(LINE_SUFFIX, "");
+	if (!path || (!WIN_DRIVE.test(path) && URI_SCHEME.test(path))) return undefined;
+	// A Windows root-relative spelling would silently pick the current drive.
+	if (IS_WINDOWS && /^[\\/]/.test(path) && !/^[\\/]{2}[^\\/]+[\\/][^\\/]+/.test(path)) return undefined;
+	return resolve(resolveOpenTarget(path));
+}
+
+/** Use a native file target where possible, or a private link for lossless fullscreen copy. */
+export function encodePathHref(source: string, mode: PathMarkdownMode): string | undefined {
+	const target = resolvePrivatePathTarget(source);
+	if (!target) return undefined;
+	let nativeHref: string | undefined;
+	// Do not silently turn a relative spelling into an absolute file link in regular mode.
+	if (isCompletePath(source) || (IS_WINDOWS && GIT_BASH_DRIVE.test(source))) {
+		try {
+			nativeHref = pathToFileURL(target).href;
+		} catch {
+			// An unrepresentable file URL can still use the fullscreen local opener.
+		}
+	}
+	let href = nativeHref;
+	if (mode === "fullscreen" && decodePathHref(nativeHref) !== source) {
+		// Keep file: whenever it round-trips. Only use a private URL to preserve a
+		// spelling that file: cannot carry (relative paths, aliases, line suffixes).
+		try {
+			href = `${PATH_HREF_PREFIX}${encodeURIComponent(source)}`;
+		} catch {
+			return undefined;
+		}
+	}
+	return href && href.length <= MAX_HREF_LENGTH ? href : undefined;
+}
+
 /** Repaired destination for an explicit link, or undefined to leave it as-is. */
-function normalizeLinkDestination(raw: string): string | undefined {
+function normalizeLinkDestination(raw: string, mode: PathMarkdownMode): string | undefined {
 	const dest = raw.startsWith("<") && raw.endsWith(">") ? raw.slice(1, -1) : raw;
 	if (!dest || /^[#?]/.test(dest)) return undefined;
 	// `[x](www.example.com)` is a web link missing its scheme, not a path.
-	if (/^www\./i.test(dest)) return markdownDestination(normalizeWebUrl(dest));
-	let path: string;
-	// Drive checks run before the scheme check: `D:\x` matches URI_SCHEME (`D:`).
-	if (WIN_DRIVE.test(dest)) {
-		path = dest;
-	} else if (IS_WINDOWS && GIT_BASH_DRIVE.test(dest)) {
-		path = dest.slice(1);
-	} else if (URI_SCHEME.test(dest)) {
-		return undefined; // Genuine URI: http:, file:, mpep-path:, mailto:, data: ...
-	} else if (!dest.startsWith("~") && !/[\\/]/.test(dest)) {
-		return undefined; // Not path-shaped (single-segment relative name).
-	} else {
-		path = dest;
+	if (/^www\./i.test(dest)) {
+		const href = normalizeWebUrl(dest);
+		return href.length <= MAX_HREF_LENGTH ? markdownDestination(href) : undefined;
 	}
-	// `[file.go:372](…/file.go:372)`: the label keeps the line number; the
-	// target must not, or the OS would look for a file literally named `…:372`.
-	path = path.replace(LINE_SUFFIX, "");
-	if (!path) return undefined;
-	return markdownDestination(encodePathHref(path));
+	// Drive checks precede scheme checks: `D:\x` is a path even though it begins with `D:`.
+	if (!WIN_DRIVE.test(dest) && URI_SCHEME.test(dest)) return undefined;
+	if (!dest.startsWith("~") && !/[\\/]/.test(dest)) return undefined;
+	const href = encodePathHref(dest, mode);
+	return href && markdownDestination(href);
 }
 
 /** Normalize local-path destinations of explicit markdown links, in place. */
-export function normalizeExplicitLinks(line: string): string {
+export function normalizeExplicitLinks(line: string, mode: PathMarkdownMode = "fullscreen"): string {
 	if (!line || !line.includes("](")) return line;
 	const edits: Array<{ start: number; end: number; text: string }> = [];
 	for (const segment of splitInline(line)) {
-		if (segment.kind === "code") continue;
+		if (segment.kind !== "text") continue;
 		for (const match of segment.raw.matchAll(EXPLICIT_LINK)) {
 			const start = segment.start + (match.index ?? 0);
-			if (match[1] === "!") continue; // Image destinations stay untouched.
-			const dest = normalizeLinkDestination(match[3] ?? "");
+			if (match[1] === "!" || isEscaped(line, start)) continue;
+			const dest = normalizeLinkDestination(match[3] ?? "", mode);
 			if (dest === undefined) continue;
 			edits.push({
 				start,
@@ -516,11 +471,12 @@ export function normalizeExplicitLinks(line: string): string {
 	return applyLineEdits(line, edits);
 }
 
-function transformLine(line: string): string {
+function transformLine(line: string, mode: PathMarkdownMode): string {
 	if (!line) return line;
+	const links = existingLinkRanges(line);
 	let out = "";
 	for (const segment of splitInline(line)) {
-		if (segment.kind === "math") {
+		if (segment.kind === "math" || (segment.kind === "code" && overlaps(segment.start, segment.start + segment.raw.length, links))) {
 			out += segment.raw;
 			continue;
 		}
@@ -528,10 +484,12 @@ function transformLine(line: string): string {
 			const fence = /^(`+)([\s\S]*)\1$/.exec(segment.raw);
 			const inner = fence?.[2] ?? "";
 			const innerTokens = findCollapsibleTokens(inner, "all", true);
-			out +=
-				innerTokens.length === 1 && innerTokens[0].start === 0 && innerTokens[0].end === inner.length
-					? replacementFor(innerTokens[0])
-					: segment.raw;
+			const token = innerTokens[0];
+			const replacement =
+				innerTokens.length === 1 && token.start === 0 && token.end === inner.length
+					? replacementFor(token, mode)
+					: inner;
+			out += replacement === inner ? segment.raw : replacement;
 			continue;
 		}
 		const tokens = findCollapsibleTokens(segment.raw);
@@ -541,8 +499,9 @@ function transformLine(line: string): string {
 		}
 		let cursor = 0;
 		for (const token of tokens) {
+			if (overlaps(segment.start + token.start, segment.start + token.end, links)) continue;
 			out += segment.raw.slice(cursor, token.start);
-			out += replacementFor(token);
+			out += replacementFor(token, mode);
 			cursor = token.end;
 		}
 		out += segment.raw.slice(cursor);
@@ -550,71 +509,37 @@ function transformLine(line: string): string {
 	return out;
 }
 
-/** Rewrite space/backtick-delimited path and URL tokens into short markdown links. */
-export function transformPathMarkdown(markdown: string): string {
-	const lines = markdown.split("\n");
-	const transformed: string[] = [];
-	let inFence = false;
-	let fenceChar = "";
-	let inMathBlock = false;
+/** Rewrite path and URL tokens. The live transformer always supplies its renderer mode. */
+export function transformPathMarkdown(markdown: string, mode: PathMarkdownMode = "fullscreen"): string {
+	let fence = "";
 	let mathDelimiter = "";
-	for (const line of lines) {
-		const fenceMatch = line.match(/^(\s*)(`{3,}|~{3,})/);
-		if (fenceMatch) {
-			const char = fenceMatch[2][0] ?? "";
-			if (!inFence) {
-				inFence = true;
-				fenceChar = char;
-			} else if (char === fenceChar) {
-				inFence = false;
-				fenceChar = "";
-			}
-			transformed.push(line);
-			continue;
+	return markdown.split("\n").map((line) => {
+		if (mathDelimiter) {
+			const closing = line.trimEnd().length - mathDelimiter.length;
+			if (closing >= 0 && line.startsWith(mathDelimiter, closing) && !isEscaped(line, closing)) mathDelimiter = "";
+			return line;
 		}
-		if (inFence) {
-			transformed.push(line);
-			continue;
+		if (fence) {
+			const closing = /^ {0,3}(`{3,}|~{3,})[ \t\r]*$/.exec(line)?.[1];
+			if (closing?.[0] === fence[0] && closing.length >= fence.length) fence = "";
+			return line;
 		}
-
-		// Preserve block-level math ($$ ... $$ or \[ ... \])
-		const trimmed = line.trim();
-		if (!inMathBlock) {
-			if (/^\$\$(.*)\$\$$/.test(trimmed) && trimmed.length > 2) {
-				transformed.push(line);
-				continue;
-			}
-			if (/^\\\[(.*)\\\]$/.test(trimmed) && trimmed.length > 4) {
-				transformed.push(line);
-				continue;
-			}
-			if (trimmed.startsWith("$$")) {
-				inMathBlock = true;
-				mathDelimiter = "$$";
-				transformed.push(line);
-				continue;
-			}
-			if (trimmed.startsWith("\\[")) {
-				inMathBlock = true;
-				mathDelimiter = "\\]";
-				transformed.push(line);
-				continue;
-			}
-		} else {
-			if (
-				(mathDelimiter === "$$" && (trimmed === "$$" || trimmed.endsWith("$$"))) ||
-				(mathDelimiter === "\\]" && (trimmed === "\\]" || trimmed.endsWith("\\]")))
-			) {
-				inMathBlock = false;
-				mathDelimiter = "";
-			}
-			transformed.push(line);
-			continue;
+		const opening = /^ {0,3}(`{3,}(?!`)(?=[^`]*$)|~{3,})/.exec(line)?.[1];
+		if (opening) {
+			fence = opening;
+			return line;
 		}
-
-		transformed.push(normalizeExplicitLinks(separateAutolinkTails(transformLine(line))));
-	}
-	return transformed.join("\n");
+		// On the same line, display delimiters can instead enclose inline math.
+		const display = /^( {0,3})(\$\$|\\\[)/.exec(line);
+		if (display) {
+			const delimiter = display[2] === "$$" ? "$$" : "\\]";
+			if (findMathClose(line, delimiter, display[0].length) < 0) {
+				mathDelimiter = delimiter;
+				return line;
+			}
+		}
+		return normalizeExplicitLinks(transformLine(line, mode), mode);
+	}).join("\n");
 }
 
 function emitChunk(chunk: string, active: string | undefined, strip: (value: string) => string): string {
@@ -627,11 +552,8 @@ function emitChunk(chunk: string, active: string | undefined, strip: (value: str
 export function expandPathLinks(ansi: string, strip: (value: string) => string): string {
 	if (!ansi.includes("\x1b]8;")) return strip(ansi);
 	let result = "";
-	// Stack, not a single slot: sliceByColumn replays escape codes from before
-	// the selection (pendingAnsi) *after* codes emitted at the selection start
-	// column, so a stale close from a previous chip can land between this chip's
-	// own open and its text. Stack pairing lets that close pop its own open
-	// instead of clearing the chip's href.
+	// Track the active target of each visible chunk, including links reopened by
+	// Pi when it slices or wraps an ANSI-bearing line.
 	const stack: string[] = [];
 	let last = 0;
 	for (const match of allMatches(ansi, OSC8)) {

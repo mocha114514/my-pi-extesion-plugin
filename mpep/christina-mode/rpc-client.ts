@@ -649,14 +649,6 @@ export class ChristinaRpcClient {
 		return this.send({ type: "abort_retry" }, 5_000);
 	}
 
-	compact(customInstructions?: string, signal?: AbortSignal): Promise<unknown> {
-		return this.send(
-			customInstructions ? { type: "compact", customInstructions } : { type: "compact" },
-			undefined,
-			signal,
-		);
-	}
-
 	getState(): Promise<Record<string, unknown>> {
 		return this.sendWithTimeout({ type: "get_state" }, 5_000) as Promise<Record<string, unknown>>;
 	}

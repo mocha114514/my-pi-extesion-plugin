@@ -97,12 +97,15 @@ export interface ExportModel {
 	stats: ExportStats;
 }
 
-interface UsageLike {
+interface UsageComponents {
 	input?: number;
 	output?: number;
 	cacheRead?: number;
 	cacheWrite?: number;
-	cost?: { total?: number };
+}
+
+interface UsageLike extends UsageComponents {
+	cost?: UsageComponents & { total?: number };
 }
 
 interface RunDraft {
@@ -160,8 +163,17 @@ function previewArgs(args: unknown): string {
 	return joined.length > 90 ? `${joined.slice(0, 90)}...` : joined;
 }
 
-function sumTokens(usage: UsageLike): number {
+function sumComponents(usage: UsageComponents): number {
 	return (usage.input ?? 0) + (usage.output ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
+}
+
+function addUsage(stats: ExportStats, value: unknown): void {
+	if (!isRecord(value)) return;
+	const usage: UsageLike = value;
+	// Reasoning, image output and 1h cache writes are already included in these buckets.
+	stats.tokens += sumComponents(usage);
+	const cost = usage.cost;
+	if (cost) stats.cost += cost.total ?? sumComponents(cost);
 }
 
 /** Clock time for headers; empty when the session has no usable timestamp. */
@@ -207,11 +219,11 @@ function toolCounts(items: readonly ExportItem[]): ExportToolCount[] {
 }
 
 /**
- * Turn session entries into export blocks.
+ * Turn the active branch's session entries into export blocks.
  *
  * A "run" is the same unit the terminal folds: consecutive assistant/toolResult messages
  * between user-like, compaction or summary boundaries. Runs overlapping a compaction's kept
- * range (`firstKeptEntryId` .. the compaction itself) carry the "kept" tag.
+ * range (from `firstKeptEntryId` up to, but not including, the compaction) carry the "kept" tag.
  */
 export function collectSession(entries: readonly SessionEntry[]): ExportModel {
 	const blocks: ExportBlock[] = [];
@@ -221,8 +233,8 @@ export function collectSession(entries: readonly SessionEntry[]): ExportModel {
 	const stats: ExportStats = { messages: 0, tools: 0, thinking: 0, compactions: 0, models: [], tokens: 0, cost: 0 };
 	let draft: RunDraft | undefined;
 
-	const runIndex = new Map<string, number>();
-	for (let index = 0; index < entries.length; index++) runIndex.set(entries[index].id, index);
+	const entryIndex = new Map<string, number>();
+	for (let index = 0; index < entries.length; index++) entryIndex.set(entries[index].id, index);
 
 	for (const entry of entries) {
 		if (entry.type === "message" && isRecord(entry.message) && entry.message.role === "toolResult") {
@@ -231,11 +243,10 @@ export function collectSession(entries: readonly SessionEntry[]): ExportModel {
 		}
 	}
 
-	const flush = (lastEntry: number) => {
+	const flush = () => {
 		const current = draft;
 		draft = undefined;
 		if (!current) return;
-		current.lastEntry = lastEntry;
 		const last = current.lastAssistant;
 		if (last) {
 			const content = Array.isArray(last.content) ? last.content : [];
@@ -299,11 +310,7 @@ export function collectSession(entries: readonly SessionEntry[]): ExportModel {
 					draft.lastAssistant = message;
 					draft.lastEntry = index;
 					stats.messages += 1;
-					const usage = isRecord(message.usage) ? (message.usage as UsageLike) : undefined;
-					if (usage) {
-						stats.tokens += sumTokens(usage);
-						stats.cost += usage.cost?.total ?? 0;
-					}
+					addUsage(stats, message.usage);
 					const model =
 						typeof message.responseModel === "string"
 							? message.responseModel
@@ -319,9 +326,11 @@ export function collectSession(entries: readonly SessionEntry[]): ExportModel {
 				}
 				if (role === "toolResult") {
 					if (draft) draft.lastEntry = index;
+					addUsage(stats, message.usage);
 					break;
 				}
-				flush(index);
+				if (role === "system") break; // System prompt updates are hidden in the terminal.
+				flush();
 				const text =
 					role === "bashExecution"
 						? [`$ ${String(message.command ?? "")}`, textOfContent(message.output)].filter((line) => line.trim()).join("\n")
@@ -332,11 +341,16 @@ export function collectSession(entries: readonly SessionEntry[]): ExportModel {
 				}
 				break;
 			}
+			case "usage": {
+				addUsage(stats, entry.usage);
+				break;
+			}
 			case "compaction": {
-				flush(index);
-				// Entries in [firstKeptEntryId, compaction) survived this compaction verbatim.
-				const keptStart = runIndex.get(entry.firstKeptEntryId);
-				if (keptStart !== undefined) {
+				flush();
+				addUsage(stats, entry.usage);
+				// A compaction pointing to itself kept no earlier entries.
+				const keptStart = entryIndex.get(entry.firstKeptEntryId);
+				if (keptStart !== undefined && keptStart < index) {
 					for (const run of emitted) {
 						if (run.lastEntry >= keptStart && run.firstEntry < index) run.block.kept = true;
 					}
@@ -352,12 +366,13 @@ export function collectSession(entries: readonly SessionEntry[]): ExportModel {
 				break;
 			}
 			case "branch_summary": {
-				flush(index);
+				flush();
+				addUsage(stats, entry.usage);
 				blocks.push({ kind: "branchSummary", id: entry.id, summary: entry.summary, timestamp: entry.timestamp });
 				break;
 			}
 			case "custom": {
-				flush(index);
+				flush();
 				blocks.push({
 					kind: "custom",
 					id: entry.id,
@@ -369,7 +384,7 @@ export function collectSession(entries: readonly SessionEntry[]): ExportModel {
 				break;
 			}
 			case "custom_message": {
-				flush(index);
+				flush();
 				blocks.push({
 					kind: "custom",
 					id: entry.id,
@@ -385,7 +400,7 @@ export function collectSession(entries: readonly SessionEntry[]): ExportModel {
 				break;
 		}
 	}
-	flush(entries.length);
+	flush();
 
 	return { blocks, stats };
 }

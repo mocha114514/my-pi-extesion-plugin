@@ -1,6 +1,7 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import {
 	type Component,
+	replaceControlCharacters,
 	stripTerminalSequences,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
@@ -41,19 +42,21 @@ export class NavigationPanel implements Component {
 		this.actions = actions;
 	}
 
+	get markerBand(): Readonly<{ top: number; height: number }> {
+		return this.band;
+	}
+
 	update(anchors: readonly TurnAnchor[], active: number, height: number): boolean {
 		if (height === this.height && active === this.active && sameAnchors(this.anchors, anchors)) return false;
-		const recenter = active !== this.active || height !== this.height || !sameAnchors(this.anchors, anchors);
-		if (anchors.length !== this.anchors.length) this.entries = navigationMarkers(anchors.length);
+		const countChanged = anchors.length !== this.anchors.length;
+		if (countChanged) this.entries = navigationMarkers(anchors.length);
+		if (height !== this.height || countChanged) this.band = navigationBand(height, anchors.length);
 		this.anchors = anchors;
 		this.active = active;
 		this.height = Math.max(0, height);
-		this.band = navigationBand(this.height, anchors.length);
 		const capacity = Math.max(0, this.band.height - 2);
-		if (recenter) {
-			const activeRow = this.entries.indexOf(active);
-			this.start = Math.max(0, Math.min(activeRow - Math.floor(capacity / 2), this.entries.length - capacity));
-		}
+		const activeRow = this.entries.indexOf(active);
+		this.start = Math.max(0, Math.min(activeRow - Math.floor(capacity / 2), this.entries.length - capacity));
 		this.markers = markerRows(this.entries, this.band.height, this.start);
 		this.leave();
 		return true;
@@ -112,21 +115,29 @@ export class NavigationPanel implements Component {
 			if (this.hovered !== row) {
 				this.hovered = row;
 				this.actions.preview(turnIndex, row);
-				return { handled: true, render: true };
+				this.actions.redraw();
 			}
 		} else if (event.type === "wheel") {
-			const capacity = Math.max(0, this.band.height - 2);
+			const capacity = this.band.height - 2;
+			if (this.entries.length <= capacity) return undefined;
 			const delta = Math.sign(event.wheelDelta ?? 0) * 3;
-			this.start = Math.max(0, Math.min(this.start + delta, this.entries.length - capacity));
-			this.markers = markerRows(this.entries, this.band.height, this.start);
-			this.leave();
-			return { handled: true, render: true };
+			const start = Math.max(0, Math.min(this.start + delta, this.entries.length - capacity));
+			if (start !== this.start) {
+				this.start = start;
+				this.markers = markerRows(this.entries, this.band.height, this.start);
+				this.leave();
+				this.actions.redraw();
+			}
+		} else if (event.type === "press") {
+			// Pi clears any transcript selection when a component claims the press.
+			this.actions.redraw();
 		} else if (event.type === "click" && event.button === "left") {
 			const index =
 				row === 0 ? this.active - 1 : row === this.band.height - 1 ? this.active + 1 : turnIndex;
 			if (index !== undefined && index >= 0 && index < this.anchors.length) this.actions.jump(index);
 		}
-		return { handled: true };
+		// The adapter invalidates only the panel output, not the transcript render cache.
+		return { handled: true, render: false };
 	}
 }
 
@@ -137,7 +148,12 @@ export class PromptPreview implements Component {
 	private readonly theme: () => NavigatorTheme;
 
 	constructor(anchor: TurnAnchor, index: number, maxHeight: number, theme: () => NavigatorTheme) {
-		this.text = stripTerminalSequences(anchor.text).replace(/\r\n?/g, "\n").replace(/\t/g, "    ");
+		this.text = stripTerminalSequences(anchor.text)
+			.replace(/\r\n?/g, "\n")
+			.replace(/\t/g, "    ")
+			.split("\n")
+			.map(replaceControlCharacters)
+			.join("\n");
 		this.label = ` ${index + 1} `;
 		this.maxHeight = Math.max(3, maxHeight);
 		this.theme = theme;

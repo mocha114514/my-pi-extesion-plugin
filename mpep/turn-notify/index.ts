@@ -1,4 +1,4 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, MessageEndEvent, SessionCompactFailedEvent } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { formatCompactDuration } from "../shared/duration.ts";
 import { t } from "../shared/i18n/index.ts";
@@ -23,33 +23,55 @@ const COMPACT_PENDING_SLOT = Symbol.for("mpep.compact-forewarn.pending");
  */
 export function createTurnNotify(
 	notify: (title: string, body: string, soundPath?: string) => void,
-): {
-	agentStart: () => void;
-	agentSettled: (aborted?: boolean) => void;
-} {
+) {
 	let startMs: number | null = null;
+	let outcome: "completed" | "failed" | "aborted" | undefined;
 	return {
 		agentStart() {
 			// Retries can emit another agent_start before agent_settled. Keep the original clock.
-			if (startMs === null) startMs = Date.now();
+			startMs ??= Date.now();
+		},
+		messageEnd({ message }: MessageEndEvent) {
+			if (message.role !== "assistant") return;
+			// The latest response wins: a successful retry replaces the earlier failure.
+			switch (message.stopReason) {
+				case "error": outcome = "failed"; break;
+				case "aborted": outcome = "aborted"; break;
+				case "pending":
+				case "deferred": outcome = undefined; break;
+				default: outcome = "completed";
+			}
+		},
+		compactionFailed(event: SessionCompactFailedEvent) {
+			// An overflow recovery can fail after the last assistant message.
+			if (startMs === null || event.reason !== "overflow") return;
+			if (event.aborted) outcome = "aborted";
+			else if (event.errorMessage) outcome = "failed";
 		},
 		agentSettled(aborted = false) {
-			// Cancellation is not completion. Clear the clock even if compaction
-			// was queued, so the next run cannot inherit the cancelled run's time.
-			if (aborted) {
+			// Cancellation wins even if compaction is queued. Never carry it into the next run.
+			if (aborted || outcome === "aborted") {
 				startMs = null;
+				outcome = undefined;
 				return;
 			}
-			// An active compaction deliberately settles the current run before it
-			// resumes, so this agent_settled is not the real end of the turn. Return
-			// before touching the clock, body, sound, or notify: keeping startMs lets
-			// the original timer resume intact once compaction finishes.
-			if ((globalThis as unknown as Record<symbol, boolean | undefined>)[COMPACT_PENDING_SLOT]) return;
+			// The compaction extension will resume the work in a new run. Keep its
+			// original clock, but don't let this run's result stand in for the next reply.
+			if ((globalThis as unknown as Record<symbol, boolean | undefined>)[COMPACT_PENDING_SLOT]) {
+				outcome = undefined;
+				return;
+			}
 			const seconds = startMs === null ? null : (Date.now() - startMs) / 1000;
+			const result = outcome;
 			startMs = null;
+			outcome = undefined;
+			if (result === undefined) return;
+
 			const body = seconds === null
-				? t("turnNotify.body")
-				: t("turnNotify.bodyWithSeconds", { elapsed: formatCompactDuration(seconds) });
+				? t(result === "failed" ? "turnNotify.failed" : "turnNotify.body")
+				: t(result === "failed" ? "turnNotify.failedWithSeconds" : "turnNotify.bodyWithSeconds", {
+					elapsed: formatCompactDuration(seconds),
+				});
 			// Synthesized bubble chime from the cache; undefined falls back to system sounds.
 			notify(t("turnNotify.title"), body, ensureBubbleSound());
 		},
@@ -68,6 +90,8 @@ export default function turnNotify(pi: ExtensionAPI): void {
 	if (!isPluginEnabled(PLUGIN_ID)) return;
 	const handler = createTurnNotify(notifyTurnComplete);
 	pi.on("agent_start", handler.agentStart);
+	pi.on("message_end", handler.messageEnd);
+	pi.on("session_compact_failed", handler.compactionFailed);
 	pi.on("agent_settled", (event) => {
 		handler.agentSettled(event.aborted);
 	});

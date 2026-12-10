@@ -24,8 +24,8 @@ export default function languageExtension(pi: ExtensionAPI) {
       if (!ctx.isIdle()) { ctx.ui.notify(t("language.busy"), "warning"); return; }
       try { setLanguageMode(choice.mode); }
       catch { ctx.ui.notify(t("language.saveFailed"), "error"); return; }
-      try { await ctx.reload(); }
-      catch { ctx.ui.notify(t("language.reloadFailed"), "error"); }
+      // Reload invalidates this command context. Let Pi report any failure.
+      await ctx.reload();
     },
   });
 }

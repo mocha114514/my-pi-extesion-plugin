@@ -1,4 +1,33 @@
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+
+type SessionUsageReader = Pick<ExtensionContext["sessionManager"], "getSessionId" | "getLeafEntry" | "getEntries">;
+type SessionUsage = ReturnType<typeof summarizeSessionUsage>;
+
+export function createSessionUsageCache() {
+	let cached: {
+		session: SessionUsageReader;
+		sessionId: string;
+		leaf: SessionEntry | undefined;
+		usage: SessionUsage;
+	} | undefined;
+
+	return {
+		read(session: SessionUsageReader): SessionUsage {
+			const sessionId = session.getSessionId();
+			const leaf = session.getLeafEntry();
+			// Every append advances the leaf. No need to copy entries to check for changes.
+			if (cached?.session === session && cached.sessionId === sessionId && cached.leaf === leaf) {
+				return cached.usage;
+			}
+			const usage = summarizeSessionUsage(session.getEntries());
+			cached = { session, sessionId, leaf, usage };
+			return usage;
+		},
+		invalidate(): void {
+			cached = undefined;
+		},
+	};
+}
 
 /** Match Pi's footer: the whole session is billable, but the latest hit rate describes a model reply. */
 export function summarizeSessionUsage(entries: readonly SessionEntry[]) {

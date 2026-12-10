@@ -2,8 +2,14 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { t } from "../shared/i18n/index.ts";
 import { type Component, type TUI, truncateToWidth } from "@earendil-works/pi-tui";
 import { createEditorStatus } from "./editor-status.ts";
-import { collectTurns, elapsedForTurn, formatElapsed } from "./history.ts";
+import { collectTurns, formatElapsed, timingForTurn } from "./history.ts";
 import { selectViewportTurn } from "./viewport.ts";
+
+const TIMING_LABELS = {
+	completed: "timer.cooked",
+	failed: "timer.failed",
+	aborted: "timer.aborted",
+} as const;
 
 export function createCookedWidget(tui: TUI, ctx: ExtensionContext, working: () => boolean): Component & { dispose(): void; refresh(): void } {
 	let text = "";
@@ -25,8 +31,8 @@ export function createCookedWidget(tui: TUI, ctx: ExtensionContext, working: () 
 					if (disposed || working()) return;
 					const entries = ctx.sessionManager.getBranch();
 					const turns = collectTurns(entries);
-					const elapsed = elapsedForTurn(selectViewportTurn(tui, entries, turns));
-					const next = elapsed === undefined ? "" : t("timer.cooked", { elapsed: formatElapsed(elapsed / 1000) });
+					const timing = timingForTurn(selectViewportTurn(tui, entries, turns));
+					const next = timing ? t(TIMING_LABELS[timing.outcome], { elapsed: formatElapsed(timing.elapsedMs / 1000) }) : "";
 					// Keep the dock height stable while browsing unknown/incomplete rounds;
 					// otherwise adding this line can itself change the center-nearest round.
 					const nextReserve = turns.length > 0;

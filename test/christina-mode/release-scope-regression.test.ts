@@ -10,7 +10,7 @@ import { inspectPosixChristinaGroup } from "./helpers/posix-guardian.ts";
 import { parseDarwinProcessTable, parseLinuxPosixStat, posixProcMountIdentity } from "../../mpep/christina-mode/process-posix-table.mjs";
 import { launchWindowsChristinaProcess } from "../../mpep/christina-mode/process-windows.ts";
 import {
-	childStatus, classifyReleaseProcesses, probePosixReleaseProcesses, probeWindowsReleaseProcesses,
+	childStatus, classifyReleaseProcesses, probePosixReleaseProcesses, probeWindowsReleaseProcesses, probeWindowsReleaseScope,
 } from "../../mpep/christina-mode/worker/release-children.ts";
 import { installMcpOwnership } from "../../mpep/christina-mode/worker/release-mcp.ts";
 
@@ -137,6 +137,34 @@ test("Linux worker probe retries a vanished row and rejects persistent instance 
 		t.mock.restoreAll();
 		syncBuiltinESMExports();
 	}
+});
+
+test("Windows release restarts the proof when a Job snapshot goes unanswered", { skip: process.platform !== "win32" }, () => {
+	const root = process.env.SystemRoot!;
+	const jobDir = join(root, "fixture-job");
+	let samples = 0;
+	const result = probeWindowsReleaseScope(root, process.pid, jobDir, dir => {
+		assert.equal(dir, jobDir);
+		// Drop the first post-CIM reply. Neither its initial snapshot nor
+		// the scanner's results may stand in for a verified final sample.
+		switch (++samples) {
+			case 1: case 3: return new Map();
+			case 2: return undefined;
+			case 4: return new Map([[2_147_483_646, "100"]]);
+			default: assert.fail("unexpected extra sample");
+		}
+	});
+	assert.equal(samples, 4);
+	assert.deepEqual(result?.managed, [2_147_483_646]);
+	assert.equal(classifyReleaseProcesses(result, () => false), "children");
+	samples = 0;
+	const clear = probeWindowsReleaseScope(root, process.pid, jobDir, () => ++samples === 1 ? undefined : new Map());
+	assert.equal(samples, 3);
+	assert.equal(classifyReleaseProcesses(clear, () => false), "clear");
+	samples = 0;
+	const unavailable = probeWindowsReleaseScope(root, process.pid, jobDir, () => { samples++; return undefined; });
+	assert.equal(samples, 2);
+	assert.equal(classifyReleaseProcesses(unavailable, () => false), "unverified");
 });
 
 test("Windows release joins console evidence to the final Job instance and does not subtract an old scanner PID", () => {

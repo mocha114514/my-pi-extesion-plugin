@@ -115,8 +115,12 @@ export function activeBranchProof(entries: readonly unknown[], leaf: string | nu
 			diskLeaf = entry.id;
 			const memory = expected.get(entry.id);
 			if (!memory) return;
-			// Compare the JSON representation, not optional undefined fields or prototypes in memory.
-			if (seen.has(entry.id) || !isDeepStrictEqual(entry, JSON.parse(JSON.stringify(memory)))) valid = false;
+			// Pi loads entries through JSON.parse without reserializing them. For
+			// example, an archived -0 is still -0 in memory, but stringify changes
+			// it to 0. Also accept the serialization of newly appended entries,
+			// which may still have undefined fields or non-JSON prototypes.
+			if (seen.has(entry.id) || (!isDeepStrictEqual(entry, memory) &&
+				!isDeepStrictEqual(entry, JSON.parse(JSON.stringify(memory))))) valid = false;
 			seen.add(entry.id);
 		},
 		matches: () => valid && diskLeaf === leaf && seen.size === expected.size,

@@ -13,14 +13,8 @@ import { PriceSync } from "./price-sync.ts";
 import { loadPrices, refreshPrices, savePrices } from "./pricing.ts";
 import { currentOwner } from "./process/index.ts";
 import { Recorder } from "./recorder.ts";
-import { makeUsageRow, sessionUsageSample, SessionUsageHistory } from "./session-usage.ts";
-import type { UsageRow } from "./types.ts";
+import { SessionUsageHistory, SessionUsageRecorder } from "./session-usage.ts";
 import { UsageJob, UsageUI } from "./ui.ts";
-
-const EPHEMERAL_USAGE = Symbol.for("mpep.usage.ephemeral-samples");
-const runtime = globalThis as unknown as Record<symbol, WeakMap<ExtensionContext["sessionManager"], Set<string>> | undefined>;
-// Reload replaces the recorder but keeps the same in-memory session manager.
-const recordedByManager = runtime[EPHEMERAL_USAGE] ??= new WeakMap();
 
 export default function usageExtension(pi: ExtensionAPI): void {
 	if (!isPluginEnabled("usage")) return;
@@ -52,8 +46,8 @@ export default function usageExtension(pi: ExtensionAPI): void {
 	let starting: Promise<void> | undefined;
 	let job: UsageJob | undefined;
 	let stopped = false;
-	const summaries = new Set<string>();
 	const history = new SessionUsageHistory();
+	const samples = new SessionUsageRecorder();
 	let sampling: ReturnType<typeof setInterval> | undefined;
 	let sampledWrites = Promise.resolve();
 
@@ -71,46 +65,28 @@ export default function usageExtension(pi: ExtensionAPI): void {
 		return starting;
 	};
 
-	const record = async (row: UsageRow | undefined, ctx: ExtensionContext) => {
-		if (stopped || !row) return;
-		try {
+	const sampleEntries = (ctx: ExtensionContext): Promise<void> => {
+		if (stopped) return sampledWrites;
+		sampledWrites = samples.record(ctx.sessionManager, async (row) => {
 			await start(ctx);
-			await recorder?.append(row);
-		} catch (error) {
+			if (!recorder) throw new Error("Usage recorder did not start");
+			await recorder.append(row);
+		}).catch((error) => {
 			ctx.ui.notify(t("usage.recordFailed", { error: String(error) }), "error");
-		}
-	};
-
-	const sampleEphemeral = (ctx: ExtensionContext) => {
-		// entry_appended belongs to AgentSession subscribers, not pi.on(). Pi's
-		// JSONL already records file-backed usage; sample only sessions with no file.
-		const manager = ctx.sessionManager;
-		if (stopped || manager.getSessionFile()) return;
-		let recordedEphemeral = recordedByManager.get(manager);
-		if (!recordedEphemeral) {
-			recordedEphemeral = new Set();
-			recordedByManager.set(manager, recordedEphemeral);
-		}
-		const rows: UsageRow[] = [];
-		for (const entry of manager.getEntries()) {
-			const sample = sessionUsageSample(entry);
-			if (!sample || recordedEphemeral.has(sample.key)) continue;
-			recordedEphemeral.add(sample.key);
-			rows.push(sample.row);
-		}
-		if (rows.length) {
-			const writes = rows.map((row) => record(row, ctx));
-			sampledWrites = Promise.all([sampledWrites, ...writes]).then(() => {});
-		}
+		});
+		return sampledWrites;
 	};
 
 	pi.on("session_start", async (_event, ctx) => {
+		// Snapshot before asynchronous startup so entries already in a resumed file are not billed again.
+		samples.observe(ctx.sessionManager);
 		try {
 			await start(ctx);
 			clearInterval(sampling);
-			sampleEphemeral(ctx);
+			await sampleEntries(ctx);
 			if (!ctx.sessionManager.getSessionFile()) {
-				sampling = setInterval(() => sampleEphemeral(ctx), 1000);
+				// Standalone usage, such as cache warming, may be appended while the session is idle.
+				sampling = setInterval(() => { void sampleEntries(ctx); }, 1000);
 				sampling.unref();
 			}
 		} catch (error) {
@@ -118,44 +94,20 @@ export default function usageExtension(pi: ExtensionAPI): void {
 		}
 	});
 
-	pi.on("agent_settled", (_event, ctx) => sampleEphemeral(ctx));
-
-	pi.on("message_end", async (event, ctx) => {
-		const message = event.message;
-		if (message.role === "assistant") {
-			await record(makeUsageRow(
-				message.usage,
-				"assistant",
-				message.provider,
-				message.responseModel ?? message.model,
-				message.timestamp,
-			), ctx);
-		} else if (message.role === "toolResult" && message.usage) {
-			await record(makeUsageRow(message.usage, "tool", "Tools", "summaries", message.timestamp), ctx);
-		}
-	});
-
-	pi.on("session_compact", async (event, ctx) => {
-		const entry = event.compactionEntry;
-		if (!entry.usage || summaries.has(entry.id)) return;
-		summaries.add(entry.id);
-		await record(makeUsageRow(entry.usage, "compaction", "Tools", "summaries", Date.parse(entry.timestamp)), ctx);
-	});
-
-	pi.on("session_tree", async (event, ctx) => {
-		const entry = event.summaryEntry;
-		if (!entry?.usage || summaries.has(entry.id)) return;
-		summaries.add(entry.id);
-		await record(makeUsageRow(entry.usage, "branch", "Tools", "summaries", Date.parse(entry.timestamp)), ctx);
-	});
+	// At turn_end Pi has persisted all finalized messages. Compaction and tree
+	// events only trigger a scan, since their payload need not identify the new entry.
+	pi.on("turn_end", (_event, ctx) => sampleEntries(ctx));
+	pi.on("agent_settled", (_event, ctx) => sampleEntries(ctx));
+	pi.on("session_compact", (_event, ctx) => sampleEntries(ctx));
+	pi.on("session_tree", (_event, ctx) => sampleEntries(ctx));
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		clearInterval(sampling);
-		sampleEphemeral(ctx);
+		const finalWrite = sampleEntries(ctx);
 		stopped = true;
 		ui.dispose();
 		await starting?.catch(() => {});
-		await sampledWrites;
+		await finalWrite;
 		await ui.settled();
 		await sync.close();
 		await job?.promise;
@@ -172,17 +124,16 @@ export default function usageExtension(pi: ExtensionAPI): void {
 		},
 		handler: async (args, ctx) => {
 			try {
-				const days = parseDays(args);
-				if (!ctx.hasUI) {
+				if (ctx.mode !== "tui" || !ctx.hasUI) {
 					ctx.ui.notify(t("usage.requiresUI"), "warning");
 					return;
 				}
+				const days = parseDays(args);
 				if (!job || job.complete) {
 					job = new UsageJob(
 						new UsageLedger(root),
 						start(ctx).then(async () => {
-							sampleEphemeral(ctx);
-							await sampledWrites;
+							await sampleEntries(ctx);
 							await recorder?.flush();
 						}),
 						(timeZone) => history.collect(ctx.sessionManager, timeZone),

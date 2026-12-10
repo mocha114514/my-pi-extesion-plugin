@@ -1,4 +1,4 @@
-import { type Component, type TuiMouseEvent, type TuiMouseEventResult, visibleWidth } from "@earendil-works/pi-tui";
+import { type Component, truncateToWidth, type TuiMouseEvent, type TuiMouseEventResult, visibleWidth } from "@earendil-works/pi-tui";
 import { decorateFrame, type FramePiece } from "../shared/selection-markers.ts";
 
 /**
@@ -37,21 +37,35 @@ export class UserBubbleBox implements Component {
 		}
 	}
 
+	private layout(width: number) {
+		const pad = width > 6 ? Math.max(0, this.outputPad) : 0;
+		const boxWidth = width - pad * 2;
+		const contentWidth = boxWidth - 4;
+		if (width >= 6 && contentWidth >= 1) {
+			const parts = this.children.map((child) => child.render(contentWidth));
+			if (parts.every((lines) => lines.every((line) => visibleWidth(line) <= contentWidth))) {
+				return { pad, boxWidth, contentWidth, parts, framed: true };
+			}
+		}
+
+		// Pi keeps wide graphemes intact even when they exceed the wrapping width.
+		// Give children the whole viewport first; only clip if even that is too narrow.
+		const parts = this.children.map((child) => child.render(width));
+		return { pad: 0, boxWidth: width, contentWidth: width, parts, framed: false };
+	}
+
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		const padX = Math.max(0, this.outputPad);
-		const effectivePad = event.width > 6 ? padX : 0;
-		const boxWidth = Math.max(4, event.width - effectivePad * 2);
-		const contentWidth = Math.max(1, boxWidth - 4);
-		const contentX = event.x - effectivePad - 2;
-		const contentY = event.y - 1;
+		const { pad, contentWidth, parts, framed } = this.layout(event.width);
+		const contentX = event.x - (framed ? pad + 2 : 0);
+		const contentY = event.y - (framed ? 1 : 0);
 
 		if (contentX < 0 || contentX >= contentWidth || contentY < 0) {
 			return undefined;
 		}
 
 		let childY = 0;
-		for (const child of this.children) {
-			const childHeight = child.render(contentWidth).length;
+		for (const [index, child] of this.children.entries()) {
+			const childHeight = parts[index]?.length ?? 0;
 			if (contentY >= childY && contentY < childY + childHeight) {
 				return child.handleMouse?.({
 					...event,
@@ -67,37 +81,18 @@ export class UserBubbleBox implements Component {
 	}
 
 	render(width: number): string[] {
-		if (this.children.length === 0) {
-			return [];
-		}
+		if (this.children.length === 0 || width <= 0) return [];
 
-		// When width is extremely narrow, fall back to child output without border decorations
-		if (width < 6) {
-			const fallbackLines: string[] = [];
-			for (const child of this.children) {
-				fallbackLines.push(...child.render(width));
-			}
-			return fallbackLines;
+		const { pad, boxWidth, contentWidth, parts, framed } = this.layout(width);
+		const childLines = parts.flat();
+		if (!framed) {
+			return childLines.map((line) => visibleWidth(line) <= width ? line : truncateToWidth(line, width, ""));
 		}
+		if (childLines.length === 0) childLines.push("");
 
-		const padX = Math.max(0, this.outputPad);
-		const effectivePad = width > 6 ? padX : 0;
-		const boxWidth = Math.max(4, width - effectivePad * 2);
 		const innerWidth = boxWidth - 2;
-		const contentWidth = Math.max(1, boxWidth - 4);
-
-		const childLines: string[] = [];
-		for (const child of this.children) {
-			childLines.push(...child.render(contentWidth));
-		}
-
-		if (childLines.length === 0) {
-			childLines.push("");
-		}
-
 		const border = this.borderFn;
-		const leftMargin = " ".repeat(effectivePad);
-		const rightMargin = " ".repeat(Math.max(0, width - effectivePad - boxWidth));
+		const margin = " ".repeat(pad);
 
 		// Same frame markers as code blocks: a selection copy keeps the text inside
 		// the rounded border and drops the vertical bars and corner rules.
@@ -117,6 +112,7 @@ export class UserBubbleBox implements Component {
 			const padNeeded = Math.max(0, contentWidth - visibleWidth(line));
 			pieces.push({
 				role: "body",
+				// Keep the child's marker after this prefix so its origin includes the inset.
 				line: border("│ ") + line + " ".repeat(padNeeded) + border(" │"),
 				left: 2,
 				right: 2,
@@ -135,6 +131,6 @@ export class UserBubbleBox implements Component {
 			partCount: 1,
 		});
 
-		return decorateFrame(pieces, boxWidth).map((line) => leftMargin + line + rightMargin);
+		return decorateFrame(pieces, boxWidth).map((line) => margin + line + margin);
 	}
 }

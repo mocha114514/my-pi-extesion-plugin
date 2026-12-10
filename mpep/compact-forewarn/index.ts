@@ -224,7 +224,13 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		// Observe the raw completed response even if a later boundary handler
 		// omits it. Length is a continuation signal, not a cleanup condition.
 		nativeContinuation.recordTurn(event.message, TOOL_NAME);
-		if (event.message.role === "assistant" && event.message.stopReason === "stop" && event.toolResults.length === 0 &&
+		if (event.message.role !== "assistant") return;
+
+		// Pi persists the whole tool batch before turn_end. Earlier per-tool
+		// execution events can see a usage estimate that omits those results.
+		if (event.toolResults.length > 0) {
+			checkForewarning(ctx, true);
+		} else if (event.message.stopReason === "stop" &&
 			!event.message.content.some((block) => block.type === "toolCall")) {
 			checkForewarning(ctx, false);
 		}
@@ -275,13 +281,9 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		);
 	}
 
-	pi.on("tool_execution_end", (_event, ctx) => checkForewarning(ctx, true));
-
 	// Any successful compaction (ours, /compact, threshold, or overflow) resets
 	// the forewarn flag so the extension can warn again as usage climbs back up.
-	// A failed or aborted one only drops the queued request; `armed` stays set so
-	// the forewarn is not re-sent immediately (the tool itself remains callable
-	// at any time, so the model can retry on its own).
+	// Failure and cancellation leave `armed` unchanged.
 	pi.on("session_compact", (event) => {
 		// Native compaction can preempt a queued request before ctx.compact()
 		// starts; capture that case before clearing the cross-plugin slot.
@@ -295,8 +297,15 @@ export default function compactForewarn(pi: ExtensionAPI): void {
 		resetCompactionRequest();
 	});
 	pi.on("session_compact_failed", (event) => {
-		if (compactionStarted) requestedCompactionAborted = event.aborted;
 		nativeContinuation.cancel();
-		resetCompactionRequest();
+		// Pi reports ctx.compact() as manual and emits this event before onError.
+		// Let that callback clear our request and suppress its follow-up on abort.
+		if (compactionStarted && event.reason === "manual") {
+			requestedCompactionAborted = event.aborted;
+			return;
+		}
+		// A failed native compaction did not fulfill a queued request. Keep its
+		// instructions and pending slot until settlement unless Pi cancelled it.
+		if (event.aborted) resetCompactionRequest();
 	});
 }

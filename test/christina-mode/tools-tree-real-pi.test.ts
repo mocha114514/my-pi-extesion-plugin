@@ -45,7 +45,12 @@ test("real isolated Pi: tree provenance, actual RPC shapes, and no turns across 
 		{ type: "context_edit", id: "edituser", parentId: "second", timestamp, targetId: "first", replacement: {
 			content: [image, { type: "text", text: "replacement fixture" }],
 		} },
-		{ type: "message", id: "toolhistory", parentId: "edituser", timestamp, message: {
+		{ type: "message", id: "unpaired", parentId: "edituser", timestamp, message: {
+			role: "assistant", content: [{ type: "toolCall", id: "call-1", name: "fixture_lookup", arguments: {} }],
+			stopReason: "toolUse", timestamp: 3,
+		} },
+		{ type: "context_edit", id: "omitcall", parentId: "unpaired", timestamp, targetId: "unpaired", replacement: null },
+		{ type: "message", id: "toolhistory", parentId: "omitcall", timestamp, message: {
 			role: "system", content: "", timestamp: 3,
 			toolsAdded: [{
 				name: "fixture_lookup",
@@ -198,6 +203,16 @@ test("real isolated Pi: tree provenance, actual RPC shapes, and no turns across 
 	assert.equal(receipt?.newLeafId, null);
 	assert.equal(receipt?.editorText, " one two\n");
 	assert.match(receipt?.warnings?.join(" ") ?? "", /attachments were omitted/i);
+
+	const navigate = async (targetId: string) => {
+		const command = encodeNavigationCommand(`nav-${targetId}`, { targetId }, reloaded.sessionId, reloaded.instanceId);
+		await client.prompt(command, undefined, undefined, 5_000);
+		const result = decodeNavigationReceipt(notifications.pop()!)?.result;
+		assert.equal(result?.outcome, "navigated");
+		return result.warnings?.join(" ") ?? "";
+	};
+	assert.match(await navigate("unpaired"), /1 unpaired tool call/);
+	assert.doesNotMatch(await navigate("toolhistory"), /unpaired tool call/i, "the context edit removed the call");
 
 	rmSync(enabled);
 	await client.prompt("/fixture-reload", undefined, undefined, 5_000);

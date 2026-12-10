@@ -20,15 +20,18 @@
   "pi": {
     "extensions": [
       "./mpep"
+    ],
+    "themes": [
+      "./mpep/themes"
     ]
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.8.0",
-    "@earendil-works/pi-coding-agent": "1.8.0",
-    "@earendil-works/pi-tui": "1.8.0",
+    "@earendil-works/pi-ai": "1.9.0",
+    "@earendil-works/pi-coding-agent": "1.9.0",
+    "@earendil-works/pi-tui": "1.9.0",
     "@types/node": "^26.6.2",
     "@types/ws": "^8.18.1",
-    "typebox": "^1.3.34",
+    "typebox": "1.3.27",
     "typescript": "^7.0.2"
   }
 }

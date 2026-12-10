@@ -41,18 +41,96 @@ export function makeUsageRow(
 interface SessionSample {
 	key: string;
 	row: UsageRow;
+	standalone: boolean;
 }
 
 export function sessionUsageSample(entry: unknown): SessionSample | undefined {
-	if (!isObject(entry) || entry.type !== "usage" || typeof entry.id !== "string" ||
-		typeof entry.timestamp !== "string" || typeof entry.kind !== "string" ||
-		typeof entry.provider !== "string" || typeof entry.model !== "string") return undefined;
+	if (!isObject(entry) || typeof entry.id !== "string" || typeof entry.timestamp !== "string") return undefined;
 
 	const timestamp = Date.parse(entry.timestamp);
 	if (!Number.isFinite(timestamp)) return undefined;
-	const row = makeUsageRow(entry.usage, `${SESSION_KIND_PREFIX}${entry.kind}`, entry.provider, entry.model, timestamp);
-	// Pi copies original IDs and timestamps into forks. Those copies are not new charges.
-	return row ? { key: JSON.stringify([entry.id, entry.timestamp]), row } : undefined;
+	let row: UsageRow | undefined;
+	switch (entry.type) {
+		case "message": {
+			const message = entry.message;
+			if (!isObject(message)) return undefined;
+			const time = typeof message.timestamp === "number" && Number.isFinite(message.timestamp)
+				? message.timestamp : timestamp;
+			if (message.role === "assistant" && typeof message.provider === "string" && typeof message.model === "string") {
+				const model = typeof message.responseModel === "string" ? message.responseModel : message.model;
+				row = makeUsageRow(message.usage, "assistant", message.provider, model, time);
+			} else if (message.role === "toolResult") {
+				row = makeUsageRow(message.usage, "tool", "Tools", "summaries", time);
+			}
+			break;
+		}
+		case "usage":
+			if (typeof entry.kind === "string" && typeof entry.provider === "string" && typeof entry.model === "string") {
+				row = makeUsageRow(entry.usage, `${SESSION_KIND_PREFIX}${entry.kind}`, entry.provider, entry.model, timestamp);
+			}
+			break;
+		case "compaction":
+		case "branch_summary":
+			row = makeUsageRow(entry.usage, entry.type === "compaction" ? "compaction" : "branch", "Tools", "summaries", timestamp);
+			break;
+	}
+
+	// Forks retain entry IDs and timestamps. The timestamp disambiguates short IDs from unrelated histories.
+	return row ? { key: JSON.stringify([entry.id, entry.timestamp]), row, standalone: entry.type === "usage" } : undefined;
+}
+
+interface RecordingState {
+	seen: Set<string>;
+	queue: Promise<void>;
+}
+
+const SAMPLE_STATE = Symbol.for("mpep.usage.recorded-entries");
+const state = globalThis as typeof globalThis & { [SAMPLE_STATE]?: WeakMap<SessionReader, RecordingState> };
+// Reload replaces the recorder, not the session manager or its successfully recorded IDs.
+const recordedByManager = state[SAMPLE_STATE] ??= new WeakMap();
+
+function recordingState(manager: SessionReader): RecordingState {
+	const existing = recordedByManager.get(manager);
+	if (existing) return existing;
+	const seen = new Set<string>();
+	// The existing ledger has no per-entry IDs. Do not backfill old file-backed
+	// messages or summaries on resume/fork: some were already charged by older versions.
+	if (manager.getSessionFile()) {
+		for (const entry of manager.getEntries()) {
+			const sample = sessionUsageSample(entry);
+			if (sample && !sample.standalone) seen.add(sample.key);
+		}
+	}
+	const initial = { seen, queue: Promise.resolve() };
+	recordedByManager.set(manager, initial);
+	return initial;
+}
+
+/** Account from finalized session entries, never from an event's provisional payload. */
+export class SessionUsageRecorder {
+	observe(manager: SessionReader): void {
+		recordingState(manager);
+	}
+
+	record(manager: SessionReader, append: (row: UsageRow) => Promise<void>): Promise<void> {
+		const state = recordingState(manager);
+		const { seen } = state;
+		const fileBacked = Boolean(manager.getSessionFile());
+		// Snapshot synchronously; the extension context may be invalidated during asynchronous writes.
+		const entries = manager.getEntries();
+		const operation = state.queue.then(async () => {
+			for (const entry of entries) {
+				const sample = sessionUsageSample(entry);
+				// SessionUsageHistory is the sole source for file-backed standalone charges.
+				if (!sample || seen.has(sample.key) || (fileBacked && sample.standalone)) continue;
+				await append(sample.row);
+				seen.add(sample.key);
+			}
+		});
+		// Only committed rows are marked, so a failed append remains eligible for retry.
+		state.queue = operation.catch(() => {});
+		return operation;
+	}
 }
 
 interface CachedUsage {

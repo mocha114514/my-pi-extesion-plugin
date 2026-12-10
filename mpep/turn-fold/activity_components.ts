@@ -11,15 +11,18 @@ import {
 	Container,
 	Markdown,
 	type MarkdownTheme,
-	MouseRegion,
 	Spacer,
 	Text,
 	type TuiMouseEvent,
 	truncateToWidth,
-	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { createProcessFoldBody, createProcessFoldHeader, createProcessFoldSeparator } from "./process_fold_components.ts";
-import { createSummaryMouseRegion, isBlankDoubleClick } from "./mouse_interaction_handler.ts";
+import type { MessageState, ToolView } from "./extension_types.ts";
+import {
+	createRenderedMouseRegion,
+	createSummaryMouseRegion,
+	handleBlankTurnClick,
+} from "./mouse_interaction_handler.ts";
 import {
 	formatPreview,
 	getActivePreview,
@@ -33,7 +36,6 @@ import {
 	customMessageKey,
 	getMessageState,
 	setAllGlobalExpanded,
-	toggleTurnExpanded,
 	toolCallTurnMap,
 	toolViews,
 	turnStates,
@@ -105,14 +107,12 @@ class ActivityGroupComponent extends Container {
 							})
 						: new Text(theme.italic(theme.fg("thinkingText", t("activity.thinkingPending"))), 0, 0);
 					this.addChild(
-						new MouseRegion(content, (event) => {
+						createRenderedMouseRegion(content, (event, line) => {
 							if (event.button !== "left" || event.type !== "click") return;
-							if (event.x >= visibleWidth(content.render(event.width)[event.y] ?? "")) {
-								if (isBlankDoubleClick(event, group.id)) toggleTurnExpanded(group.id);
-							} else {
-								activity.isExpanded = !activity.isExpanded;
-								group.refresh?.();
-							}
+							const blank = handleBlankTurnClick(event, line, group.id);
+							if (blank) return blank;
+							activity.isExpanded = !activity.isExpanded;
+							group.refresh?.();
 							return { handled: true };
 						}),
 					);
@@ -127,21 +127,17 @@ class ActivityGroupComponent extends Container {
 		const result = super.handleMouse(event);
 		if (result) return result;
 		const group = turnStates.get(this.groupId);
-		if (group?.expanded && event.button === "left" && event.x >= visibleWidth(this.lastLines[event.y] ?? "")) {
-			const target = {
+		if (!group?.expanded || !handleBlankTurnClick(event, this.lastLines[event.y], group.id)) return undefined;
+		return {
+			handled: true,
+			target: {
 				component: this,
 				originX: event.screenX - event.x,
 				originY: event.screenY - event.y,
 				width: event.width,
 				height: event.height,
-			};
-			if (event.type === "press") return { handled: true, target };
-			if (event.type === "click") {
-				if (isBlankDoubleClick(event, group.id)) toggleTurnExpanded(group.id);
-				return { handled: true, target };
-			}
-		}
-		return undefined;
+			},
+		};
 	}
 }
 
@@ -156,6 +152,20 @@ interface AssistantInternals {
 	timestamp?: string;
 	lastMessage?: AssistantMessage;
 	isStreaming: boolean;
+}
+
+interface AssistantSlice {
+	component: AssistantMessageComponent;
+	content: Container;
+	text: string;
+	streaming: boolean;
+	attached: boolean;
+}
+
+interface AssistantSliceCache {
+	state: MessageState;
+	outputPad: number;
+	slices: Map<number, AssistantSlice>;
 }
 
 interface ToolInternals {
@@ -174,21 +184,24 @@ export function installActivityComponents(): () => void {
 	const toolPrototype = ToolExecutionComponent.prototype;
 	const toolInternals = toolPrototype as unknown as ToolInternals;
 	const originalUpdate = assistantPrototype.updateContent;
+	const originalAssistantInvalidate = assistantPrototype.invalidate;
 	const originalRender = toolPrototype.render;
 	const originalMouse = toolPrototype.handleMouse;
 	const originalDisplay = toolInternals.updateDisplay;
 	const originalExpanded = toolPrototype.setExpanded;
 	const previousExpanded = Object.getOwnPropertyDescriptor(assistantPrototype, "setExpanded");
-	const nativeSlices = new WeakSet<AssistantMessageComponent>();
+	const sliceCaches = new WeakMap<AssistantMessageComponent, AssistantSliceCache>();
 	const refreshes = new WeakMap<AssistantMessageComponent, () => void>();
+	const nativeToolViews = new WeakMap<ToolExecutionComponent, ToolView>();
 	const setExpanded = function (this: AssistantMessageComponent, value: boolean): void {
 		setAllGlobalExpanded(value);
 	};
 	Object.defineProperty(assistantPrototype, "setExpanded", { configurable: true, writable: true, value: setExpanded });
 
 	const update = function (this: AssistantMessageComponent, message: AssistantMessage, streaming?: boolean): void {
-		const state = nativeSlices.has(this) ? undefined : getMessageState(message);
+		const state = getMessageState(message);
 		if (!state) {
+			sliceCaches.delete(this);
 			originalUpdate.call(this, message, streaming);
 			return;
 		}
@@ -204,9 +217,23 @@ export function installActivityComponents(): () => void {
 		const diagnostics = [...internals.contentContainer.children];
 		internals.contentContainer.clear();
 		internals.lastMessage = message;
+		let cache = sliceCaches.get(this);
+		// Pi constructs Markdown with its output padding. A new message or a
+		// changed padding must not inherit the old slice's native Markdown slots.
+		if (!cache || cache.state !== state || cache.outputPad !== internals.outputPad) {
+			cache = { state, outputPad: internals.outputPad, slices: new Map() };
+			sliceCaches.set(this, cache);
+		}
+		const previousSlices = cache.slices;
+		const slices = new Map<number, AssistantSlice>();
+		cache.slices = slices;
 		let refresh = refreshes.get(this);
 		if (!refresh) {
-			refresh = () => this.invalidate();
+			// A fold refresh changes placement, not Markdown styling. Avoid Pi's
+			// full invalidation, which would drop the unchanged slices' render caches.
+			refresh = () => {
+				if (internals.lastMessage) update.call(this, internals.lastMessage);
+			};
 			refreshes.set(this, refresh);
 		}
 		state.refresh = refresh;
@@ -221,7 +248,14 @@ export function installActivityComponents(): () => void {
 		for (let index = 0; index < state.parts.length; index++) {
 			const part = state.parts[index];
 			const isFinal = fold?.finalMessageId === state.id && index >= fold.finalPartIndex;
-			if (fold && !isFinal && !process?.expanded) continue;
+			const previous = part.type === "text" ? previousSlices.get(part.index) : undefined;
+			if (fold && !isFinal && !process?.expanded) {
+				if (part.type === "text" && previous && message.content[part.index]?.type === "text") {
+					previous.attached = false;
+					slices.set(part.index, previous);
+				}
+				continue;
+			}
 			const container = fold && !isFinal ? body : internals.contentContainer;
 			if (fold?.finalMessageId === state.id && index === fold.finalPartIndex) {
 				container.addChild(new Spacer(1));
@@ -236,19 +270,36 @@ export function installActivityComponents(): () => void {
 			} else {
 				const block = message.content[part.index];
 				if (block?.type !== "text") continue;
-				const slice = new AssistantMessageComponent(
-					undefined,
-					true,
-					internals.markdownTheme,
-					internals.hiddenThinkingLabel,
-					internals.outputPad,
-					internals.markdownTransformers,
-					internals.messageId,
-					internals.timestamp,
-				);
-				nativeSlices.add(slice);
-				originalUpdate.call(slice, { ...message, content: [block], stopReason: "stop" }, isStreaming);
-				container.addChild((slice as unknown as AssistantInternals).contentContainer);
+				let slice = previous;
+				if (!slice) {
+					const component = new AssistantMessageComponent(
+						undefined,
+						true,
+						internals.markdownTheme,
+						internals.hiddenThinkingLabel,
+						internals.outputPad,
+						internals.markdownTransformers,
+						internals.messageId,
+						internals.timestamp,
+					);
+					slice = {
+						component,
+						content: (component as unknown as AssistantInternals).contentContainer,
+						text: block.text,
+						streaming: isStreaming,
+						attached: true,
+					};
+				}
+				// Calling Pi's native update on the same slice reuses its Markdown
+				// slot; skipping unchanged input also keeps its rendered line cache.
+				if (!previous || slice.text !== block.text || slice.streaming !== isStreaming) {
+					originalUpdate.call(slice.component, { ...message, content: [block], stopReason: "stop" }, isStreaming);
+					slice.text = block.text;
+					slice.streaming = isStreaming;
+				}
+				slice.attached = true;
+				slices.set(part.index, slice);
+				container.addChild(slice.content);
 			}
 		}
 		// Cancellation and length notices keep their native standalone presentation.
@@ -257,17 +308,34 @@ export function installActivityComponents(): () => void {
 		}
 	};
 	assistantPrototype.updateContent = update;
+	const invalidateAssistant = function (this: AssistantMessageComponent): void {
+		for (const slice of sliceCaches.get(this)?.slices.values() ?? []) {
+			// Pi only invalidates mounted children; hidden slices still need to
+			// see theme/etc. invalidation before they are shown again.
+			if (!slice.attached) slice.content.invalidate();
+		}
+		originalAssistantInvalidate.call(this);
+	};
+	assistantPrototype.invalidate = invalidateAssistant;
 
 	const display = function (this: ToolExecutionComponent): void {
 		originalDisplay.call(this);
 		const id = (this as unknown as ToolInternals).toolCallId;
-		if (!toolCallTurnMap.has(id)) return;
-		toolViews.set(id, {
-			render: (width) => originalRender.call(this, width),
-			handleMouse: (event: TuiMouseEvent) => originalMouse.call(this, event),
-			invalidate: () => this.invalidate(),
-			setExpanded: (value) => originalExpanded.call(this, value),
-		});
+		const turnId = toolCallTurnMap.get(id);
+		if (turnId === undefined) return;
+		let view = nativeToolViews.get(this);
+		if (!view) {
+			const region = createRenderedMouseRegion({
+				render: (width) => originalRender.call(this, width),
+				handleMouse: (event) => originalMouse.call(this, event),
+				invalidate: () => this.invalidate(),
+			}, (event, line) => handleBlankTurnClick(event, line, turnId));
+			// Native mouse dispatch runs first and retains its exact target/box
+			// coordinates. The fallback covers padding outside the child regions.
+			view = Object.assign(region, { setExpanded: (value: boolean) => originalExpanded.call(this, value) });
+			nativeToolViews.set(this, view);
+		}
+		toolViews.set(id, view);
 	};
 	toolInternals.updateDisplay = display;
 	const render = function (this: ToolExecutionComponent, width: number): readonly string[] {
@@ -319,6 +387,7 @@ export function installActivityComponents(): () => void {
 
 	return () => {
 		if (assistantPrototype.updateContent === update) assistantPrototype.updateContent = originalUpdate;
+		if (assistantPrototype.invalidate === invalidateAssistant) assistantPrototype.invalidate = originalAssistantInvalidate;
 		if (toolPrototype.render === render) toolPrototype.render = originalRender;
 		if (toolInternals.updateDisplay === display) toolInternals.updateDisplay = originalDisplay;
 		if (customPrototype.rebuild === customRebuild) customPrototype.rebuild = originalCustomRebuild;

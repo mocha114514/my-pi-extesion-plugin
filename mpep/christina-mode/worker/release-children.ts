@@ -173,6 +173,34 @@ export function probeWindowsReleaseProcesses(
 	};
 }
 
+export function probeWindowsReleaseScope(
+	root: string, writerPid: number, jobDir: string | undefined,
+	readMembers = windowsManagedChristinaMembers,
+): ReleaseProcesses | undefined {
+	const sample = () => jobDir === undefined ? new Map<number, string>() : readMembers(jobDir);
+	const powershell = path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+	const deadline = performance.now() + 11_000;
+	for (let attempt = 0; attempt < 2 && performance.now() < deadline; attempt++) {
+		// The supervisor consumes the request before enumerating the Job. A
+		// member exiting mid-sample can leave that nonce unanswered. Restart
+		// the whole proof with fresh requests, not an empty or old snapshot.
+		const beforeScan = sample();
+		if (!beforeScan) continue;
+		const timeout = Math.min(5_000, Math.floor(deadline - performance.now() - 1_500));
+		if (timeout <= 0) return;
+		const args = ["-NoProfile", "-NonInteractive", "-Command", windowsChildQuery(writerPid, beforeScan)];
+		const scan = spawnSync(powershell, args, {
+			encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, timeout, maxBuffer: 4 * 1024 * 1024,
+		});
+		if (scan.error || scan.status !== 0 || !scan.pid || scan.stderr.trim()) continue;
+		// Include work started during CIM, but join only proven instances.
+		const afterScan = sample();
+		if (!afterScan) continue;
+		const processes = probeWindowsReleaseProcesses(scan.stdout, root, writerPid, scan.pid, beforeScan, afterScan);
+		if (processes) return processes;
+	}
+}
+
 export function probeReleaseProcesses(posixGroups?: McpChildOwnership["posixGroups"]): ReleaseProcesses | undefined {
 	const scope = process.env.MPEP_CHRISTINA_PROCESS_SCOPE;
 	// A real christina worker without a registered scope cannot prove that its
@@ -187,18 +215,8 @@ export function probeReleaseProcesses(posixGroups?: McpChildOwnership["posixGrou
 	const root = process.env.SystemRoot;
 	if (!root || !path.isAbsolute(root) || (scope !== undefined && !scope.startsWith("win32:"))) return;
 	const jobDir = scope?.slice("win32:".length);
-	const beforeScan = jobDir === undefined ? new Map<number, string>() : windowsManagedChristinaMembers(jobDir);
-	if (!beforeScan) return;
-	const powershell = path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-	const args = ["-NoProfile", "-NonInteractive", "-Command", windowsChildQuery(process.pid, beforeScan)];
-	const scan = spawnSync(powershell, args, {
-		encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, timeout: 5_000, maxBuffer: 4 * 1024 * 1024,
-	});
-	if (scan.error || scan.status !== 0 || !scan.pid || scan.stderr.trim()) return;
-	// Include managed work started during the slower CIM scan. Join it to
-	// that scan only where the process instance can still be identified.
-	const afterScan = jobDir === undefined ? new Map<number, string>() : windowsManagedChristinaMembers(jobDir);
-	return afterScan && probeWindowsReleaseProcesses(scan.stdout, root, process.pid, scan.pid, beforeScan, afterScan);
+	if (jobDir !== undefined && !path.isAbsolute(jobDir)) return;
+	return probeWindowsReleaseScope(root, process.pid, jobDir);
 }
 
 export function classifyReleaseProcesses(processes: ReleaseProcesses | undefined, ownsMcpChild: (pid: number) => boolean): ChildStatus {

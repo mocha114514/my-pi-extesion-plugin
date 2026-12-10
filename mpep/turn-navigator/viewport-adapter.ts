@@ -1,6 +1,6 @@
 import { wrapMethod } from "../shared/method-wrappers.ts";
 import { t } from "../shared/i18n/index.ts";
-import { UserMessageComponent } from "@earendil-works/pi-coding-agent";
+import { SkillInvocationMessageComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import {
 	type Component,
 	Container,
@@ -14,7 +14,10 @@ import {
 	VStack,
 } from "@earendil-works/pi-tui";
 import { NavigationPanel, type NavigatorTheme, PromptPreview } from "./navigation-panel.ts";
-import { activeTurn, NAVIGATOR_COLUMNS, navigationBand, type TurnAnchor } from "./turn-index.ts";
+import { activeTurn, NAVIGATOR_COLUMNS, type TurnAnchor } from "./turn-index.ts";
+
+const MIN_RAIL_WIDTH = 20;
+const MIN_RAIL_ROWS = 3; // Both arrows and at least one turn marker.
 
 interface Rect {
 	x: number;
@@ -32,12 +35,17 @@ interface LayoutBox {
 	scrollContentLines?: readonly string[];
 }
 
-// Pi 1.8.0 exposes widget and overlay APIs, but not the interactive transcript
-// layout or its turn anchors. Keep the fullscreen renderer access in this adapter.
+// Pi exposes widget and overlay APIs, but not the interactive transcript layout or its turn anchors.
+// Keep the Pi 1.9.0 fullscreen renderer access in this adapter.
 interface FullscreenInternals {
 	layoutRoot?: Component;
-	currentLayout?: { root: LayoutBox; primaryScrollView?: ScrollView };
+	currentLayout?: {
+		root: LayoutBox;
+		primaryScrollView?: ScrollView;
+		renderCache: Map<Component, Map<number, readonly string[]>>;
+	};
 	doRender(): void;
+	requestViewRender(): void;
 	handleViewportInput(data: string): { consume?: boolean } | undefined;
 	isOverlayFocused(): boolean;
 }
@@ -90,11 +98,13 @@ class ViewportAttachment {
 	private readonly keys = new WeakMap<Component, number>();
 	private nextKey = 0;
 	private anchors: readonly TurnAnchor[] = [];
+	private indexedOutput: { width: number; lines: readonly string[] } | undefined;
+	private railHasRoom = true;
 	private panelRect: Rect | undefined;
 	private preview: OverlayHandle | undefined;
 	private previewTimer: ReturnType<typeof setTimeout> | undefined;
 	private pendingPreview: number | undefined;
-	private selectedKey: number | undefined;
+	private selection: { key: number; index: number; top: number } | undefined;
 	private scrollbar: ScrollViewScrollbar;
 	private disposed = false;
 
@@ -112,22 +122,35 @@ class ViewportAttachment {
 			theme: options.theme,
 			jump: (index) => this.jump(index),
 			preview: (index, row) => this.showPreview(index, row),
-			redraw: () => tui.requestRender(),
+			redraw: () => this.redrawPanel(),
 		});
 		this.row = new HStack([
 			{ component: this.scrollView, basis: 0, grow: 1, shrink: 1, minSize: 1 },
-			{ component: this.panel, basis: NAVIGATOR_COLUMNS, shrink: 0, visible: ({ width }) => width >= 20 },
+			{
+				component: this.panel,
+				basis: NAVIGATOR_COLUMNS,
+				shrink: 0,
+				visible: ({ width, height }) => this.canShowRail(width, height),
+			},
 		]);
 		entries[entryIndex] = { ...this.originalEntry, component: this.row };
 		root.children[entryIndex] = this.row;
 		const setScrollbar = this.scrollView.setScrollbar;
-		setScrollbar.call(this.scrollView, "hidden");
+		const syncScrollbar = () => {
+			const { columns, rows } = tui.terminal;
+			const mode = this.canShowRail(columns, rows) ? "hidden" : this.scrollbar;
+			if (this.scrollView.scrollbar === mode) return;
+			// ScrollView.render() pads the cached output differently in "always" mode.
+			this.internals.currentLayout?.renderCache.delete(this.scrollView);
+			setScrollbar.call(this.scrollView, mode);
+		};
 		this.replace(this.scrollView, "setScrollbar", (mode: ScrollViewScrollbar) => {
 			this.scrollbar = mode;
-			setScrollbar.call(this.scrollView, "hidden");
+			syncScrollbar();
 		});
 		const render = this.internals.doRender;
 		this.replace(this.internals, "doRender", () => {
+			syncScrollbar();
 			render.call(tui);
 			if (!this.disposed) this.sync();
 		});
@@ -151,13 +174,30 @@ class ViewportAttachment {
 		});
 	}
 
+	private canShowRail(width: number, height: number): boolean {
+		return width >= MIN_RAIL_WIDTH && height >= MIN_RAIL_ROWS && this.railHasRoom;
+	}
+
+	private redrawPanel(): void {
+		// Pi reuses cached leaf output on viewport-only frames, so evict just this leaf.
+		this.internals.currentLayout?.renderCache.delete(this.panel);
+		this.internals.requestViewRender();
+	}
+
 	private indexTurns(width: number, height: number): TurnAnchor[] {
 		const anchors: TurnAnchor[] = [];
 		const visit = (component: Component, row: number, renderedHeight: number): boolean => {
 			if (renderedHeight === 0) return true;
+			let text: string | undefined;
 			if (component instanceof UserMessageComponent) {
-				const text = (component as unknown as { text?: unknown }).text;
+				text = (component as unknown as { text?: string }).text;
 				if (typeof text !== "string") return false;
+			} else if (component instanceof SkillInvocationMessageComponent) {
+				const skill = (component as unknown as { skillBlock?: { name: string; userMessage?: string } }).skillBlock;
+				// Pi adds a separate user component for paired skills; that is the turn anchor.
+				if (skill && !skill.userMessage) text = `[skill] ${skill.name}`;
+			}
+			if (text !== undefined) {
 				let key = this.keys.get(component);
 				if (key === undefined) {
 					key = this.nextKey++;
@@ -195,35 +235,47 @@ class ViewportAttachment {
 		const layout = this.internals.currentLayout;
 		if (!layout || layout.primaryScrollView !== this.scrollView) return;
 		const scrollBox = findBox(layout.root, this.scrollView);
+		if (!scrollBox) return;
+		const railHasRoom = scrollBox.clip.height >= MIN_RAIL_ROWS;
+		if (railHasRoom !== this.railHasRoom) {
+			// Stack visibility receives terminal dimensions, not the measured transcript height.
+			this.railHasRoom = railHasRoom;
+			this.internals.requestViewRender();
+		}
+		const { scrollTop, viewportHeight, isFollowingEnd } = this.scrollView;
+		if (this.selection && (this.selection.top !== scrollTop || isFollowingEnd)) this.selection = undefined;
 		const panelBox = findBox(layout.root, this.panel);
-		if (!scrollBox || !panelBox?.clip.width) {
+		if (!panelBox?.clip.width || !railHasRoom) {
 			this.panelRect = undefined;
+			this.panel.leave();
 			this.hidePreview();
 			return;
 		}
-		// Anchors first: the band height depends on how many markers must fit on one line each.
-		this.anchors = this.indexTurns(
-			this.scrollView.getContentWidth(scrollBox.rect.width),
-			scrollBox.scrollContentLines?.length ?? 0,
-		);
-		const band = navigationBand(panelBox.clip.height, this.anchors.length);
-		this.panelRect = { ...panelBox.clip, y: panelBox.clip.y + band.top, height: band.height };
-		let active = activeTurn(this.anchors, this.scrollView.scrollTop, this.scrollView.viewportHeight);
-		const maxTop = Math.max(0, (scrollBox.scrollContentLines?.length ?? 0) - this.scrollView.viewportHeight);
-		const selected = this.anchors.findIndex((anchor) => anchor.key === this.selectedKey);
-		if (selected >= 0 && this.anchors[selected].row > maxTop && this.scrollView.scrollTop === maxTop) {
-			// A short final prompt cannot reach the top; keep the explicitly selected, visible target active.
-			active = selected;
-		} else {
-			this.selectedKey = undefined;
-			// Scrolled to the very end: the last turn owns the transcript tail even when its
-			// header can never cross the focus line (short final turn / streaming follow).
-			if (this.scrollView.scrollTop >= maxTop && this.anchors.length > 0) active = this.anchors.length - 1;
+		const lines = scrollBox.scrollContentLines;
+		const width = this.scrollView.getContentWidth(scrollBox.rect.width);
+		if (lines && (lines !== this.indexedOutput?.lines || width !== this.indexedOutput?.width)) {
+			// The viewport reuses this exact transcript array on scroll-only frames. A new
+			// array can also signal changed turn boundaries at the same total line count.
+			this.anchors = this.indexTurns(width, lines.length);
+			this.indexedOutput = { width, lines };
+			if (this.selection) {
+				const { key } = this.selection;
+				const index = this.anchors.findIndex((anchor) => anchor.key === key);
+				this.selection = index < 0 ? undefined : { ...this.selection, index };
+			}
 		}
+		const maxTop = Math.max(0, (lines?.length ?? 0) - viewportHeight);
+		// Without an explicit selection, the last turn owns the end, even if its header
+		// is too short to cross the focus line.
+		const active =
+			this.selection?.index ??
+			(scrollTop >= maxTop ? this.anchors.length - 1 : activeTurn(this.anchors, scrollTop, viewportHeight));
 		if (this.panel.update(this.anchors, active, panelBox.clip.height)) {
 			this.hidePreview();
-			this.tui.requestRender();
+			this.redrawPanel();
 		}
+		const band = this.panel.markerBand;
+		this.panelRect = { ...panelBox.clip, y: panelBox.clip.y + band.top, height: band.height };
 		if (this.internals.isOverlayFocused()) {
 			this.panel.leave();
 			this.hidePreview();
@@ -234,9 +286,11 @@ class ViewportAttachment {
 		const target = this.anchors[index];
 		if (!target) return;
 		this.hidePreview();
-		this.selectedKey = target.key;
 		this.scrollView.scrollTo(target.row, { disableFollow: true });
-		this.tui.requestRender();
+		// Distinct anchors can land on the same offset, and nearby turns may already
+		// cross the focus line. Keep the clicked anchor at the actual clamped landing.
+		this.selection = { key: target.key, index, top: this.scrollView.scrollTop };
+		this.internals.requestViewRender();
 	}
 
 	private showPreview(index: number | undefined, row = 0): void {
@@ -293,7 +347,6 @@ class ViewportAttachment {
 			this.hidePreview();
 		}
 		if (!motion) {
-			if ((button & 64) !== 0) this.selectedKey = undefined;
 			this.hidePreview();
 			if (insidePreview) this.tui.renderNow();
 		}
@@ -329,7 +382,12 @@ export function installNavigator(options: NavigatorOptions): { attach(tui: TUI):
 		const index = Array.isArray(entries)
 			? entries.findIndex((entry) => entry.component instanceof ScrollView && entry.component.primary)
 			: -1;
-		if (index < 0 || typeof internals.doRender !== "function" || typeof internals.handleViewportInput !== "function") {
+		if (
+			index < 0 ||
+			typeof internals.doRender !== "function" ||
+			typeof internals.requestViewRender !== "function" ||
+			typeof internals.handleViewportInput !== "function"
+		) {
 			if (!reported) options.error(t("navigator.unsupported"));
 			reported = true;
 			return false;

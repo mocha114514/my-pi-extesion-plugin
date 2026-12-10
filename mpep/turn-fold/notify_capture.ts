@@ -48,13 +48,19 @@ const pendingBatches = new Set<CapturedBatch>();
 const patchSlot = Symbol.for("mpep.turn-fold.notify-capture");
 const patches = globalThis as unknown as Record<symbol, (() => void) | undefined>;
 
-/** Undo a capture: the components render in place again and the fold drops the record. */
-function release(batch: CapturedBatch): void {
+function restoreBatch(batch: CapturedBatch): void {
 	for (let index = 0; index < batch.components.length; index++) {
-		batch.components[index].render = batch.originals[index];
-		suppressed.delete(batch.components[index]);
+		const component = batch.components[index];
+		component.render = batch.originals[index];
+		component.invalidate();
+		suppressed.delete(component);
 	}
 	pendingBatches.delete(batch);
+}
+
+/** Undo a capture: the components render in place again and the fold drops the record. */
+function release(batch: CapturedBatch): void {
+	restoreBatch(batch);
 	if (batch.group) {
 		const index = batch.group.activities.indexOf(batch.record);
 		if (index >= 0) batch.group.activities.splice(index, 1);
@@ -64,12 +70,12 @@ function release(batch: CapturedBatch): void {
 
 /** Release pending notification batches whose run ended without creating an assistant host. */
 export function releasePendingNotifications(): void {
-	for (const batch of pendingBatches) {
-		for (let index = 0; index < batch.components.length; index++) {
-			batch.components[index].render = batch.originals[index];
-			suppressed.delete(batch.components[index]);
-		}
-	}
+	for (const batch of pendingBatches) release(batch);
+}
+
+/** A new transcript cannot reuse transient notifications or their old fold hosts. */
+export function resetNotifyCapture(): void {
+	suppressed.clear();
 	pendingBatches.clear();
 }
 
@@ -125,8 +131,8 @@ export function installNotifyCapture(): () => void {
 
 	const dispose = () => {
 		if (modePrototype.showStatus === showStatus) modePrototype.showStatus = originalShowStatus;
-		releasePendingNotifications();
-		suppressed.clear();
+		for (const batch of new Set(suppressed.values())) restoreBatch(batch);
+		resetNotifyCapture();
 		if (patches[patchSlot] === dispose) delete patches[patchSlot];
 	};
 	patches[patchSlot] = dispose;

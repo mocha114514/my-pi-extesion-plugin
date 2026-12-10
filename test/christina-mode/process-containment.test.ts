@@ -96,7 +96,7 @@ function fixture(t: TestContext) {
 	Object.assign(process.env, env);
 	const restoreEntry = setChristinaPiEntryForTest(entry);
 	const cleanups: (() => void)[] = [];
-	t.after(() => {
+	t.after(async () => {
 		try {
 			for (const cleanup of cleanups) cleanup();
 		} finally {
@@ -105,7 +105,9 @@ function fixture(t: TestContext) {
 				if (value === undefined) delete process.env[key];
 				else process.env[key] = value;
 			}
-			fs.rmSync(dir, { force: true, recursive: true, maxRetries: 5 });
+			// On Windows the native Job helper can briefly hold fixture files
+			// after the writer's exit. Wait for those handles before teardown fails.
+			await fs.promises.rm(dir, { force: true, recursive: true, maxRetries: 10, retryDelay: 150 });
 		}
 	});
 	return {

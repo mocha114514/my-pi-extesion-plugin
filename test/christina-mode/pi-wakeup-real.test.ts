@@ -3,15 +3,17 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createAssistantMessageEventStream, getSystemMessageText, type AssistantMessage, type Message } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, getCurrentSystemPrompt, type AssistantMessage, type Message } from "@earendil-works/pi-ai";
 import { getModel } from "@earendil-works/pi-ai/compat";
 import {
-	createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
-	type ExtensionUIContext,
+	createAgentSession, createCodemodeExtension, createMcpExtension,
+	DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
+import { createInMemoryTransportPair } from "@earendil-works/pi-mcp/testing";
 
-const EARLIER = "\n\nEarlier extension text";
-const LATER = "\n\nLater extension text";
+const EARLIER = "Earlier extension text";
+const LATER = "Later extension text";
+const POLICY_SECTION = "christina-mode-wakeup-policy";
 const NOTICE_TYPE = "mpep-christina-notice";
 
 function textOf(messages: Message[]): string {
@@ -45,13 +47,26 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 	const { default: christina } = await import("../../mpep/christina-mode/index.ts");
 	const { getSharedLifecycle } = await import("../../mpep/christina-mode/foreground-lifecycle.ts");
 	const { buildRosterReadyEvent } = await import("../../mpep/christina-mode/protocol.ts");
+	// Leave the in-memory server connecting, so Pi must list it in mcp_servers
+	// rather than folding it into the registered tools in codemode.
+	const pendingMcp = createInMemoryTransportPair();
+	t.after(() => pendingMcp.server.close());
+	await pendingMcp.server.start();
 	const resourceLoader = new DefaultResourceLoader({
 		cwd: root, agentDir: root, noExtensions: true, noSkills: true, noPromptTemplates: true,
 		noThemes: true, noContextFiles: true, systemPrompt: "Fixture base system prompt",
 		extensionFactories: [
-			pi => { pi.on("before_agent_start", event => ({ systemPrompt: event.systemPrompt + EARLIER })); },
+			pi => { pi.on("before_agent_start", event => { event.systemPromptOptions.sections.earlier = EARLIER; }); },
 			christina,
-			pi => { pi.on("before_agent_start", event => ({ systemPrompt: event.systemPrompt + LATER })); },
+			createCodemodeExtension({ mode: "only" }),
+			createMcpExtension({
+				loadConfig: () => ({
+					servers: [{ name: "pending-docs", config: { command: "fixture", exposure: "codemode" }, source: "test" }],
+					errors: [],
+				}),
+				createTransport: () => pendingMcp.client,
+			}),
+			pi => { pi.on("before_agent_start", event => { event.systemPromptOptions.sections.later = LATER; }); },
 		],
 	});
 	await resourceLoader.reload();
@@ -75,15 +90,14 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 		await Promise.all(shared.retiringFleets.values());
 	};
 
-	const requests: Array<{ prompt: string | undefined; text: string }> = [];
+	const requests: Array<{ prompt: string; text: string }> = [];
 	const errors: string[] = [];
 	let holdNext = false;
 	// Replace only the provider transport: Pi still runs its real prompt,
 	// extension runner, context transform, queues and settlement events.
 	session.agent.streamFunction = (model, context) => {
-		const system = context.messages[0];
 		requests.push({
-			prompt: system?.role === "system" ? getSystemMessageText(system) : undefined,
+			prompt: getCurrentSystemPrompt(context.messages),
 			text: textOf(context.messages.filter(message => message.role !== "system")),
 		});
 		const response = createAssistantMessageEventStream();
@@ -125,11 +139,14 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 	await session.prompt("first user prompt");
 	const prompt = requests[0]?.prompt;
 	assert.ok(prompt);
-	assert.match(prompt, /Earlier extension text\n\n<Christina_mode>/);
-	assert.ok(prompt.endsWith(LATER));
-	assert.doesNotMatch(session.systemPrompt, /<Christina_mode>/, "Pi clears the run-local override on settlement");
+	assert.match(prompt, /<earlier>\nEarlier extension text\n<\/earlier>/);
+	assert.match(prompt, /<christina-mode-wakeup-policy>\n<Christina_mode>[\s\S]*?<\/christina-mode-wakeup-policy>/);
+	assert.match(prompt, /<codemode>[\s\S]*?<\/codemode>/);
+	assert.match(prompt, /<mcp_servers>[\s\S]*?mcp__pending_docs[\s\S]*?<\/mcp_servers>/);
+	assert.match(prompt, /<later>\nLater extension text\n<\/later>/);
+	assert.doesNotMatch(session.systemPrompt, /<Christina_mode>/, "the section is not part of Pi's base prompt");
 
-	// Pi 1.8 runs before_agent_start for an idle custom trigger, just as for user input.
+	// Pi runs before_agent_start for an idle custom trigger, just as for user input.
 	await session.sendCustomMessage({ customType: "other", content: "unrelated", display: false }, { triggerTurn: true });
 	assert.equal(requests[1]?.prompt, prompt);
 	await wakeupAndWaitForSettled("idle-worker");
@@ -160,6 +177,8 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 	const wakeupNotices = entries.filter(entry => entry.type === "custom_message" && entry.customType === NOTICE_TYPE &&
 		typeof entry.content === "string" && /Live workers: (idle|steered)-worker\./.test(entry.content));
 	assert.equal(wakeupNotices.length, 2, "each triggered wakeup is persisted once");
-	assert.doesNotMatch(JSON.stringify(entries), /<Christina_mode>|<christina-mode-wakeup-policy>/, "policy is request-only");
+	assert.equal(entries.filter(entry => entry.type === "message" && entry.message.role === "system" &&
+		entry.message.sections?.[POLICY_SECTION]).length, 1, "Pi records a section patch, not one full override per request");
+	assert.doesNotMatch(JSON.stringify(wakeupNotices), /<christina-mode-wakeup-policy>/, "notices never store an inline policy block");
 	assert.deepEqual(errors, []);
 });

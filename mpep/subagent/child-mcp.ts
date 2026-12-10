@@ -120,7 +120,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			});
 			reporters.set(scoped, report);
 			try {
-				const autoActivate = event === "session_start" || event === "mcp_servers_change";
+				// Pi 1.9 checks discovery again after waiting for direct servers,
+				// since a connected server can have tools demoted to codemode.
+				const autoActivate = event === "session_start" || event === "mcp_servers_change" || event === "before_agent_start";
 				const result = await discoveryActivation.run(autoActivate, () => handler(payload, scoped));
 				if (event === "session_start" && generation && configured.has(scoped)) registry.markStarted(generation);
 				return result;

@@ -25,7 +25,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (request.id === undefined) return;
   const result = request.method === 'initialize'
     ? { protocolVersion: request.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' } }
-    : { tools: [{ name: 'sample', inputSchema: { type: 'object' } }] };
+    : { tools: [{ name: 'sample', inputSchema: JSON.parse(process.argv[1]) }] };
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }) + '\\n');
 });`;
 
@@ -39,7 +39,10 @@ function setEnv(t, key, value) {
 	});
 }
 
-function fixture(t, { exposure = "deferred", autoEnableCodemode, server = "selected", assetOverride = false }) {
+function fixture(t, {
+	exposure = "deferred", autoEnableCodemode, server = "selected", assetOverride = false,
+	inputSchema = { type: "object" },
+}) {
 	const cwd = mkdtempSync(join(tmpdir(), "mpep-mcp-test-"));
 	const sessions = [];
 	fixtures.set(t, sessions);
@@ -73,7 +76,11 @@ function fixture(t, { exposure = "deferred", autoEnableCodemode, server = "selec
 	writeFileSync(join(cwd, "mcp.json"), JSON.stringify({
 		autoEnableCodemode,
 		mcpServers: {
-			[server]: { command: process.execPath, args: ["--input-type=module", "-e", stdioServer], exposure },
+			[server]: {
+				command: process.execPath,
+				args: ["--input-type=module", "-e", stdioServer, JSON.stringify(inputSchema)],
+				exposure,
+			},
 		},
 	}));
 	return cwd;
@@ -124,7 +131,16 @@ async function start(t, cwd, options = {}) {
 		uiContext: { ...session._extensionRunner.getUIContext(), notify: (message) => notifications.push(message) },
 	});
 	assert.deepEqual(hookErrors, []);
-	return { session, notifications };
+	return { session, notifications, hookErrors };
+}
+
+async function beforeAgentStart({ session, hookErrors }) {
+	// Run Pi's actual hook dispatch without making a model request.
+	await session._extensionRunner.emitBeforeAgentStart(
+		{ messageType: "user", prompt: "fixture prompt" },
+		session._baseSystemPromptOptions,
+	);
+	assert.deepEqual(hookErrors, []);
 }
 
 const rpcTimeout = { timeout: 20_000 };
@@ -189,6 +205,26 @@ test("Pi 1.8: selected direct MCP tools are active under an allowlist and retain
 	for (const name of unrelated) assert.ok(!all(session).includes(name));
 });
 
+for (const explicitOff of [false, true]) {
+	test(`Pi 1.9: undeclarable direct MCP tool is demoted with codemode ${explicitOff ? "explicitly off" : "available"}`, rpcTimeout, async (t) => {
+		const cwd = fixture(t, {
+			exposure: "direct",
+			inputSchema: { type: "object", properties: { "$query": { type: "string" } } },
+		});
+		const run = await start(t, cwd, {
+			paths: [...discovery, bridge, guard], tools: explicitOff ? ["-codemode"] : ["read"],
+		});
+		const { session, notifications } = run;
+		assert.ok(!session.getActiveToolNames().includes("codemode"), "direct config does not activate codemode at session start");
+		await beforeAgentStart(run);
+		assert.equal(session.getAllTools().find(({ name }) => name === selected)?.exposure, "codemode");
+		assert.ok(!session.getActiveToolNames().includes(selected), "demoted tool is not declared directly");
+		assert.ok(session.getCallableToolNames().includes(selected), "demoted tool remains callable from scripts");
+		assert.equal(session.getActiveToolNames().includes("codemode"), !explicitOff);
+		assert.equal(notifications.filter((message) => reachabilityWarning.test(message)).length, explicitOff ? 1 : 0);
+	});
+}
+
 for (const { name, exposure, autoEnableCodemode, tools, excludeTools, customTools, active, unavailable, onDemand, diagnostic } of [
 	{
 		name: "a final -tool_search stays initially off but can be activated on demand",
@@ -222,15 +258,20 @@ for (const { name, exposure, autoEnableCodemode, tools, excludeTools, customTool
 		customTools: [tool("codemode", { reachesTools: () => "all" })],
 	},
 ]) {
-	test(`Pi 1.8: ${name}`, rpcTimeout, async (t) => {
+	test(`Pi 1.9: ${name}`, rpcTimeout, async (t) => {
 		const cwd = fixture(t, { exposure, autoEnableCodemode });
-		const { session, notifications } = await start(t, cwd, {
+		const run = await start(t, cwd, {
 			paths: [...discovery, bridge, guard], tools, excludeTools, customTools,
 		});
+		const { session, notifications } = run;
 		await expectRegistered(session, selected);
-		assert.deepEqual(session.getActiveToolNames().filter((name) => ["tool_search", "codemode"].includes(name)), active ?? []);
+		const activeDiscovery = () => session.getActiveToolNames().filter((name) => ["tool_search", "codemode"].includes(name));
+		assert.deepEqual(activeDiscovery(), active ?? []);
+		await beforeAgentStart(run);
+		assert.deepEqual(activeDiscovery(), active ?? []);
 		for (const name of unavailable ?? []) assert.ok(!all(session).includes(name), `${name} remains registered`);
 		session.setActiveToolsByName([...session.getActiveToolNames(), ...(onDemand ?? []), ...(unavailable ?? [])]);
+		await beforeAgentStart(run);
 		for (const name of onDemand ?? []) assert.ok(session.getActiveToolNames().includes(name), `${name} cannot be activated`);
 		for (const name of unavailable ?? []) assert.ok(!session.getActiveToolNames().includes(name), `${name} can be activated despite a hard denial`);
 		const warnings = notifications.filter((message) => reachabilityWarning.test(message));

@@ -10,9 +10,18 @@ export interface CookedTurn {
 	assistant?: AssistantEntry;
 }
 
-function isFinalReply(message: AssistantMessage): boolean {
-	return message.stopReason !== "pending" && message.stopReason !== "toolUse" &&
-		!message.content.some((block) => block.type === "toolCall");
+type ReplyOutcome = "completed" | "failed" | "aborted";
+
+function replyOutcome(message: AssistantMessage): ReplyOutcome | undefined {
+	switch (message.stopReason) {
+		// A partial tool call doesn't make a failed or cancelled response a tool step.
+		case "error": return "failed";
+		case "aborted": return "aborted";
+		case "stop":
+		case "length":
+			return message.content.some((block) => block.type === "toolCall") ? undefined : "completed";
+		default: return undefined;
+	}
 }
 
 /** Derive rounds from the active branch, without storing another history or duration cache. */
@@ -26,7 +35,7 @@ export function collectTurns(entries: readonly SessionEntry[]): CookedTurn[] {
 			// After a completed reply, hold the next custom message as a possible
 			// start until an assistant reply confirms it. Before the initial reply
 			// or between tool calls and replies, keep it in the existing round.
-			if (!current || (current.assistant && isFinalReply(current.assistant.message))) {
+			if (!current || (current.assistant && replyOutcome(current.assistant.message))) {
 				pendingCustom ??= entry;
 			}
 			continue;
@@ -48,13 +57,16 @@ export function collectTurns(entries: readonly SessionEntry[]): CookedTurn[] {
 	return turns;
 }
 
-export function elapsedForTurn(turn: CookedTurn | undefined): number | undefined {
+export function timingForTurn(turn: CookedTurn | undefined): { outcome: ReplyOutcome; elapsedMs: number } | undefined {
 	const assistant = turn?.assistant;
-	if (!turn || !assistant || !isFinalReply(assistant.message)) return undefined;
+	if (!turn || !assistant) return undefined;
+	const outcome = replyOutcome(assistant.message);
+	if (!outcome) return undefined;
+
 	// Outer entry timestamps are written at message_end. Inner message timestamps can
 	// mark request creation/queueing and would omit generation or include queue wait.
-	const elapsed = Date.parse(assistant.timestamp) - Date.parse(turn.start.timestamp);
-	return Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : undefined;
+	const elapsedMs = Date.parse(assistant.timestamp) - Date.parse(turn.start.timestamp);
+	return Number.isFinite(elapsedMs) && elapsedMs >= 0 ? { outcome, elapsedMs } : undefined;
 }
 
 /** Match the text Pi passes to UserMessageComponent, including expanded skill prompts. */

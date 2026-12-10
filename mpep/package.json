@@ -11,6 +11,11 @@
     "openai": "6.40.0",
     "ws": "8.21.3"
   },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
   "keywords": [
     "pi-package"
   ],
@@ -28,7 +33,6 @@
       "./statusline.ts",
       "./tps.ts",
       "./turn-notify/index.ts",
-      "./theme-distributor.ts",
       "./usage/index.ts",
       "./compact-forewarn/index.ts",
       "./drop-useless-reasoning-item-before-compact/index.ts",
@@ -39,8 +43,11 @@
       "./responses-ws/index.ts",
       "./responses-OpenAI-offical-search/index.ts",
       "./tips/index.ts",
-      "./delete-guard/index.ts",
-      "./christina-mode/index.ts"
+      "./christina-mode/index.ts",
+      "./delete-guard/index.ts"
+    ],
+    "themes": [
+      "./themes"
     ]
   }
 }

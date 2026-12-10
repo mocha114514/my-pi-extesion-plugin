@@ -202,8 +202,8 @@ export function buildInheritedCliArgs(
 				trailingFlags.push(arg);
 			}
 		} else if (arg.startsWith("--")) {
-			// Forward extension-registered flags (including `--extension=...`, `--skill=...`,
-			// `--ssh`, `--plan`) identically to Pi's parseArgs.
+			// Forward extension flags using Pi's unknown-option grammar. Built-in
+			// resource flags such as --extension and --skill require separate values.
 			if (arg.includes("=")) {
 				args.push(arg);
 			} else if (BUILTIN_VALUE_LONG_FLAGS.has(arg) && i === argv.length - 1) {

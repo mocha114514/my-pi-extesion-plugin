@@ -34,7 +34,7 @@ interface PanelOptions {
 	rows(): number;
 	matches(data: string, action: PanelKey): boolean;
 	// The controller persists changes and updates items only after a successful write.
-	change(changes: Record<string, boolean>, toggledId?: string): void;
+	change(changes: Record<string, boolean>): void;
 	close(): void;
 }
 
@@ -278,7 +278,7 @@ export class ManagerPanel implements Component {
 		const { items } = this.options;
 		const item = items[this.selectedIndex];
 		if (item) {
-			this.options.change({ [item.id]: !item.enabled }, item.id);
+			this.options.change({ [item.id]: !item.enabled });
 		} else {
 			const action = this.selectedIndex - items.length;
 			if (action === 2) this.close();

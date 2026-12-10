@@ -46,6 +46,15 @@ export function markRunStart(): void {
 
 export function markRunEnd(): void {
 	isRunActive = false;
+	// Pending custom items have no visible fold host. Removing only their claims
+	// lets the original chat components paint them again on Pi's settlement frame.
+	for (const { activity } of pendingActivities) {
+		if (activity.type === "custom" && customClaims.get(activity.key) === activity) {
+			customClaims.delete(activity.key);
+		} else if (activity.type === "customEntry" && customEntryClaims.get(activity.id) === activity) {
+			customEntryClaims.delete(activity.id);
+		}
+	}
 	pendingActivities = [];
 }
 
@@ -57,7 +66,7 @@ export function hasPendingActivities(): boolean {
 	return pendingActivities.length > 0;
 }
 
-export function resetTurnState(): void {
+export function resetTurnState(expanded = false): void {
 	resetProcessFolds();
 	turnStates.clear();
 	toolCallTurnMap.clear();
@@ -72,7 +81,7 @@ export function resetTurnState(): void {
 	activeGroup = undefined;
 	nextMessageId = 0;
 	nextGroupId = 0;
-	liveState.globalExpanded = false;
+	liveState.globalExpanded = expanded;
 }
 
 export function getMessageState(message: AssistantMessage): MessageState | undefined {
@@ -405,8 +414,10 @@ export function finishAssistant(message: AssistantMessage): void {
 export function syncFromSessionHistory(
 	entries: readonly { type: string; message?: unknown }[],
 	isRunning = false,
+	expanded = false,
 ): void {
-	resetTurnState();
+	resetTurnState(expanded);
+	isRunActive = isRunning;
 	for (let index = 0; index < entries.length; index++) {
 		const entry = entries[index];
 		if (entry.type === "compaction") {
@@ -423,14 +434,14 @@ export function syncFromSessionHistory(
 			// message_start path. Without this check the replay splits a fold at
 			// every invisible message that the live path correctly ignored.
 			const display = (entry as { display?: boolean }).display;
-			if (display !== false && !claimHistoryCustomMessage(entry, entries, index)) {
+			if (display !== false && !claimHistoryCustomMessage(entry, entries, index, isRunning)) {
 				sealActiveGroup();
 				completeProcessFolds();
 			}
 			continue;
 		} else if (entry.type === "custom") {
 			// Custom entries never act as boundaries; they only join a group mid-run.
-			claimHistoryCustomEntry(entry, entries, index);
+			claimHistoryCustomEntry(entry, entries, index, isRunning);
 			continue;
 		}
 		if (entry.type !== "message" || !entry.message || typeof entry.message !== "object" || !("role" in entry.message))
@@ -451,16 +462,19 @@ export function syncFromSessionHistory(
 		}
 	}
 	if (!isRunning) endLiveCollection();
+	setAllProcessFoldsExpanded(expanded);
 }
 
 /**
  * Shared mid-run test for history rebuild: the painted order must show more assistant
  * activity after this entry (steered/deferred content always re-enters the loop).
- * A trailing entry was appended while idle and keeps its standalone rendering.
+ * An active rebuild can also include trailing drafts already committed by Pi.
+ * They may still bind to the next assistant, or return to the chat at settlement.
  */
 function hasFollowingAssistant(
 	entries: readonly { type: string; message?: unknown }[],
 	index: number,
+	isRunning: boolean,
 ): boolean {
 	for (let i = index + 1; i < entries.length; i++) {
 		const next = entries[i];
@@ -472,16 +486,17 @@ function hasFollowingAssistant(
 		if (role === "toolResult" || role === "system") continue;
 		return role === "assistant";
 	}
-	return false;
+	return isRunning;
 }
 
 function claimHistoryCustomMessage(
 	entry: { type: string; message?: unknown },
 	entries: readonly { type: string; message?: unknown }[],
 	index: number,
+	isRunning: boolean,
 ): boolean {
 	const custom = entry as { display?: boolean; customType?: string; timestamp?: string };
-	if (custom.display === false || !hasFollowingAssistant(entries, index)) return false;
+	if (custom.display === false || !hasFollowingAssistant(entries, index, isRunning)) return false;
 	const record: CustomMessageRecord = {
 		type: "custom",
 		key: customMessageKey(custom.customType, Date.parse(custom.timestamp ?? "") || 0),
@@ -507,9 +522,10 @@ function claimHistoryCustomEntry(
 	entry: { type: string; message?: unknown },
 	entries: readonly { type: string; message?: unknown }[],
 	index: number,
+	isRunning: boolean,
 ): boolean {
 	const custom = entry as { id?: string };
-	if (!custom.id || !hasFollowingAssistant(entries, index)) return false;
+	if (!custom.id || !hasFollowingAssistant(entries, index, isRunning)) return false;
 	const record: CustomEntryRecord = {
 		type: "customEntry",
 		id: custom.id,

@@ -21,13 +21,10 @@ interface RegionState {
 	expanded: boolean;
 }
 
-/** Children already wrapped; a rebuild creates fresh component instances. */
-const gated = new WeakSet<Component>();
+const gated = new WeakMap<Component, { region: RegionState; render: Component["render"] }>();
+const regions = new WeakMap<Component, RegionState>();
 /** Marks our header so re-installs can remove a stale copy before re-adding. */
 const headerMarker = Symbol("mpep.turn-fold.retained-region-header");
-
-let lastBanner: Component | undefined;
-let state: RegionState = { expanded: false };
 
 function isRegionHeader(component: Component): boolean {
 	return (component as unknown as Record<symbol, unknown>)[headerMarker] === true;
@@ -35,10 +32,14 @@ function isRegionHeader(component: Component): boolean {
 
 /** Collapse a region child to zero lines while the region is folded. */
 function gateChild(child: Component, region: RegionState): void {
-	if (gated.has(child)) return;
-	gated.add(child);
-	const original = child.render.bind(child);
-	child.render = (width: number) => (region.expanded ? original(width) : []);
+	const existing = gated.get(child);
+	if (existing) {
+		existing.region = region;
+		return;
+	}
+	const original = { region, render: child.render };
+	gated.set(child, original);
+	child.render = (width) => (original.region.expanded ? original.render.call(child, width) : []);
 }
 
 function createRegionHeader(region: RegionState, refresh: () => void): Component & { setExpanded: (expanded: boolean) => void } {
@@ -96,34 +97,37 @@ interface RenderHost {
  * renderSessionEntries pass; safe to re-run because rebuilt sessions create
  * new component instances and any stale header is spliced out first.
  */
-export function installRetainedRegion(host: RenderHost): void {
+export function installRetainedRegion(host: RenderHost, currentCutId: string | undefined, expanded: boolean): void {
 	const container = host.chatContainer;
 	if (!container) return;
 	const children = container.children;
 	const staleHeader = children.findIndex(isRegionHeader);
 	if (staleHeader >= 0) children.splice(staleHeader, 1);
 
-	const bannerIndex = children.findIndex((child) => child instanceof CompactionSummaryMessageComponent);
-	if (bannerIndex <= 0) {
-		// No banner (plain session) or banner first (nothing kept before it).
-		lastBanner = undefined;
-		return;
-	}
-
-	const banner = children[bannerIndex];
-	if (banner !== lastBanner) {
-		// A new compaction means a new region; start it collapsed.
-		lastBanner = banner;
-		state = { expanded: false };
-	}
+	// Replayed banners carry their entry ID. Pi appends the current live banner
+	// without an ID, so search from the cut's end rather than taking the first one.
+	const bannerIndex = currentCutId === undefined ? -1 : children.findLastIndex((child) => {
+		if (!(child instanceof CompactionSummaryMessageComponent)) return false;
+		const { messageId } = child as unknown as { messageId?: string };
+		return messageId === undefined || messageId === currentCutId;
+	});
 	// Pi paints a Spacer directly in front of the banner; it belongs to the
 	// banner visually, so keep it outside the fold to preserve the gap.
 	// Match by constructor name: Pi and this extension can resolve different
 	// copies of pi-tui, which makes instanceof fail across the two.
-	let regionEnd = bannerIndex;
+	let regionEnd = Math.max(0, bannerIndex);
 	if (children[regionEnd - 1]?.constructor?.name === "Spacer") regionEnd--;
+	for (const child of children.slice(regionEnd)) {
+		const previous = gated.get(child);
+		if (!previous) continue;
+		child.render = previous.render;
+		gated.delete(child);
+	}
 	// Nothing but the banner's own spacer in front: no region to fold.
-	if (regionEnd <= 0) return;
+	if (regionEnd === 0) return;
+	const banner = children[bannerIndex];
+	const state = regions.get(banner) ?? { expanded };
+	regions.set(banner, state);
 	for (const child of children.slice(0, regionEnd)) gateChild(child, state);
 
 	const refresh = () => {

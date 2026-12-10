@@ -13,7 +13,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { openLocalPath } from "../shared/open-local-path.ts";
 import { wrapMethod } from "../shared/method-wrappers.ts";
-import { decodePathHref, isCompletePath, isWebHref, resolveOpenTarget } from "./paths.ts";
+import { decodePathHref, isWebHref, PATH_HREF_PREFIX, resolvePrivatePathTarget } from "./paths.ts";
 
 type PathTheme = Pick<Theme, "fg">;
 type ViewportInputResult = { consume?: boolean } | undefined;
@@ -22,7 +22,6 @@ interface TuiInternals {
 	previousScreen?: string[];
 	handleViewportInput?: (data: string) => ViewportInputResult;
 	openUrl?: (url: string) => void;
-	flash?: (message: string, durationMs?: number) => void;
 	isOverlayFocused?: () => boolean;
 }
 
@@ -62,10 +61,6 @@ class PathPreview implements Component {
 	}
 }
 
-interface PointerState {
-	dragged: boolean;
-}
-
 export function installPathLinkInteraction(options: { theme(): PathTheme }): { attach(tui: TUI): boolean; dispose(): void } {
 	const attachments = new Map<TuiAltScreen, () => void>();
 	let disposed = false;
@@ -76,9 +71,8 @@ export function installPathLinkInteraction(options: { theme(): PathTheme }): { a
 		if (attachments.has(tui)) return true;
 
 		const internals = tui as unknown as TuiInternals;
-		if (typeof internals.handleViewportInput !== "function") return false;
+		if (typeof internals.handleViewportInput !== "function" || typeof internals.openUrl !== "function") return false;
 
-		const pointer: PointerState = { dragged: false };
 		let preview: OverlayHandle | undefined;
 		let previewTimer: ReturnType<typeof setTimeout> | undefined;
 		let pendingHref: string | undefined;
@@ -117,7 +111,6 @@ export function installPathLinkInteraction(options: { theme(): PathTheme }): { a
 			const button = Number(mouse[1]);
 			const x = Number(mouse[2]) - 1;
 			const y = Number(mouse[3]) - 1;
-			const release = mouse[4] === "m";
 			const motion = (button & 32) !== 0;
 			const line = internals.previousScreen?.[Math.max(0, Math.min((internals.previousScreen?.length ?? 1) - 1, y))] ?? "";
 			const href = getOsc8LinkAtColumn(line, Math.max(0, x));
@@ -137,32 +130,23 @@ export function installPathLinkInteraction(options: { theme(): PathTheme }): { a
 					previewTimer.unref();
 				}
 			} else {
-				if (!motion && !release) {
-					pointer.dragged = false;
-				} else if (motion) {
-					pointer.dragged = true;
-				}
 				hidePreview();
 			}
 			return next(data);
 		});
 
-		const originalOpenUrl = internals.openUrl;
-		function wrappedOpenUrl(url: string): void {
-			const path = decodePathHref(url);
-			if (!path) {
-				originalOpenUrl?.call(tui, url);
-				return;
-			}
-			if (pointer.dragged || !isCompletePath(path)) return;
-			void openLocalPath(resolveOpenTarget(path)).catch(() => {});
-		}
-		internals.openUrl = wrappedOpenUrl;
+		const unwrapOpen = wrapMethod<TuiAltScreen, [url: string], void>(tui, "openUrl", (next, url) => {
+			// Pi owns click/drag arbitration and opens standard URLs (including file:).
+			if (!url.startsWith(PATH_HREF_PREFIX)) return next(url);
+			const source = decodePathHref(url);
+			const target = source && resolvePrivatePathTarget(source);
+			if (target) void openLocalPath(target).catch(() => {});
+		});
 
 		attachments.set(tui, () => {
 			hidePreview();
 			unwrapInput();
-			if (internals.openUrl === wrappedOpenUrl) internals.openUrl = originalOpenUrl;
+			unwrapOpen();
 		});
 		return true;
 	};

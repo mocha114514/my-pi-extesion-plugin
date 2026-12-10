@@ -1,80 +1,69 @@
-// Intercepts process.stderr.write to prevent third-party libraries from leaking raw logs onto TUI.
+// Captures terminal-bound stderr while Pi is rendering the interactive UI.
 
 import type { TUI } from "@earendil-works/pi-tui";
 import { stderrBuffer } from "./buffer.ts";
-import { dismissStderrToast, showStderrToast } from "./toast.ts";
 import { isStderrModalActive, showStderrModal } from "./modal.ts";
+import { dismissStderrToast, showStderrToast } from "./toast.ts";
 
 const patchSlot = Symbol.for("mpep.stderr-guard.interceptor");
 const patches = globalThis as unknown as Record<symbol, (() => void) | undefined>;
 
 type WriteCallback = (error?: Error | null) => void;
 
-interface OriginalStderr {
-	write: (
-		chunk: string | Uint8Array,
-		encodingOrCb?: BufferEncoding | WriteCallback,
-		cb?: WriteCallback,
-	) => boolean;
+function isTuiRendering(tui: TUI): boolean {
+	// Pi v1.9.0 has no public running-state getter. Its interactive TUI proxy forwards
+	// reads to the current renderer, including after a regular/fullscreen switch.
+	// ownsTerminal excludes pre-start; stopped flips at the start of stop(), before
+	// terminal cleanup can throw and before uncaughtCrash prints to stderr.
+	const state = tui as TUI & { readonly ownsTerminal?: boolean; readonly stopped?: boolean };
+	return state.ownsTerminal === true && state.stopped === false;
 }
 
-/**
- * Install the stderr interceptor.
- * - Captures stderr chunks into the ring buffer.
- * - Suppresses direct physical terminal writes while TUI is active.
- * - Triggers top-right toast notification with a 10s countdown.
- */
 export function installStderrInterceptor(getTui: () => TUI | undefined): () => void {
-	// Re-installing restores the previous guard first to prevent stacking
+	// Restore the previous guard before capturing the write method to avoid stacking.
 	patches[patchSlot]?.();
 
-	const originalWrite = process.stderr.write.bind(process.stderr);
+	const stderr = process.stderr;
+	if (stderr.isTTY !== true) return () => {};
+
+	const originalDescriptor = Object.getOwnPropertyDescriptor(stderr, "write");
+	const originalWrite = stderr.write;
+	let disposed = false;
 
 	const guardedWrite = function (
+		this: typeof stderr,
 		chunk: string | Uint8Array,
 		encodingOrCb?: BufferEncoding | WriteCallback,
 		cb?: WriteCallback,
 	): boolean {
-		const callback = typeof encodingOrCb === "function" ? encodingOrCb : cb;
-		const str = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
-
-		const tui = getTui();
-
-		// Record the log chunk in buffer
-		const addedCount = stderrBuffer.append(str);
-
-		// If TUI is active, suppress raw physical write to protect screen from ANSI tearing
-		if (tui && addedCount > 0) {
-			// Notify user via top-right toast (unless the modal viewer is already open)
-			if (!isStderrModalActive()) {
-				showStderrToast(tui, () => showStderrModal(tui), addedCount);
-			}
-
-			// Invoke callback if provided to fulfill stream contract
-			if (callback) {
-				try {
-					callback(null);
-				} catch {
-					// Ignore callback errors
-				}
-			}
-			return true;
+		const tui = !disposed && stderr.isTTY === true ? getTui() : undefined;
+		if (!tui || !isTuiRendering(tui) || (typeof chunk !== "string" && !(chunk instanceof Uint8Array))) {
+			return Reflect.apply(originalWrite, this, arguments);
 		}
 
-		// Fallback: passthrough when not in interactive TUI mode
-		return originalWrite(chunk, encodingOrCb as BufferEncoding, cb);
+		const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+		const addedCount = stderrBuffer.append(text);
+		if (addedCount > 0 && !isStderrModalActive()) {
+			showStderrToast(tui, () => showStderrModal(tui), addedCount);
+		}
+
+		const callback = typeof encodingOrCb === "function" ? encodingOrCb : cb;
+		if (typeof callback === "function") process.nextTick(callback, null);
+		return true;
 	};
 
-	process.stderr.write = guardedWrite as typeof process.stderr.write;
+	stderr.write = guardedWrite;
 
 	const dispose = () => {
-		if (process.stderr.write === (guardedWrite as typeof process.stderr.write)) {
-			process.stderr.write = originalWrite;
+		if (disposed) return;
+		disposed = true;
+		// Do not overwrite a later wrapper. If it retained ours, disposed keeps it a passthrough.
+		if (stderr.write === guardedWrite) {
+			if (originalDescriptor) Object.defineProperty(stderr, "write", originalDescriptor);
+			else Reflect.deleteProperty(stderr, "write");
 		}
+		if (patches[patchSlot] === dispose) delete patches[patchSlot];
 		dismissStderrToast();
-		if (patches[patchSlot] === dispose) {
-			delete patches[patchSlot];
-		}
 	};
 
 	patches[patchSlot] = dispose;

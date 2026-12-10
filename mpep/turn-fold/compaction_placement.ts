@@ -1,6 +1,11 @@
-import { InteractiveMode, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { InteractiveMode, type ExtensionUIContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { Container } from "@earendil-works/pi-tui";
+import { resetEntryCapture } from "./entry_capture.ts";
+import { resetMouseTiming } from "./mouse_interaction_handler.ts";
+import { resetNotifyCapture } from "./notify_capture.ts";
 import { installRetainedRegion } from "./retained_region.ts";
+import { setLatestTheme } from "./summary_preview_renderer.ts";
+import { syncFromSessionHistory } from "./turn_state_manager.ts";
 
 /** Minimal shape needed to find the cut: session entries already carry this. */
 export interface PlacementEntry {
@@ -40,10 +45,11 @@ export function placeCompactionAtCut<T extends PlacementEntry>(
 }
 
 interface RenderHost {
-	sessionManager?: { getBranch?: () => readonly PlacementEntry[] };
-	// Accessed by the retained-region install, which scans the painted children.
-	chatContainer?: Container;
-	ui?: { requestRender?: () => void };
+	sessionManager: ContextSession;
+	session: { isStreaming: boolean };
+	chatContainer: Container;
+	ui: { requestRender(): void };
+	createExtensionUIContext(): Pick<ExtensionUIContext, "getToolsExpanded" | "theme">;
 	renderSessionEntries(entries: SessionEntry[], options?: unknown): void;
 }
 
@@ -62,8 +68,8 @@ export interface ContextSession {
  * visible lines. Ordering the list through the cut keeps every fold anchor on a rendered
  * message; on sessions without compactions this is exactly buildContextEntries().
  */
-export function orderedSessionEntries(session: ContextSession): SessionEntry[] {
-	return placeCompactionAtCut(session.buildContextEntries(), session.getBranch()) as SessionEntry[];
+export function orderedSessionEntries(session: ContextSession): readonly SessionEntry[] {
+	return placeCompactionAtCut(session.buildContextEntries(), session.getBranch());
 }
 
 export function installCompactionPlacement(): () => void {
@@ -71,14 +77,33 @@ export function installCompactionPlacement(): () => void {
 	const proto = InteractiveMode.prototype as unknown as RenderHost;
 	const original = proto.renderSessionEntries;
 	if (typeof original !== "function") return () => {};
+	const transcripts = new WeakMap<RenderHost, Container["children"]>();
 	const installed = function (this: RenderHost, entries: SessionEntry[], options?: unknown): void {
-		const branch = this.sessionManager?.getBranch?.() ?? [];
+		const children = this.chatContainer.children;
+		if (transcripts.get(this) !== children) {
+			// Container.clear() replaces the child list. Reclaim against the full visible
+			// context before Pi builds any components, even on boundary-draft compaction
+			// (entry_appended), which paints the kept and post-cut lists in separate calls.
+			transcripts.set(this, children);
+			const ui = this.createExtensionUIContext();
+			const expanded = ui.getToolsExpanded();
+			const ordered = orderedSessionEntries(this.sessionManager);
+			resetMouseTiming();
+			setLatestTheme(ui.theme);
+			resetEntryCapture();
+			resetNotifyCapture();
+			syncFromSessionHistory(ordered, this.session.isStreaming, expanded);
+
+			const cut = ordered.findLast((entry) => entry.type === "compaction");
+			// Live compaction appends the banner synchronously after the kept tail.
+			queueMicrotask(() => {
+				if (patches[patchSlot] === dispose && this.chatContainer.children === children) {
+					installRetainedRegion(this, cut?.id, expanded);
+				}
+			});
+		}
+		const branch = this.sessionManager.getBranch();
 		original.call(this, placeCompactionAtCut(entries, branch) as SessionEntry[], options);
-		// Live compaction_end renders the kept tail here, then appends the banner
-		// synchronously afterwards. A microtask runs after that append and before
-		// Pi's nextTick paint, so the region sees the banner on both paths.
-		const host = this;
-		queueMicrotask(() => installRetainedRegion(host));
 	};
 	proto.renderSessionEntries = installed;
 	const dispose = () => {

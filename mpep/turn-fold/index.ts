@@ -1,16 +1,13 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { registerBuiltInToolRenderers } from "./builtin_tools_override.ts";
-import { orderedSessionEntries } from "./compaction_placement.ts";
-import { installEntryCapture, reconcileEntryClaims, resetEntryCapture } from "./entry_capture.ts";
+import { installEntryCapture, releaseUnboundEntryViews } from "./entry_capture.ts";
 import { installErrorCapture } from "./error_capture.ts";
 import { installNotifyCapture, releasePendingNotifications } from "./notify_capture.ts";
 import { completeProcessFolds } from "./process_fold_state.ts";
 import { applyPatches } from "./core_components_patcher.ts";
-import { resetMouseTiming } from "./mouse_interaction_handler.ts";
 // Note: editor/keyboard enhancements were extracted into the standalone
 // "terminal-interaction" plugin (see ../terminal-interaction/).
-import { setLatestTheme } from "./summary_preview_renderer.ts";
 import {
 	endLiveCollection,
 	finishAssistant,
@@ -20,30 +17,17 @@ import {
 	observeToolResult,
 	resetTurnState,
 	sealActiveGroup,
-	syncFromSessionHistory,
 } from "./turn_state_manager.ts";
 
 export default function (pi: ExtensionAPI): void {
 	if (!isPluginEnabled("turn-fold")) return;
 	const disposePatches = applyPatches();
-	const disposeEntryCapture = installEntryCapture();
 	const disposeNotifyCapture = installNotifyCapture();
 	const disposeErrorCapture = installErrorCapture();
+	const disposeEntryCapture = installEntryCapture();
 	// Note: Markdown rendering enhancements were extracted into the standalone
 	// "markdown-enhancer" plugin (see ../markdown-enhancer/).
 	registerBuiltInToolRenderers(pi);
-	const restoreSession = (_event: unknown, ctx: ExtensionContext) => {
-		resetMouseTiming();
-		setLatestTheme(ctx.ui.theme);
-		// Fold state must mirror what Pi paints, not the raw branch: see orderedSessionEntries.
-		resetEntryCapture();
-		releasePendingNotifications();
-		syncFromSessionHistory(orderedSessionEntries(ctx.sessionManager), !ctx.isIdle());
-		reconcileEntryClaims();
-	};
-	pi.on("session_start", restoreSession);
-	pi.on("session_compact", restoreSession);
-	pi.on("session_tree", restoreSession);
 	pi.on("before_agent_start", markRunStart);
 	pi.on("agent_start", markRunStart);
 	pi.on("turn_start", markRunStart);
@@ -78,13 +62,16 @@ export default function (pi: ExtensionAPI): void {
 	// event closes the entire run, after retry/compaction diagnostics are shown.
 	pi.on("agent_settled", () => {
 		endLiveCollection();
+		releaseUnboundEntryViews();
 		releasePendingNotifications();
+		// Pi dispatches the UI settlement event (and requests a fresh paint) next.
 	});
 	pi.on("session_shutdown", () => {
-		disposePatches();
+		// The entry hook wraps the error hook on the same native handleEvent method.
 		disposeEntryCapture();
-		disposeNotifyCapture();
 		disposeErrorCapture();
+		disposeNotifyCapture();
+		disposePatches();
 		resetTurnState();
 	});
 }

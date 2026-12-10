@@ -4,7 +4,7 @@ import {
 	UserMessageComponent,
 } from "@earendil-works/pi-coding-agent";
 import { type Component, Container, type ScrollView, type TUI } from "@earendil-works/pi-tui";
-import { type AssistantMessage, type CookedTurn, elapsedForTurn, nearestTurn, type TurnAnchor, userText } from "./history.ts";
+import { type AssistantMessage, type CookedTurn, timingForTurn, nearestTurn, type TurnAnchor, userText } from "./history.ts";
 
 interface Rect { x: number; y: number; width: number; height: number }
 interface LayoutBox {
@@ -95,9 +95,9 @@ function readViewport(reference: TUI): { atEnd: boolean; center: number; message
 export function selectViewportTurn(reference: TUI, entries: readonly SessionEntry[], turns: readonly CookedTurn[]): CookedTurn | undefined {
 	const viewport = readViewport(reference);
 	// Regular terminals own their scrollback; Pi has no coordinates for that scroll position.
-	if (!viewport) return turns.findLast((turn) => elapsedForTurn(turn) !== undefined);
+	if (!viewport) return turns.findLast((turn) => timingForTurn(turn) !== undefined);
 	// Last round on the branch, including unfinished user prompts. The widget leaves
-	// the label blank when elapsedForTurn is undefined instead of inheriting an older duration.
+	// the label blank when timingForTurn is undefined instead of inheriting an older duration.
 	if (viewport.atEnd) return turns.at(-1);
 	const records = entries.filter((entry) => entry.type === "message");
 	const positions = new Map(records.map((entry, index) => [entry.message, index]));
@@ -115,7 +115,7 @@ export function selectViewportTurn(reference: TUI, entries: readonly SessionEntr
 			if (position === undefined || position >= before) continue;
 			before = position;
 			const candidate = assistants.get(rendered.message);
-			if (elapsedForTurn(candidate) !== undefined) turn = candidate;
+			if (timingForTurn(candidate) !== undefined) turn = candidate;
 		} else {
 			for (let position = before - 1; position >= 0; position--) {
 				const message = records[position].message;

@@ -2,8 +2,6 @@ import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-c
 import { t } from "../shared/i18n/index.ts";
 import { ManagerPanel } from "./panel.ts";
 import { loadRegistry, writePluginStates, type RegistryItem } from "./preferences.ts";
-import { disablePathLinkHyperlinks, enablePathLinkHyperlinks } from "../path-links/hyperlinks.ts";
-import { installTheme, uninstallTheme } from "../theme-distributor.ts";
 
 // Registry IDs and fallback metadata stay compatible with existing installations.
 const builtinIds = [
@@ -20,7 +18,6 @@ const builtinIds = [
 	"turn-notify",
 	"usage",
 	"export",
-	"theme-distributor",
 	"compact-forewarn",
 	"drop-useless-reasoning-item-before-compact",
 	"stderr-guard",
@@ -31,18 +28,6 @@ const builtinIds = [
 	"christina-mode",
 ] as const;
 
-// Lifecycle hooks: some plugins own files outside mpep-cache and must clean up
-// (or set up) when toggled, instead of just self-gating on next load.
-// Hooks receive the new enabled state of the toggled plugin.
-type ToggleHook = (enabled: boolean) => string | undefined;
-const toggleHooks: Partial<Record<string, ToggleHook>> = {
-	"theme-distributor": (enabled) => enabled ? installTheme() : uninstallTheme(),
-	"path-links": (enabled) => {
-		if (enabled) enablePathLinkHyperlinks();
-		else disablePathLinkHyperlinks();
-		return undefined;
-	},
-};
 function display(item: RegistryItem): { name: string; desc: string } {
 	const id = builtinIds.find(id => id === item.id);
 	return id ? { name: t(`plugin.${id}.name`), desc: t(`plugin.${id}.desc`) } : item;
@@ -80,13 +65,12 @@ async function handleManagerCommand(args: string, ctx: ExtensionCommandContext):
 		}
 		target.enabled = subCommand === "enable";
 		writePluginStates({ [target.id]: target.enabled });
-		toggleHooks[target.id]?.(target.enabled);
 		ctx.ui.notify(t("manager.toggled", { state: t(target.enabled ? "manager.enabled" : "manager.disabled"), name: display(target).name }), "info");
 		return;
 	}
 
-	// Interactive menu mode
-	if (!ctx.hasUI) {
+	// RPC can run the argument forms above, but cannot render a custom panel.
+	if (ctx.mode !== "tui" || !ctx.hasUI) {
 		ctx.ui.notify(t("manager.requiresUI"), "warning");
 		return;
 	}
@@ -100,15 +84,13 @@ async function handleManagerCommand(args: string, ctx: ExtensionCommandContext):
 			rows: () => tui.terminal.rows,
 			matches: (data, action) => keys.matches(data, action),
 			close: () => done(),
-			change: (changes, toggledId) => {
+			change: (changes) => {
 				try {
 					writePluginStates(changes);
-					// Keep the open panel in sync with disk, even if a lifecycle hook fails.
 					for (const item of panelItems) {
 						if (Object.hasOwn(changes, item.id)) item.enabled = changes[item.id];
 					}
 					hasChanged = true;
-					if (toggledId) toggleHooks[toggledId]?.(changes[toggledId]);
 				} catch (error) {
 					ctx.ui.notify(t("manager.saveFailed", {
 						error: error instanceof Error ? error.message : String(error),

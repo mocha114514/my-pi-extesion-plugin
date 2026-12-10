@@ -12,6 +12,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
+import { getLocale } from "../shared/i18n/index.ts";
 import { stderrBuffer } from "./buffer.ts";
 
 export interface StderrModalOptions {
@@ -27,6 +28,8 @@ export class StderrModalComponent implements Component {
 	private viewportHeight = 20;
 	private viewportWidth = 80;
 	private isDisposed = false;
+	private isCopying = false;
+	private copyStatus?: string;
 	private unsubscribeBuffer?: () => void;
 
 	constructor(options: StderrModalOptions) {
@@ -129,9 +132,11 @@ export class StderrModalComponent implements Component {
 		}
 
 		// 4. Bottom Footer with Navigation instructions
-		const footerLeft = ` ↑/↓: Scroll • PgUp/PgDn: Page • c: Copy • Esc/q: Close `;
 		const scrollPercent = entries.length > 0 ? Math.round(((this.scrollOffset + Math.min(entries.length, this.viewportHeight)) / entries.length) * 100) : 100;
 		const footerRight = ` [${scrollPercent}%] `;
+		const footerLeft = this.copyStatus
+			? truncateToWidth(` ${this.copyStatus} `, modalWidth - 2 - visibleWidth(footerRight), "…")
+			: ` ↑/↓: Scroll • PgUp/PgDn: Page • c: Copy • Esc/q: Close `;
 		const bottomFiller = Math.max(0, modalWidth - 2 - visibleWidth(footerLeft) - visibleWidth(footerRight));
 		const bottomBorder = `${borderStyle}╰${reset}${metaStyle}${footerLeft}${reset}${borderStyle}${"─".repeat(bottomFiller)}${reset}${titleStyle}${footerRight}${reset}${borderStyle}╯${reset}`;
 		lines.push(bottomBorder);
@@ -155,17 +160,14 @@ export class StderrModalComponent implements Component {
 
 		// Copy All trigger
 		if (data === "c" || data === "C") {
-			const text = stderrBuffer.toPlainText();
-			if (text) {
-				void copyToClipboard(text);
-				(this.tui as unknown as { flash?: (msg: string) => void })?.flash?.("Copied!");
-			}
+			void this.copyLogs();
 			return true;
 		}
 
 		// Clear logs trigger
 		if (data === "x" || data === "X") {
 			stderrBuffer.clear();
+			this.copyStatus = undefined;
 			this.scrollOffset = 0;
 			this.tui.requestRender();
 			return true;
@@ -218,6 +220,30 @@ export class StderrModalComponent implements Component {
 
 		// Consume other input while modal is active to prevent leaking to editor
 		return true;
+	}
+
+	private async copyLogs(): Promise<void> {
+		if (this.isCopying) return;
+		const text = stderrBuffer.toPlainText();
+		if (!text) return;
+
+		this.isCopying = true;
+		let copied = false;
+		try {
+			await copyToClipboard(text);
+			copied = true;
+		} catch {
+			// Pi rejects when no clipboard route is available.
+		} finally {
+			this.isCopying = false;
+		}
+
+		// The clipboard can finish after the user closes the overlay or the session ends.
+		if (this.isDisposed) return;
+		this.copyStatus = getLocale() === "zh-CN"
+			? (copied ? "已复制到剪贴板" : "复制到剪贴板失败")
+			: (copied ? "Copied to clipboard" : "Clipboard copy failed");
+		this.tui.requestRender();
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult {
@@ -283,6 +309,10 @@ export function showStderrModal(tui: TUI): void {
 	});
 	modal.setHandle(handle);
 	activeModal = modal;
+}
+
+export function dismissStderrModal(): void {
+	activeModal?.dispose();
 }
 
 export function isStderrModalActive(): boolean {

@@ -17,7 +17,6 @@ interface BorderStatus {
 
 interface EditorInternals {
 	workingStatusIndicator?: BorderStatus;
-	ctrlCPending?: boolean;
 	renderedVisibleLineCount?: number;
 	borderColor(text: string): string;
 	renderTopBorder(width: number, hiddenLineCount: number): string;
@@ -101,8 +100,7 @@ function mountEditor(editor: CustomEditor): BorderMount {
 
 	const render = function (this: EditorInternals, width: number, hidden: number): string {
 		hit = undefined;
-		// An exit-confirmation border is safety UI, not an available status slot.
-		if (this.ctrlCPending || contributions.size === 0) {
+		if (contributions.size === 0) {
 			return originalRender.call(this, width, hidden);
 		}
 		const values = [...contributions.values()];

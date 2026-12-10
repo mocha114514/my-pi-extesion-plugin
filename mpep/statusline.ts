@@ -9,7 +9,7 @@ import { t } from "./shared/i18n/index.ts";
 import { setEditorStatusSlot } from "./shared/editor-status-row.ts";
 import { isPluginEnabled } from "./manager/preferences.ts";
 import { showGitPreview } from "./statusline/git-preview.ts";
-import { summarizeSessionUsage } from "./statusline/session-usage.ts";
+import { createSessionUsageCache } from "./statusline/session-usage.ts";
 import {
 	formatGitStatus,
 	GitStatusTracker,
@@ -101,8 +101,10 @@ export default function (pi: ExtensionAPI) {
 	if (!isPluginEnabled("statusline")) return;
 	/** Tracker of the currently mounted footer; null while the statusline is unmounted. */
 	let activeTracker: GitStatusTracker | null = null;
+	const sessionUsage = createSessionUsageCache();
 
 	pi.on("session_start", (_event, ctx) => {
+		sessionUsage.invalidate();
 		const ui = ctx.ui;
 		ui.setFooter((tui, _theme, footerData) => {
 			// Geometry of the git area in the last render, shared by refresh and preview clicks.
@@ -165,7 +167,7 @@ export default function (pi: ExtensionAPI) {
 				render(width: number): string[] {
 					// ── 1. Aggregate cumulative tokens and cost from the whole session ──
 					const { input, output, cacheRead, cacheWrite, cost, latestCacheHitRate } =
-						summarizeSessionUsage(ctx.sessionManager.getEntries());
+						sessionUsage.read(ctx.sessionManager);
 
 					const totalPromptTokens = input + cacheRead + cacheWrite;
 					const overallCacheHitRate =
@@ -265,6 +267,9 @@ export default function (pi: ExtensionAPI) {
 			};
 		});
 	});
+
+	// An append followed by navigation can restore the cached leaf before a render.
+	pi.on("session_tree", () => sessionUsage.invalidate());
 
 	// A finished round usually means files just changed, so probe without waiting for the next poll.
 	pi.on("agent_settled", () => {

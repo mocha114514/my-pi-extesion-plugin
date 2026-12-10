@@ -107,7 +107,19 @@ test("tool success/error envelope builders and error code classification stay co
 	assert.equal(classifyToolErrorCode(new Error("Something failed")), "tool_execution_error");
 });
 
-test("index tool_result hook wraps Pi core validation errors for christina_* tools into strict JSON without double-wrapping", () => {
+test("index tool_result hook wraps Pi core validation errors for christina_* tools into strict JSON without double-wrapping", (t) => {
+	const agentDir = mkdtempSync(join(tmpdir(), "christina-protocol-agent-"));
+	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const originalWorker = process.env.MPEP_CHRISTINA_WORKER;
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	delete process.env.MPEP_CHRISTINA_WORKER;
+	t.after(() => {
+		if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+		if (originalWorker === undefined) delete process.env.MPEP_CHRISTINA_WORKER;
+		else process.env.MPEP_CHRISTINA_WORKER = originalWorker;
+		rmSync(agentDir, { recursive: true, force: true });
+	});
 	const handlers = new Map<string, Array<(event: unknown, ctx?: unknown) => unknown>>();
 	const pi = {
 		on(name: string, fn: (event: unknown, ctx?: unknown) => unknown) {

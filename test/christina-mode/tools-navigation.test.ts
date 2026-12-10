@@ -149,7 +149,7 @@ test("worker refuses legacy, missing, and stale provenance before reading or mov
 			getLeafId: () => leaf,
 			getTree: () => [{ entry, children: [] }],
 			getEntry: () => { entryReads++; return entry; },
-			buildContextEntries: () => [],
+			buildSessionProjection: () => ({ messages: [] }),
 		},
 		isIdle: () => true,
 		hasPendingMessages: () => false,

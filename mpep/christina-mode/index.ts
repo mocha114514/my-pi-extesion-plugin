@@ -1088,22 +1088,22 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		promptHookActiveForRun = true;
 		const resumeNotice = pendingResumeNotice;
 		pendingResumeNotice = undefined;
-		const insertion = `\n\n${currentConfig.christinaPrompt}`;
-		return {
-			systemPrompt: event.systemPrompt + insertion,
-			...(resumeNotice ? {
+		// A whole-prompt override would mask sections contributed by later hooks.
+		event.systemPromptOptions.sections["christina-mode-wakeup-policy"] = currentConfig.christinaPrompt;
+		if (resumeNotice) {
+			return {
 				message: {
 					customType: NOTICE_TYPE,
 					content: formatWakeupBatchJson([resumeNotice]),
 					display: false,
 				},
-			} : {}),
-		};
+			};
+		}
 	});
 
 	// Reset only at the logical run settlement boundary (`agent_settled`), NOT
-	// on inner `agent_end`, because retries / continuations reuse the active
-	// system prompt override without re-running `before_agent_start`.
+	// on inner `agent_end`, because retries and continuations reuse the run
+	// prompt sections without re-running `before_agent_start`.
 	pi.on("agent_settled", () => {
 		promptHookActiveForRun = false;
 	});

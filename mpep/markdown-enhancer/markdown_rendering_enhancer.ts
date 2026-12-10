@@ -4,10 +4,11 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
+	Marked,
 	Markdown,
+	type Token,
 	type MarkdownTheme,
 	renderLatex,
-	stripTerminalSequences,
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
@@ -511,6 +512,8 @@ export function applyTablePatch(): () => void {
 			const wrapRow = (row: ReturnType<typeof prepareRow>) =>
 				row.map((cell, index) => cell.wrap(columnWidths[index]));
 			const tableRows = [header, ...body].map((row) => row.map((cell) => cell.text));
+			// Only the top rule carries the payload: selection uses it as the start of
+			// this occurrence even when Pi reuses the same cached table ID later.
 			lines.push(markTableLine(heavyRule, tableId, -1, cellBoxes, tableRows));
 			pushRowLines(wrapRow(header), 0, true);
 			lines.push(markTableLine(thinRule, tableId, -1, cellBoxes));
@@ -540,34 +543,129 @@ export function applyTablePatch(): () => void {
 	};
 }
 
-/**
- * Protected inline segments: code spans (`...`), dollar math ($...$),
- * and parenthesized LaTeX math (\(...\)).
- */
-const INLINE_PROTECTED_PATTERN = /(`[^`]*`|\$(?:\\.|[^$\\\n])+\$|\\\([\s\S]*?\\\))/g;
+// Use Pi's Marked export so balanced destinations, link titles, and GFM bare
+// autolinks are protected by the Markdown grammar rather than a URL heuristic.
+const sourceLexer = new Marked();
+const INLINE_MATH_PATTERN = /\$(?:\\.|[^$\\\n])+\$|\\\([^\n]*?\\\)/g;
+const PROTECTED_SOURCE_TYPES = new Set(["link", "image", "html", "codespan", "escape", "def", "code"]);
 
-/**
- * Replace ASCII symbols with typographic Unicode characters,
- * strictly skipping inline code blocks and math expressions.
- */
-function enhanceInlineSymbols(text: string): string {
-	const segments = text.split(INLINE_PROTECTED_PATTERN);
+// Collect spans from the document lexer before transforming individual lines.
+// Reference definitions and multiline destinations are not reliably recognized
+// in isolation, and fenced code must use the lexer's actual closing boundary.
+function getProtectedSourceLines(source: string, tokens: Token[]): Set<number> {
+	const lineStarts = [0];
+	for (const match of source.matchAll(/\n/g)) lineStarts.push(match.index + 1);
+	const lines = new Set<number>();
+	const protectLines = (start: number, end: number) => {
+		let lo = 0;
+		let hi = lineStarts.length;
+		while (lo + 1 < hi) {
+			const mid = (lo + hi) >>> 1;
+			if (lineStarts[mid] <= start) lo = mid;
+			else hi = mid;
+		}
+		for (let row = lo; row < lineStarts.length && lineStarts[row] < end; row++) lines.add(row);
+	};
 
-	for (let i = 0; i < segments.length; i += 2) {
-		let seg = segments[i];
-		seg = seg.replaceAll("<=>", "⇔");
-		seg = seg.replaceAll("==>", "⇒");
-		seg = seg.replaceAll("-->", "→");
-		seg = seg.replaceAll("->", "→");
-		seg = seg.replaceAll("=>", "⇒");
-		seg = seg.replaceAll("<-", "←");
-		seg = seg.replaceAll("<=", "≤");
-		seg = seg.replaceAll(">=", "≥");
-		seg = seg.replaceAll("!=", "≠");
-		segments[i] = seg;
+	const visit = (children: Token[], from: number, to: number) => {
+		let cursor = from;
+		for (const token of children) {
+			const raw = token.raw;
+			if (!raw) continue;
+			let start = source.indexOf(raw, cursor);
+			let end = start + raw.length;
+			if (start < 0 || end > to) {
+				if (!raw.includes("\n")) continue;
+				// Container tokens can lose list indentation or quote markers
+				// in Marked's raw text. Allow them within the parent range.
+				const pattern = raw.split("\n")
+					.map((line) => line.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+					.join("\n(?:[ \\t]*> ?)*[ \\t]*");
+				const match = new RegExp(pattern).exec(source.slice(cursor, to));
+				if (!match) continue;
+				start = cursor + match.index;
+				end = start + match[0].length;
+			}
+			cursor = end;
+			if (PROTECTED_SOURCE_TYPES.has(token.type)) {
+				const lastContent = source.slice(start, end).trimEnd().length;
+				if (token.type === "code" || token.type === "def" || source.slice(start, start + lastContent).includes("\n")) {
+					protectLines(start, start + lastContent);
+				}
+			} else if (token.type === "list" && "items" in token) {
+				visit(token.items, start, end);
+			} else if ("tokens" in token && Array.isArray(token.tokens)) {
+				visit(token.tokens, start, end);
+			}
+		}
+	};
+	visit(tokens, 0, source.length);
+	return lines;
+}
+
+interface SourceRange {
+	start: number;
+	end: number;
+}
+
+function protectInlineTokens(tokens: Token[], start: number, ranges: SourceRange[]): void {
+	for (const token of tokens) {
+		const end = start + token.raw.length;
+		if (PROTECTED_SOURCE_TYPES.has(token.type)) {
+			ranges.push({ start, end });
+		} else if ("tokens" in token && Array.isArray(token.tokens)) {
+			// Emphasis and strikethrough wrap their inline children in delimiters.
+			const content = token.tokens.map((child: Token) => child.raw).join("");
+			const offset = token.raw.indexOf(content);
+			if (offset >= 0 && content) {
+				const contentStart = start + offset;
+				const contentEnd = contentStart + content.length;
+				if (token.type === "strong") {
+					// A valid delimiter must not be reused as one half of a
+					// whitespace repair on either side of a nested link or code span.
+					ranges.push({ start, end: contentStart }, { start: contentEnd, end });
+				}
+				protectInlineTokens(token.tokens, contentStart, ranges);
+			}
+		}
+		start = end;
 	}
+}
 
-	return segments.join("");
+function enhanceInlineProse(line: string, tokens: Token[]): string {
+	const protectedRanges: SourceRange[] = [];
+	protectInlineTokens(tokens, 0, protectedRanges);
+	for (const match of line.matchAll(INLINE_MATH_PATTERN)) {
+		protectedRanges.push({ start: match.index, end: match.index + match[0].length });
+	}
+	protectedRanges.sort((a, b) => a.start - b.start);
+
+	const enhanceText = (text: string): string => text
+		// Pi already supports CJK-aware emphasis. Only repair whitespace inside
+		// a pair of double-star delimiters; don't move punctuation or add spaces.
+		.replace(/(?<!\*)\*\*(?!\*)([^*\n]+?)\*\*(?!\*)/g, (match, inner: string) => {
+			const trimmed = inner.trim();
+			return trimmed && trimmed !== inner ? `**${trimmed}**` : match;
+		})
+		.replaceAll("<=>", "⇔")
+		.replaceAll("==>", "⇒")
+		.replaceAll("-->", "→")
+		.replaceAll("->", "→")
+		.replaceAll("=>", "⇒")
+		.replaceAll("<-", "←")
+		.replaceAll("<=", "≤")
+		.replaceAll(">=", "≥")
+		.replaceAll("!=", "≠");
+
+	let result = "";
+	let cursor = 0;
+	for (const { start, end } of protectedRanges) {
+		if (end <= cursor) continue;
+		if (start > cursor) result += enhanceText(line.slice(cursor, start));
+		result += line.slice(Math.max(start, cursor), end);
+		cursor = end;
+	}
+	return result + enhanceText(line.slice(cursor));
 }
 
 /**
@@ -620,93 +718,6 @@ export function enhanceHeadings(line: string): string {
 		return line.replace(/^(\s*)#{6,}\s+(.*)$/, "$1## · $2");
 	}
 	return line;
-}
-
-/**
- * Bracket and quotation pairs to lift outside bold markers when wrapping bold text,
- * ensuring CommonMark delimiter flanking rules are satisfied in CJK contexts.
- */
-const BOLD_BRACKET_PAIRS: [string, string][] = [
-	["“", "”"],
-	["‘", "’"],
-	["《", "》"],
-	["（", "）"],
-	["【", "】"],
-	["「", "」"],
-	["『", "』"],
-	["〈", "〉"],
-	["(", ")"],
-	["[", "]"],
-	['"', '"'],
-	["'", "'"],
-];
-const BOLD_BRACKET_PATTERNS = BOLD_BRACKET_PAIRS.map(([open, close]) => {
-	const escOpen = open.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	const escClose = close.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	return { open, close, pattern: new RegExp(`\\*\\*${escOpen}([\\s\\S]*?)${escClose}\\*\\*`, "g") };
-});
-
-/**
- * Clean up accidental spaces inside bold markers (e.g. `** text **` -> `**text**`),
- * strictly preserving inline code spans and math expressions.
- */
-function enhanceBoldSyntax(text: string): string {
-	if (!text.includes("**")) return text;
-	const segments = text.split(INLINE_PROTECTED_PATTERN);
-
-	for (let i = 0; i < segments.length; i += 2) {
-		let seg = segments[i];
-
-		// 1. Clean up accidental spaces inside bold markers: ** text ** -> **text**
-		seg = seg.replace(/\*\*\s*([^\*\n]+?)\s*\*\*/g, (match, p1) => {
-			return p1.trim() ? `**${p1.trim()}**` : match;
-		});
-
-		// 2. Lift matching outer quotation marks or brackets: **“text”** -> “**text**”
-		for (const { open, close, pattern } of BOLD_BRACKET_PATTERNS) {
-			seg = seg.replace(pattern, (_match, inner) => {
-				return `${open}**${inner.trim()}**${close}`;
-			});
-		}
-
-		// 3. Fix boundary conflicts where bold isn't bracket-wrapped:
-		// If opening ** is preceded by non-space/non-punct (e.g. Hanzi) and inner starts with punct,
-		// or closing ** is followed by non-space/non-punct and inner ends with punct,
-		// insert boundary spaces so CommonMark satisfies left/right flanking rules.
-		let result = "";
-		let lastIndex = 0;
-		const boldRegex = /\*\*([^\*\n]+?)\*\*/g;
-		let match: RegExpExecArray | null;
-
-		while ((match = boldRegex.exec(seg)) !== null) {
-			const matchStart = match.index;
-			const matchEnd = boldRegex.lastIndex;
-			const inner = match[1];
-
-			const preChar = matchStart > 0 ? seg[matchStart - 1] : "";
-			const postChar = matchEnd < seg.length ? seg[matchEnd] : "";
-
-			let prefix = "";
-			let suffix = "";
-
-			if (preChar && /[^\s\p{P}]/u.test(preChar) && /^\p{P}/u.test(inner)) {
-				prefix = " ";
-			}
-
-			if (postChar && /[^\s\p{P}]/u.test(postChar) && /\p{P}$/u.test(inner)) {
-				suffix = " ";
-			}
-
-			result += seg.slice(lastIndex, matchStart) + prefix + `**${inner}**` + suffix;
-			lastIndex = matchEnd;
-		}
-		result += seg.slice(lastIndex);
-		seg = result;
-
-		segments[i] = seg;
-	}
-
-	return segments.join("");
 }
 
 /**
@@ -915,25 +926,29 @@ export function applyMathPatch(): () => void {
 						continue;
 					}
 
-					flush();
-					const latexToken = token;
-					if (latexToken.pending) {
-						result += latexToken.raw;
+					if (token.pending) {
+						nonLatexRun.push(token); // Pi already renders pending LaTeX as styled raw text.
 						continue;
 					}
 
-					const rawMath = latexToken.text ?? "";
-					const cleaned = cleanLatex(rawMath);
-					let rendered = renderLatex(cleaned, { display: false });
-					if (!rendered && cleaned !== rawMath) {
-						rendered = renderLatex(rawMath, { display: false });
+					const rawMath = token.text ?? "";
+					let rendered: string | null | undefined;
+					try {
+						const cleaned = cleanLatex(rawMath);
+						rendered = renderLatex(cleaned, { display: false });
+						if (!rendered && cleaned !== rawMath) rendered = renderLatex(rawMath, { display: false });
+					} catch {
+						// Treat renderer errors like unsupported formulas.
 					}
 
-					if (rendered) {
-						result += `\x1b[3m\x1b[38;5;153m${rendered}\x1b[0m` + stylePrefix;
-					} else {
-						result += latexToken.raw;
+					if (!rendered) {
+						// Use Pi's styled raw-LaTeX branch without retrying the failed render.
+						nonLatexRun.push({ ...token, raw: token.raw ?? rawMath, pending: true });
+						continue;
 					}
+
+					flush();
+					result += `\x1b[3m\x1b[38;5;153m${rendered}\x1b[0m` + stylePrefix;
 				}
 
 				flush();
@@ -1066,7 +1081,7 @@ function isImageContentLine(line: string): boolean {
 /**
  * Patch Markdown.prototype.renderToken so prose (paragraph / text tokens) is wrapped
  * here instead of in the outer render() loop, tagging every soft-wrapped visual part
- * with a wrap marker. The plain unwrapped text rides on part 0, letting selection copy
+ * with a wrap marker. The ANSI unwrapped line rides on part 0, letting selection copy
  * rejoin visual rows that only broke because the terminal ran out of width.
  *
  * The width passed in matches every later wrap exactly (content width at top level,
@@ -1093,14 +1108,16 @@ export function applyProseWrapPatch(): () => void {
 					marked.push(line);
 					continue;
 				}
-				// Explicit line breaks (hard breaks) split into independent logical lines.
-				for (const piece of line.split("\n")) {
+				// First split hard lines without wrapping, letting Pi reopen any SGR
+				// and OSC 8 state. Then wrap each logical line independently for copy.
+				const hardLines = /[\r\n]/.test(line) ? wrapTextWithAnsi(line, Infinity) : [line];
+				for (const piece of hardLines) {
 					if (!piece.trim()) {
 						marked.push(piece);
 						continue;
 					}
 					const parts = wrapTextWithAnsi(piece, wrapWidth);
-					marked.push(...markWrapLines(parts, stripTerminalSequences(piece).trimEnd()));
+					marked.push(...markWrapLines(parts, piece));
 				}
 			}
 			return marked;
@@ -1155,57 +1172,44 @@ export function setupMarkdownEnhancements(pi: ExtensionAPI): () => void {
 			return markdown;
 		}
 
-		const lines = markdown.split("\n");
+		const lexer = new sourceLexer.Lexer(sourceLexer.defaults);
+		const normalized = markdown.replace(/\r\n?/g, "\n");
+		const protectedLines = getProtectedSourceLines(normalized, lexer.lex(normalized));
+		const lines = markdown.split(/(?<=\n)|(?<=\r)(?!\n)/);
 		const transformed: string[] = [];
-
-		let inCodeBlock = false;
-		let codeBlockChar = "";
 		let inMathBlock = false;
 		let mathBlockDelimiter = "";
 
-		for (const line of lines) {
-			const fenceMatch = line.match(/^(\s*)(`{3,}|~{3,})/);
-			if (fenceMatch) {
-				const char = fenceMatch[2][0];
-				if (!inCodeBlock) {
-					inCodeBlock = true;
-					codeBlockChar = char;
-				} else if (char === codeBlockChar) {
-					inCodeBlock = false;
-					codeBlockChar = "";
-				}
-				transformed.push(line);
+		for (let index = 0; index < lines.length; index++) {
+			const original = lines[index];
+			const line = original.replace(/\r\n?$|\n$/, "");
+			const ending = original.slice(line.length);
+			if (protectedLines.has(index)) {
+				transformed.push(original);
 				continue;
 			}
-
-			if (inCodeBlock) {
-				// Keep code block content 100% intact
-				transformed.push(line);
-				continue;
-			}
-
 			// Preserve block-level math ($$ ... $$ or \[ ... \])
 			const trimmed = line.trim();
 			if (!inMathBlock) {
 				// Single-line block math
 				if (/^\$\$(.*)\$\$$/.test(trimmed) && trimmed.length > 2) {
-					transformed.push(line);
+					transformed.push(original);
 					continue;
 				}
 				if (/^\\\[(.*)\\\]$/.test(trimmed) && trimmed.length > 4) {
-					transformed.push(line);
+					transformed.push(original);
 					continue;
 				}
 				if (trimmed.startsWith("$$")) {
 					inMathBlock = true;
 					mathBlockDelimiter = "$$";
-					transformed.push(line);
+					transformed.push(original);
 					continue;
 				}
 				if (trimmed.startsWith("\\[")) {
 					inMathBlock = true;
 					mathBlockDelimiter = "\\]";
-					transformed.push(line);
+					transformed.push(original);
 					continue;
 				}
 			} else {
@@ -1216,26 +1220,16 @@ export function setupMarkdownEnhancements(pi: ExtensionAPI): () => void {
 					inMathBlock = false;
 					mathBlockDelimiter = "";
 				}
-				transformed.push(line);
+				transformed.push(original);
 				continue;
 			}
 
-			// 1. Transform callouts
-			let processed = enhanceCallouts(line);
-
-			// 2. Transform headings to avoid raw '#' display
-			processed = enhanceHeadings(processed);
-
-			// 3. Clean up loose spaces in bold markers outside inline code & math
-			processed = enhanceBoldSyntax(processed);
-
-			// 4. Enhance typographic symbols outside inline code & math
-			processed = enhanceInlineSymbols(processed);
-
-			transformed.push(processed);
+			// Reuse the document's reference links while classifying inline source.
+			const processed = enhanceInlineProse(line, lexer.inlineTokens(line));
+			transformed.push(enhanceHeadings(enhanceCallouts(processed)) + ending);
 		}
 
-		return transformed.join("\n");
+		return transformed.join("");
 	});
 	return dispose;
 }

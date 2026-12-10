@@ -1,86 +1,35 @@
-import { InteractiveMode, SessionManager } from "@earendil-works/pi-coding-agent";
-import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
-import type { CustomEntryRecord } from "./extension_types.ts";
-import { customEntryClaims, observeCustomEntry } from "./turn_state_manager.ts";
+import { InteractiveMode, type AgentSessionEvent, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { Component } from "@earendil-works/pi-tui";
+import { wrapMethod } from "../shared/method-wrappers.ts";
+import { completeProcessFolds } from "./process_fold_state.ts";
+import { customEntryClaims, observeCustomEntry, observeCustomMessage, sealActiveGroup } from "./turn_state_manager.ts";
 
-/**
- * Live capture for extension custom entries (pi.appendEntry).
- *
- * CustomEntryComponent is not exported from the pi-coding-agent package, so unlike
- * the tool/custom-message folds we cannot patch the class prototype. Instead this
- * module patches the two choke points that every custom entry passes through:
- *
- * 1. SessionManager.appendCustomEntry — the sole creation path; claims the entry
- *    into the active activity group when the agent is mid-run.
- * 2. InteractiveMode.addCustomEntryToChat — the sole UI construction point; grabs
- *    the freshly added component instance and suppresses its in-place rendering,
- *    exposing it as a delegate view for the fold group instead.
- *
- * Claims and component instances can arrive in either order on session reload, so
- * instances live in a registry and reconcileEntryClaims() applies suppression to
- * whatever was claimed after construction. All state is in-memory; claim decisions
- * are re-derived from session history on every load, nothing is persisted.
- */
-
+type CustomEntry = Extract<SessionEntry, { type: "custom" }>;
 interface EntryComponent extends Component {
-	handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
-	invalidate(): void;
 	setExpanded(expanded: boolean): void;
 }
 
 interface ChatHost {
-	chatContainer: { children: unknown[]; addChild(child: unknown): void };
-	streamingComponent?: unknown;
-	toolOutputExpanded?: boolean;
-	session: { extensionRunner: { getEntryRenderer(customType: string): unknown } };
-	ui: { requestRender(): void };
-	addCustomEntryToChat(entry: { type: string; id?: string; customType?: string }): void;
+	chatContainer: { children: Component[] };
+	entriesRenderedByBoundaryCompaction: Set<string>;
 }
 
-interface SessionManagerInternals {
-	getEntry(id: string): { type: string; id?: string } | undefined;
-	appendCustomEntry(customType: string, data?: unknown): string;
-}
+// Only suppressed instances need tracking. Replayed entries get fresh views and
+// their claims are derived before Pi constructs the new transcript.
+const suppressed = new Map<string, { component: EntryComponent; render: Component["render"] }>();
 
-/** Registry of rendered entry components by session entry id. */
-const instances = new Map<string, EntryComponent>();
-/** Original render/handleMouse per instance, captured before suppression. */
-const originals = new WeakMap<EntryComponent, { render: Component["render"]; handleMouse?: EntryComponent["handleMouse"] }>();
-
-function suppress(component: EntryComponent, record: CustomEntryRecord): void {
-	if (originals.has(component)) return;
-	const originalRender = component.render;
-	const originalMouse = component.handleMouse;
-	originals.set(component, { render: originalRender, handleMouse: originalMouse });
-	record.view = {
-		render: (width) => originalRender.call(component, width),
-		handleMouse: (event) => originalMouse?.call(component, event),
-		invalidate: () => component.invalidate(),
-		setExpanded: (value) => component.setExpanded(value),
-	};
-	component.render = () => [];
-	queueMicrotask(() => record.refresh?.());
-}
-
-/** Register a freshly created chat component; suppress immediately if already claimed. */
-export function registerEntryComponent(entryId: string | undefined, component: EntryComponent): void {
-	if (!entryId) return;
-	instances.set(entryId, component);
-	const record = customEntryClaims.get(entryId);
-	if (record) suppress(component, record);
-}
-
-/** Apply suppression to instances that were constructed before their claim existed. */
-export function reconcileEntryClaims(): void {
-	for (const [id, component] of instances) {
-		const record = customEntryClaims.get(id);
-		if (record) suppress(component, record);
-	}
-}
-
-/** The registry belongs to the chat being torn down; claims reset separately. */
 export function resetEntryCapture(): void {
-	instances.clear();
+	suppressed.clear();
+}
+
+/** Return entries that never found an assistant host to their native position. */
+export function releaseUnboundEntryViews(): void {
+	for (const [id, { component, render }] of suppressed) {
+		if (customEntryClaims.has(id)) continue;
+		component.render = render;
+		component.invalidate();
+		suppressed.delete(id);
+	}
 }
 
 const patchSlot = Symbol.for("mpep.turn-fold.entry-capture");
@@ -88,33 +37,51 @@ const patches = globalThis as unknown as Record<symbol, (() => void) | undefined
 
 export function installEntryCapture(): () => void {
 	patches[patchSlot]?.();
-
-	// Claim at the source: every appendEntry funnels through here, before the UI event.
-	const sessionPrototype = SessionManager.prototype as unknown as SessionManagerInternals;
-	const originalAppend = sessionPrototype.appendCustomEntry;
-	const append = function (this: SessionManagerInternals, customType: string, data?: unknown): string {
-		const id = originalAppend.call(this, customType, data);
-		const entry = this.getEntry(id);
-		if (entry?.type === "custom") observeCustomEntry(entry);
-		return id;
-	};
-	sessionPrototype.appendCustomEntry = append;
-
-	// Capture at the UI edge: the component is the single child this method adds.
-	const modePrototype = InteractiveMode.prototype as unknown as ChatHost;
-	const originalAdd = modePrototype.addCustomEntryToChat;
-	const add = function (this: ChatHost, entry: { type: string; id?: string; customType?: string }): void {
+	const prototype = InteractiveMode.prototype;
+	const disposeEvent = wrapMethod<ChatHost, [AgentSessionEvent], Promise<void>>(
+		prototype,
+		"handleEvent",
+		function (next, event) {
+			// A SessionManager append also runs on Pi's boundary-preview clone. Claim
+			// only actual UI events, and leave already replayed entries to the rebuild.
+			if (event.type === "entry_appended" && !this.entriesRenderedByBoundaryCompaction.has(event.entry.id)) {
+				const entry = event.entry;
+				if (entry.type === "custom") observeCustomEntry(entry);
+				else if (entry.type === "custom_message" && entry.display) {
+					// Pi derives the live CustomMessage timestamp from the persisted ISO date.
+					if (!observeCustomMessage({ ...entry, timestamp: Date.parse(entry.timestamp) })) {
+						sealActiveGroup();
+						completeProcessFolds();
+					}
+				}
+			}
+			return next(event);
+		},
+	);
+	const disposeAdd = wrapMethod<ChatHost, [CustomEntry], void>(prototype, "addCustomEntryToChat", function (next, entry) {
+		const record = customEntryClaims.get(entry.id);
+		if (!record) return next(entry);
 		const before = new Set(this.chatContainer.children);
-		originalAdd.call(this, entry);
-		const component = this.chatContainer.children.filter((child) => !before.has(child))[0] as EntryComponent | undefined;
-		if (component) registerEntryComponent(entry.id, component);
-	};
-	modePrototype.addCustomEntryToChat = add;
+		next(entry);
+		const component = this.chatContainer.children.find((child) => !before.has(child)) as EntryComponent | undefined;
+		if (!component) return;
 
+		const { render, handleMouse } = component;
+		suppressed.set(entry.id, { component, render });
+		record.view = {
+			render: (width) => render.call(component, width),
+			handleMouse: (event) => handleMouse?.call(component, event),
+			invalidate: () => component.invalidate(),
+			setExpanded: (value) => component.setExpanded(value),
+		};
+		component.render = () => [];
+		queueMicrotask(() => record.refresh?.());
+	});
 	const dispose = () => {
-		if (sessionPrototype.appendCustomEntry === append) sessionPrototype.appendCustomEntry = originalAppend;
-		if (modePrototype.addCustomEntryToChat === add) modePrototype.addCustomEntryToChat = originalAdd;
-		instances.clear();
+		disposeAdd();
+		disposeEvent();
+		for (const { component, render } of suppressed.values()) component.render = render;
+		resetEntryCapture();
 		if (patches[patchSlot] === dispose) delete patches[patchSlot];
 	};
 	patches[patchSlot] = dispose;

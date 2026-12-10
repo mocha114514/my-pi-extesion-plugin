@@ -275,33 +275,16 @@ function observedLeaf(ctx: ExtensionCommandContext, capture: TreeCapture): LeafI
 	}
 }
 
-function* effectiveMessages(session: SessionReader): Iterable<unknown> {
-	// New hosts project context edits as well as compaction. The older read-only
-	// API can only tell us the compacted range; don't guess how to apply edits there.
-	const projectable = session as SessionReader & { buildSessionProjection?: () => { messages: unknown[] } };
-	if (typeof projectable.buildSessionProjection === "function") {
-		yield* projectable.buildSessionProjection().messages;
-		return;
-	}
-	const entries = session.buildContextEntries();
-	if (entries.some((entry) => (entry.type as string) === "context_edit")) {
-		throw new Error("This host cannot project context edits.");
-	}
-	for (const entry of entries) {
-		if (entry.type === "message") yield entry.message;
-	}
-}
-
 function countUnpairedCalls(session: SessionReader): number {
 	const pending = new Map<string, number>();
 	let unpaired = 0;
-	for (const message of effectiveMessages(session)) {
-		if (!isRecord(message)) continue;
+	for (const message of session.buildSessionProjection().messages) {
+		if (!message || typeof message !== "object") continue;
 		if (message.role === "assistant" && Array.isArray(message.content)) {
 			// Error and aborted assistant output is not replayed as a completed tool turn.
 			if (message.stopReason === "error" || message.stopReason === "aborted") continue;
 			for (const block of message.content) {
-				if (!isRecord(block) || block.type !== "toolCall" || typeof block.id !== "string" || !block.id) continue;
+				if (!block || block.type !== "toolCall" || typeof block.id !== "string" || !block.id) continue;
 				pending.set(block.id, (pending.get(block.id) ?? 0) + 1);
 				unpaired++;
 			}

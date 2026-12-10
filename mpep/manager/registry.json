@@ -10,7 +10,7 @@
     "id": "path-links",
     "name": "路径短链与超链接",
     "path": "./path-links/index.ts",
-    "desc": "同步开启 hyperlinks。文件路径收成主题色下划线短名，悬停显示完整路径，完整路径点击用系统打开",
+    "desc": "文件路径收成主题色下划线短名，悬停显示完整路径，完整路径点击用系统打开",
     "enabled": true
   },
   {
@@ -74,13 +74,6 @@
     "name": "回复完成系统通知",
     "path": "./turn-notify/index.ts",
     "desc": "每轮回复结束后弹出系统通知并播放提示音，三平台原生实现，失败时退化为终端响铃",
-    "enabled": true
-  },
-  {
-    "id": "theme-distributor",
-    "name": "MPEP 蓝色主题分发",
-    "path": "./theme-distributor.ts",
-    "desc": "首次加载自动安装并选中 mpep-blue 主题，禁用即卸载并还原原主题",
     "enabled": true
   },
   {

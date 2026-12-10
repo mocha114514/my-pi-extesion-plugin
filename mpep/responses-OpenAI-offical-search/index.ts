@@ -5,8 +5,8 @@ import {
     type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
-import { t } from "../shared/i18n/index.ts";
-import { CitationCollector } from "./citations.ts";
+import { getLocale, t } from "../shared/i18n/index.ts";
+import { CitationCollector, type MpepWebSearchTextContent } from "./citations.ts";
 import {
     emptySearchRules,
     loadSearchRules,
@@ -22,7 +22,9 @@ export default function responsesOfficialSearchExtension(pi: ExtensionAPI): void
     let sessionId: string | undefined;
     let generation = 0;
     const collectors = new Map<string, CitationCollector>();
-    const routing = new Map<string, () => void>();
+    type Installed = Extract<ReturnType<typeof installSearchRouting>, { status: "installed" }>;
+    const routing = new Map<string, Installed>();
+    const warned = new Set<string>();
     const inactiveRules = emptySearchRules();
 
     const clearCitations = () => {
@@ -35,8 +37,9 @@ export default function responsesOfficialSearchExtension(pi: ExtensionAPI): void
         rules = inactiveRules;
         sessionId = undefined;
         clearCitations();
-        for (const dispose of routing.values()) dispose();
+        for (const installation of routing.values()) installation.dispose();
         routing.clear();
+        warned.clear();
     };
 
     const syncSession = (ctx: ExtensionContext) => {
@@ -67,29 +70,55 @@ export default function responsesOfficialSearchExtension(pi: ExtensionAPI): void
     });
 
     pi.on("before_agent_start", (_event, ctx) => {
-        if (ctx.model?.api !== "pi-virtual") return;
-        // Install after all session_start handlers (including Responses WS),
-        // but before Pi resolves the virtual selection for its first request.
+        // After other extensions register providers, but before Pi resolves a virtual route.
         const installedGeneration = generation;
         for (const providerId of rules.providers) {
-            if (routing.has(providerId)) continue;
-            const dispose = installSearchRouting(pi, ctx.modelRegistry, providerId,
-                () => generation === installedGeneration ? rules : inactiveRules);
-            if (dispose) routing.set(providerId, dispose);
+            const previous = routing.get(providerId);
+            if (previous?.isCurrent()) continue;
+            previous?.dispose();
+            routing.delete(providerId);
+            try {
+                const result = installSearchRouting(pi, ctx.modelRegistry, providerId,
+                    () => generation === installedGeneration ? rules : inactiveRules);
+                if (result.status === "installed") routing.set(providerId, result);
+                else if (result.status === "conflict" && !warned.has(providerId)) {
+                    warned.add(providerId);
+                    ctx.ui.notify(getLocale() === "zh-CN"
+                        ? `Responses 网页搜索已跳过 ${providerId}：该提供商由其他扩展注册，未修改其注册。`
+                        : `Responses web search skipped ${providerId}: another extension owns this provider. Its registration was left unchanged.`, "warning");
+                }
+            } catch {
+                ctx.ui.notify(getLocale() === "zh-CN"
+                    ? `无法为 ${providerId} 启用 Responses 网页搜索。`
+                    : `Could not enable Responses web search for ${providerId}.`, "error");
+            }
         }
     });
 
-    pi.on("before_provider_request", (event, ctx) => {
-        syncSession(ctx);
-        if (!ctx.model || routing.has(ctx.model.provider) || !shouldUseOfficialSearch(ctx.model, rules)) return;
-        // A physical selection needs no provider overlay. For virtual runs,
-        // this event has no target identity; the stream callback handles them.
-        return injectWebSearch(event.payload);
+    pi.on("context", (event) => {
+        let changed = false;
+        const messages = event.messages.map((message) => {
+            if (message.role !== "assistant") return message;
+            let restored = false;
+            const content = message.content.map((block) => {
+                if (block.type !== "text") return block;
+                const { mpepWebSearch, ...text } = block as MpepWebSearchTextContent;
+                if (typeof mpepWebSearch?.sourceText !== "string") return block;
+                restored = true;
+                return { ...text, text: mpepWebSearch.sourceText };
+            });
+            if (!restored) return message;
+            changed = true;
+            // Keep textSignature paired with the original provider text. Only the request
+            // transcript changes; displayed and persisted citations stay intact.
+            return { ...message, content };
+        });
+        return changed ? { messages } : undefined;
     });
 
     pi.on("provider_stream_event", (event, ctx) => {
         syncSession(ctx);
-        if (!shouldUseOfficialSearch({
+        if (!routing.get(event.provider)?.isCurrent() || !shouldUseOfficialSearch({
             api: event.api,
             provider: event.provider,
             id: event.model,

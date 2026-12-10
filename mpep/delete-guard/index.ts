@@ -1,5 +1,7 @@
+import { realpathSync } from "node:fs";
+import { normalize } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { AgentSession, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isPluginEnabled } from "../manager/preferences.ts";
 import { DELETE_GUARD_CHILD_ENV, type DeleteApprovalRequest } from "../shared/delete-approval.ts";
 import { t } from "../shared/i18n/index.ts";
@@ -46,22 +48,93 @@ function managedEntry(): string | undefined {
 	return entry && entry !== "1" && finalExtension >= 0 && process.argv[finalExtension + 1] === entry ? entry : undefined;
 }
 
+interface RunnerExtension {
+	path: string;
+	handlers: ReadonlyMap<string, readonly unknown[]>;
+}
+
+function getRunnerExtensions(ctx: ExtensionContext): readonly RunnerExtension[] | undefined {
+	// Pi 1.9 doesn't expose the runner through ExtensionContext. Its synchronous
+	// isIdle callback reads the owning AgentSession getter, which lets us locate
+	// this session's runner without leaving a patch installed across an event.
+	const proto = AgentSession.prototype;
+	const property = Object.getOwnPropertyDescriptor(proto, "isIdle");
+	const get = property?.get;
+	if (!property?.configurable || !get) return;
+	const manager = ctx.sessionManager;
+	let extensions: readonly RunnerExtension[] | undefined;
+	Object.defineProperty(proto, "isIdle", {
+		...property,
+		get(this: AgentSession) {
+			if (this.sessionManager === manager) {
+				const runner = this.extensionRunner as unknown as { extensions?: readonly RunnerExtension[] };
+				if (Array.isArray(runner.extensions)) extensions = runner.extensions;
+			}
+			return get.call(this);
+		},
+	});
+	try { ctx.isIdle(); }
+	finally { Object.defineProperty(proto, "isIdle", property); }
+	return extensions;
+}
+
+function pathKey(path: string): string {
+	const normalized = normalize(path);
+	return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function makeOrderWarning(entry: string): (ctx: ExtensionContext) => void {
+	let canonicalEntry = entry;
+	try { canonicalEntry = realpathSync(entry); } catch { /* Keep the loader's original path. */ }
+	const guardKey = pathKey(canonicalEntry);
+	let extensions: readonly RunnerExtension[] | undefined;
+	let lastWarning: string | undefined;
+
+	return (ctx) => {
+		try {
+			// Use the live handler maps, not configured paths or declared extensions.
+			// on()/unsubscribe() may change these maps without replacing the runner.
+			extensions ??= getRunnerExtensions(ctx);
+			if (!extensions) return;
+			const guardIndex = extensions.findIndex(ext => pathKey(ext.path) === guardKey && ext.handlers.get("tool_call")?.length);
+			if (guardIndex < 0) return;
+			const later = extensions.slice(guardIndex + 1)
+				.filter(ext => ext.handlers.get("tool_call")?.length)
+				.map(ext => ext.path);
+			if (!later.length) {
+				lastWarning = undefined;
+				return;
+			}
+			const signature = JSON.stringify(later);
+			if (signature === lastWarning) return;
+			const message = t("deleteGuard.hookOrderWarning", { extensions: later.map(visible).join(", ") });
+			if (ctx.hasUI) ctx.ui.notify(message, "warning");
+			else console.warn(message);
+			lastWarning = signature;
+		} catch {
+			// Unknown runner shape or unavailable UI must not alter approval behavior.
+		}
+	};
+}
+
 export default function deleteGuard(pi: ExtensionAPI): void {
 	// A native package may reintroduce this file after preflight. Only the
 	// distinct, final CLI entry may register the guard in a managed subagent.
 	if (managedEntry()) return;
-	registerDeleteGuard(pi, process.env[DELETE_GUARD_CHILD_ENV] === "1");
+	registerDeleteGuard(pi, process.env[DELETE_GUARD_CHILD_ENV] === "1", fileURLToPath(import.meta.url));
 }
 
 export function installManagedDeleteGuard(pi: ExtensionAPI, entryUrl: string): void {
-	if (managedEntry() !== fileURLToPath(entryUrl)) return;
-	registerDeleteGuard(pi, true);
+	const entry = fileURLToPath(entryUrl);
+	if (managedEntry() !== entry) return;
+	registerDeleteGuard(pi, true, entry);
 }
 
-function registerDeleteGuard(pi: ExtensionAPI, child: boolean): void {
+function registerDeleteGuard(pi: ExtensionAPI, child: boolean, entry: string): void {
 	installations[SLOT]?.();
 	if (!isPluginEnabled("delete-guard")) return;
 	const queue = new ApprovalQueue();
+	const warnAboutOrder = makeOrderWarning(entry);
 	let active = true;
 	let sessionId: string | undefined;
 	let lifetime = new AbortController();
@@ -78,6 +151,7 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean): void {
 		// Superseded handlers leave new calls to the current installation. Any
 		// already-pending call still observes its aborted lifetime below.
 		if (!active) return;
+		warnAboutOrder(ctx);
 		try {
 			const intent = detectToolDeletion(pi, event.toolName, event.input, ctx.cwd);
 			if (!intent) return;
@@ -137,13 +211,17 @@ function registerDeleteGuard(pi: ExtensionAPI, child: boolean): void {
 				return blocked(`Deletion ${decision === "denied" ? "rejected by the user" : "cancelled without approval"}. Nothing was executed. ${doNotBypass}`);
 			});
 		} catch (error) {
-			// Pi may continue a tool after an event handler throws. Return an
-			// explicit block on detection/UI failures instead of throwing through.
+			// Pi 1.9 propagates tool_call exceptions and blocks execution. Return an
+			// explicit block to give detection/UI failures a consistent approval reason.
 			return blocked(`Deletion approval could not be completed; the operation was NOT executed. ${String(error)} ${doNotBypass}`);
 		}
 	});
 
 	pi.on("session_start", (_event, ctx) => bind(ctx));
+	// Pi emits this after session_start handlers finish, including on reload.
+	pi.on("resources_discover", (_event, ctx) => {
+		if (active) warnAboutOrder(ctx);
+	});
 	pi.on("session_shutdown", () => {
 		lifetime.abort();
 		sessionId = undefined;

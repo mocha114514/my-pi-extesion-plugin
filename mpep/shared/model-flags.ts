@@ -111,11 +111,12 @@ export function createModelFlagReader(
 
 	function parseDocument(text: string): Node {
 		const errors: ParseError[] = [];
-		// Pi's stripJsonComments removes // comments and trailing commas, then
-		// JSON.parse runs. Accept those commas here; block comments are JSONC too.
-		const tree = parseTree(stripLeadingBom(text), errors, {
-			allowTrailingComma: true,
-		});
+		// Match Pi's stripJsonComments preprocessing. Keep the syntax tree so
+		// duplicate flags remain visible to our conflict checks.
+		const json = stripLeadingBom(text)
+			.replace(/"(?:\\.|[^"\\])*"|\/\/[^\n]*/g, (match) => (match[0] === '"' ? match : ""))
+			.replace(/"(?:\\.|[^"\\])*"|,(\s*[}\]])/g, (match, tail) => tail ?? (match[0] === '"' ? match : ""));
+		const tree = parseTree(json, errors, { disallowComments: true });
 		if (!tree || errors.length > 0) fail(invalidJson);
 		if (tree.type !== "object") fail(malformedStructure);
 		return tree;

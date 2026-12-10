@@ -12,7 +12,6 @@ import { sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-w
 import {
 	SELECTION_MARKER_PREFIX,
 	parseSelectionMarkers,
-	stripSelectionMarkers,
 	type CellBox,
 	type ParsedMarkers,
 } from "./selection-markers.ts";
@@ -97,7 +96,7 @@ interface WrapPieceCopy {
 type CopyPiece = { kind: "line"; text: string } | FramePieceCopy | WrapPieceCopy;
 
 function isBlankLine(line: string): boolean {
-	return stripSelectionMarkers(line).trim() === "";
+	return stripTerminalSequences(line).trim() === "";
 }
 
 function includedEdge(point: SelectionPoint): number {
@@ -155,7 +154,7 @@ function findMarkedAbove(
 	for (let row = fromRow; row >= 0; row--) {
 		const line = lines[row] ?? "";
 		if (!line.includes(SELECTION_MARKER_PREFIX)) {
-			if (line.trim() === "") continue;
+			if (isBlankLine(line)) continue;
 			return undefined;
 		}
 		const parsed = parseSelectionMarkers(line);
@@ -229,35 +228,26 @@ function logicalRowComplete(
 	return !sameLogicalRow(firstSelected - 1) && !sameLogicalRow(lastSelected + 1);
 }
 
-function planTable(
+function planTableOccurrence(
 	lines: readonly string[],
 	rows: readonly RowRef[],
+	tableId: number,
 	selection: SelectionBounds,
 	columns: ColumnFn,
 ): SelectionPlan | null {
-	let tableId: number | undefined;
-	for (const row of rows) {
-		if (isBlankLine(row.line)) continue;
-		const table = row.parsed.table;
-		if (!table) return null;
-		if (tableId === undefined) tableId = table.id;
-		else if (tableId !== table.id) return null;
-	}
-	if (tableId === undefined) return null;
-
 	const sample = rows.find((row) => row.parsed.table?.id === tableId && row.parsed.table.cells.length > 0);
 	const table = sample?.parsed.table;
 	const span = horizontalSpan(selection);
 	if (!sample || !table || !span) return null;
 
-	const cols = cellsTouched(table.cells, span.left - sample.parsed.origin, span.right - sample.parsed.origin);
+	const cols = cellsTouched(table.cells, span.left - table.origin, span.right - table.origin);
 	if (cols.length === 0) return null;
 	// A single line that stays inside one cell keeps the characters the user actually dragged.
 	if (selection.start.row === selection.end.row && cols.length <= 1) return null;
 
 	const payload = findMarkedAbove(
 		lines,
-		selection.start.row,
+		sample.row,
 		(parsed) => parsed.table?.id === tableId && parsed.tableRows !== undefined,
 	)?.tableRows;
 	const firstCol = cols[0] ?? 0;
@@ -282,8 +272,8 @@ function planTable(
 		// Highlight and copy both stop where the pointer stopped: the native per-row
 		// range is clipped to the first..last selected cell.
 		const native = columns(row.line, row.row, selection);
-		const blockStart = row.parsed.origin + first.start;
-		const blockEnd = row.parsed.origin + last.end;
+		const blockStart = marker.origin + first.start;
+		const blockEnd = marker.origin + last.end;
 		const clipStart = Math.max(native.start, blockStart);
 		const clipEnd = Math.min(native.end, blockEnd);
 		highlight.set(row.row, clipEnd > clipStart ? { kind: "span", start: clipStart, end: clipEnd } : { kind: "none" });
@@ -291,7 +281,7 @@ function planTable(
 		let covered = true;
 		for (const index of cols) {
 			const cell = marker.cells[index];
-			if (!cell || !cellContentCovered(row.line, native, row.parsed.origin, cell)) covered = false;
+			if (!cell || !cellContentCovered(row.line, native, marker.origin, cell)) covered = false;
 		}
 
 		let group = groupByLogical.get(marker.logicalRow);
@@ -327,7 +317,7 @@ function planTable(
 			const marker = entry.row.parsed.table;
 			const fields = cols.map((index) => {
 				const cell = marker?.cells[index];
-				return cell ? cellFragment(entry.row.line, entry.native, entry.row.parsed.origin, cell) : "";
+				return marker && cell ? cellFragment(entry.row.line, entry.native, marker.origin, cell) : "";
 			});
 			copied.push(fields.join("\t"));
 		}
@@ -336,6 +326,44 @@ function planTable(
 	// A drag that only touched rules has no cell to snap to; keep the glyphs the user selected.
 	if (copied.length === 0) return null;
 	return { highlight, lines: copied };
+}
+
+function planTable(
+	lines: readonly string[],
+	rows: readonly RowRef[],
+	selection: SelectionBounds,
+	columns: ColumnFn,
+): SelectionPlan | null {
+	let tableId: number | undefined;
+	const occurrences: RowRef[][] = [[]];
+	let current = occurrences[0]!;
+	for (const row of rows) {
+		if (isBlankLine(row.line)) continue;
+		const table = row.parsed.table;
+		if (!table || (tableId !== undefined && tableId !== table.id)) return null;
+		tableId = table.id;
+		// Pi can reuse an identical table's cached lines, including its ID. The
+		// logical payload occurs on its top rule only, so it starts a new occurrence.
+		if (row.parsed.tableRows && current.length > 0) {
+			current = [];
+			occurrences.push(current);
+		}
+		current.push(row);
+	}
+	if (tableId === undefined) return null;
+	if (occurrences.length === 1) return planTableOccurrence(lines, current, tableId, selection, columns);
+
+	const plan: SelectionPlan = { highlight: new Map(), lines: [] };
+	for (const occurrence of occurrences) {
+		const table = planTableOccurrence(lines, occurrence, tableId, selection, columns);
+		if (!table) {
+			for (const row of occurrence) plan.highlight.set(row.row, { kind: "none" });
+			continue;
+		}
+		for (const [row, action] of table.highlight) plan.highlight.set(row, action);
+		plan.lines.push(...table.lines);
+	}
+	return plan.lines.length > 0 ? plan : null;
 }
 
 /** Stream copy used when no table or code frame claims the selection. */
@@ -356,22 +384,24 @@ export function readStreamSelection(
 function frameInner(parsed: ParsedMarkers): { start: number; end: number } | undefined {
 	const frame = parsed.frame;
 	if (!frame || frame.role !== "body" || frame.frameWidth <= 0) return undefined;
-	const start = parsed.origin + frame.left;
-	const end = parsed.origin + frame.frameWidth - frame.right;
+	const start = frame.origin + frame.left;
+	const end = frame.origin + frame.frameWidth - frame.right;
 	if (end <= start) return undefined;
 	return { start, end };
 }
 
-/** Visible column just after the last non-padding character. Margins sit left of the marker, so this is measured from column 0. */
-function wrapContentEnd(line: string): number {
-	return visibleWidth(stripTerminalSequences(stripSelectionMarkers(line)).trimEnd());
+/** The wrap text, excluding enclosing frame chrome and renderer padding. */
+function visibleWrapPart(line: string, parsed: ParsedMarkers): string {
+	const origin = parsed.wrap?.origin ?? 0;
+	const end = frameInner(parsed)?.end ?? visibleWidth(line);
+	return stripTerminalSequences(sliceByColumn(line, origin, Math.max(0, end - origin), true)).trimEnd();
 }
 
 /** Indent, list marker, or quote border that renderers place before the wrap marker. */
-function wrapPrefix(line: string): string {
-	const markerAt = line.indexOf(SELECTION_MARKER_PREFIX);
-	if (markerAt <= 0) return "";
-	return stripTerminalSequences(line.slice(0, markerAt));
+function wrapPrefix(line: string, parsed: ParsedMarkers, selectionStart = 0): string {
+	const start = Math.max(frameInner(parsed)?.start ?? 0, selectionStart);
+	const width = (parsed.wrap?.origin ?? start) - start;
+	return width > 0 ? stripTerminalSequences(sliceByColumn(line, start, width, true)) : "";
 }
 
 function planBlocks(
@@ -414,7 +444,7 @@ function planBlocks(
 					id: wrap.id,
 					part: wrap.part,
 					partCount: wrap.partCount,
-					full,
+					full: start <= wrap.origin && end >= wrap.origin + visibleWidth(visibleWrapPart(row.line, row.parsed)),
 					start,
 					end,
 					slice,
@@ -446,7 +476,7 @@ function planBlocks(
 			id: wrap.id,
 			part: wrap.part,
 			partCount: wrap.partCount,
-			full: stream.start <= row.parsed.origin && stream.end >= wrapContentEnd(row.line),
+			full: stream.start <= wrap.origin && stream.end >= wrap.origin + visibleWidth(visibleWrapPart(row.line, row.parsed)),
 			start: stream.start,
 			end: stream.end,
 			slice: streamCopy(row.line, row.row, selection, columns),
@@ -485,7 +515,7 @@ function planSingleFrameRow(
 	const wrap = parsed.wrap;
 	const coversInside = stream.start <= inner.start && stream.end >= inner.end;
 	if (wrap && coversInside && wrap.part === 0 && wrap.partCount === 1 && parsed.wrapText !== undefined) {
-		return { highlight, lines: [expandCopiedText(parsed.wrapText).replace(/\r$/, "")] };
+		return { highlight, lines: [expandCopiedText(wrapPrefix(line, parsed) + parsed.wrapText).replace(/\r$/, "")] };
 	}
 	return {
 		highlight,
@@ -511,16 +541,16 @@ function groupIsComplete(group: readonly FramePieceCopy[], source: string[] | un
  * covered rows are sliced, at the exact stream columns of the drag.
  *
  * Returns undefined when the payload cannot be matched safely; the caller then
- * keeps the per-row slices. Frame-embedded prose keeps per-row slices too: its
- * columns are clipped to the frame inner box, which the payload knows nothing
- * about.
+ * keeps the per-row slices. Match without ANSI, then translate the matched range
+ * back to terminal cells before slicing, so OSC 8 targets survive the rejoin.
  */
 function rejoinWrapGroup(
 	lines: readonly string[],
 	group: readonly WrapPieceCopy[],
-	text: string,
+	ansiText: string,
 ): string | undefined {
 	if (group.length < 2) return undefined;
+	const text = stripTerminalSequences(ansiText);
 	const first = group[0];
 	const last = group[group.length - 1];
 	if (!first || !last) return undefined;
@@ -540,12 +570,11 @@ function rejoinWrapGroup(
 	for (const piece of group) {
 		const line = lines[piece.row] ?? "";
 		const parsed = parseSelectionMarkers(line);
-		if (parsed.frame || parsed.wrap?.id !== first.id) return undefined;
-		const cleaned = stripTerminalSequences(stripSelectionMarkers(line));
-		const partText = sliceByColumn(cleaned, parsed.origin, visibleWidth(cleaned) - parsed.origin, true).trimEnd();
+		if (parsed.wrap?.id !== first.id) return undefined;
+		const partText = visibleWrapPart(line, parsed);
 		if (partText === "") return undefined;
 		partTexts.push(partText);
-		origins.push(parsed.origin);
+		origins.push(parsed.wrap.origin);
 	}
 
 	// Locate every covered part inside the payload. The group may start in the
@@ -590,15 +619,12 @@ function rejoinWrapGroup(
 		: lastStart + charOffset(lastText, last.end - (origins[origins.length - 1] ?? 0));
 	if (payloadEnd < payloadStart) return undefined;
 
-	let result = text.slice(payloadStart, payloadEnd);
-	if (payloadStart === 0) {
-		// Same prefix rule as the complete path: padding/bullets belong to the
-		// first visual line only, and a frame owns its own border.
-		const head = lines[first.row] ?? "";
-		const prefix = parseSelectionMarkers(head).frame ? "" : wrapPrefix(head);
-		result = prefix + result;
-	}
-	return expandCopiedText(result).replace(/\r$/, "");
+	const startCell = visibleWidth(text.slice(0, payloadStart));
+	const endCell = visibleWidth(text.slice(0, payloadEnd));
+	const result = sliceByColumn(ansiText, startCell, Math.max(0, endCell - startCell), true);
+	const head = lines[first.row] ?? "";
+	const prefix = payloadStart === 0 ? wrapPrefix(head, parseSelectionMarkers(head), first.start) : "";
+	return expandCopiedText(prefix + result).replace(/\r$/, "");
 }
 
 function collapsePieces(lines: readonly string[], pieces: readonly CopyPiece[]): string[] {
@@ -649,7 +675,11 @@ function collapsePieces(lines: readonly string[], pieces: readonly CopyPiece[]):
 			index += 1;
 			while (index < pieces.length) {
 				const next = pieces[index];
-				if (!next || next.kind !== "wrap" || next.id !== piece.id) break;
+				const previous = group[group.length - 1]!;
+				if (
+					!next || next.kind !== "wrap" || next.id !== piece.id ||
+					next.part !== previous.part + 1 || next.row !== previous.row + 1
+				) break;
 				group.push(next);
 				index += 1;
 			}
@@ -659,12 +689,10 @@ function collapsePieces(lines: readonly string[], pieces: readonly CopyPiece[]):
 				group.length === piece.partCount &&
 				group.every((part, partIndex) => part.full && part.part === partIndex);
 			if (complete) {
-				// Keep the first visual line's prefix (list bullet, quote border, padding) once;
-				// continuation lines repeat only indent, which the payload already replaces.
-				// A frame around the wrap (user bubble, code card) owns that prefix; its
-				// bars are not part of the logical text.
-				const head = lines[group[0]?.row ?? -1] ?? "";
-				const prefix = parseSelectionMarkers(head).frame ? "" : wrapPrefix(head);
+				// Keep the selected part of the first row's indent or bullet, not the
+				// enclosing bubble's border or any continuation-line indentation.
+				const head = lines[piece.row] ?? "";
+				const prefix = wrapPrefix(head, parseSelectionMarkers(head), piece.start);
 				collapsed.push(expandCopiedText(prefix + text).replace(/\r$/, ""));
 				continue;
 			}

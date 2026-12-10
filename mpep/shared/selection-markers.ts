@@ -24,6 +24,8 @@ export interface CellBox {
 
 export interface TableMarker {
 	id: number;
+	/** Visible column of this table's marker, not that of its surrounding frame. */
+	origin: number;
 	/** -1 on a rule line. Header is 0, body rows follow. */
 	logicalRow: number;
 	cells: CellBox[];
@@ -31,6 +33,7 @@ export interface TableMarker {
 
 export interface FrameMarker {
 	id: number;
+	origin: number;
 	role: "top" | "body" | "bottom";
 	left: number;
 	right: number;
@@ -42,19 +45,19 @@ export interface FrameMarker {
 
 export interface WrapMarker {
 	id: number;
+	origin: number;
 	part: number;
 	partCount: number;
 }
 
 export interface ParsedMarkers {
-	/** Visible column where the marker sits (after left padding and any leading SGR). */
-	origin: number;
 	table?: TableMarker;
 	tableRows?: string[][];
+	/** The innermost frame wins on a line with nested frames. */
 	frame?: FrameMarker;
 	frameSource?: string[];
 	wrap?: WrapMarker;
-	/** Plain text of the whole logical line, attached to part 0 of a wrap group. */
+	/** ANSI-bearing text of the whole logical line, attached to part 0 of a wrap group. */
 	wrapText?: string;
 }
 
@@ -134,13 +137,13 @@ export function decorateFrame(pieces: readonly FramePiece[], frameWidth: number,
 
 /**
  * Mark the soft-wrapped visual parts of one logical prose line.
- * `plainText` is the unwrapped visible text (ANSI already stripped); it rides on part 0
- * so a copy that covers every part can rejoin the visual rows into the real line.
+ * The unwrapped text rides on part 0. Keep OSC 8 links so the copy expander can
+ * recover their destinations after it rejoins the visual rows.
  */
-export function markWrapLines(parts: readonly string[], plainText: string): string[] {
+export function markWrapLines(parts: readonly string[], text: string): string[] {
 	if (parts.length === 0) return [];
 	const id = allocSelectionBlockId();
-	const payload = osc(`p|${id}|${encodeJson(plainText)}`);
+	const payload = osc(`p|${id}|${encodeJson(text)}`);
 	return parts.map((part, index) => osc(`w|${id}|${index}|${parts.length}`) + (index === 0 ? payload : "") + part);
 }
 
@@ -149,7 +152,7 @@ export function stripSelectionMarkers(value: string): string {
 	return value.replace(/\x1b\]777;mpep;[^\x07]*\x07/g, "");
 }
 
-function applyPayload(parsed: ParsedMarkers, payload: string): void {
+function applyPayload(parsed: ParsedMarkers, payload: string, origin: number): void {
 	const bits = payload.split("|");
 	const kind = bits[0];
 	if (kind === "t") {
@@ -165,7 +168,8 @@ function applyPayload(parsed: ParsedMarkers, payload: string): void {
 			if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) continue;
 			cells.push({ start, end });
 		}
-		parsed.table = { id, logicalRow, cells };
+		parsed.table = { id, origin, logicalRow, cells };
+		parsed.tableRows = undefined;
 		return;
 	}
 	if (kind === "d") {
@@ -181,6 +185,7 @@ function applyPayload(parsed: ParsedMarkers, payload: string): void {
 		return;
 	}
 	if (kind === "s") {
+		if (parsed.frame?.id !== Number(bits[1])) return;
 		try {
 			const source = asStringList(decodeJson(bits.slice(2).join("|")));
 			if (source) parsed.frameSource = source;
@@ -194,10 +199,12 @@ function applyPayload(parsed: ParsedMarkers, payload: string): void {
 		const part = Number.parseInt(bits[2] ?? "", 10);
 		const partCount = Number.parseInt(bits[3] ?? "", 10);
 		if ([id, part, partCount].some((value) => !Number.isFinite(value))) return;
-		parsed.wrap = { id, part, partCount };
+		parsed.wrap = { id, origin, part, partCount };
+		parsed.wrapText = undefined;
 		return;
 	}
 	if (kind === "p") {
+		if (parsed.wrap?.id !== Number(bits[1])) return;
 		try {
 			const text = decodeJson(bits.slice(2).join("|"));
 			if (typeof text === "string") parsed.wrapText = text;
@@ -216,17 +223,19 @@ function applyPayload(parsed: ParsedMarkers, payload: string): void {
 		const partCount = Number.parseInt(bits[8] ?? "", 10);
 		if ([id, left, right, frameWidth, src, part, partCount].some((value) => !Number.isFinite(value))) return;
 		const role = bits[2] === "b" ? "body" : bits[2] === "u" ? "bottom" : "top";
-		parsed.frame = { id, role, left, right, frameWidth, src, part, partCount };
+		parsed.frame = { id, origin, role, left, right, frameWidth, src, part, partCount };
+		parsed.frameSource = undefined;
 	}
 }
 
 export function parseSelectionMarkers(line: string): ParsedMarkers {
-	const parsed: ParsedMarkers = { origin: 0 };
+	const parsed: ParsedMarkers = {};
 	if (!line.includes(SELECTION_MARKER_PREFIX)) return parsed;
-	const markerAt = line.indexOf(SELECTION_MARKER_PREFIX);
-	parsed.origin = markerAt <= 0 ? 0 : visibleWidth(line.slice(0, markerAt));
 	for (const match of line.matchAll(/\x1b\]777;mpep;([^\x07]*)\x07/g)) {
-		applyPayload(parsed, match[1] ?? "");
+		// A bubble's marker is followed by its border and padding before any child marker.
+		const markerAt = match.index ?? 0;
+		const origin = markerAt === 0 ? 0 : visibleWidth(line.slice(0, markerAt));
+		applyPayload(parsed, match[1] ?? "", origin);
 	}
 	return parsed;
 }
