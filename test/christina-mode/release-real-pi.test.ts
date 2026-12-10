@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { finishReleaseArchive } from "../../mpep/christina-mode/worker/release-guard.ts";
 import type { ChristinaConfig } from "../../mpep/christina-mode/config.ts";
+import { ChristinaRoster } from "../../mpep/christina-mode/roster.ts";
 import { ChristinaRosterStore } from "../../mpep/christina-mode/roster-store.ts";
 import type { WorkerActivity } from "../../mpep/christina-mode/worker/manager-activity.ts";
 import { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager.ts";
@@ -102,13 +103,18 @@ export default function(pi) {
 	Object.assign(process.env, environment);
 	const main = path.join(root, "main.jsonl");
 	const openStore = store = ChristinaRosterStore.open("real-release", root, { cwd: root, mainSessionFile: main });
+	const make = (slot = openStore.allocate()) => {
+		const manager = new ChristinaWorkerManager("main", "real-release", root, root, config, "fixture/offline", "off", false, false,
+			{ onWakeup() {}, onStateChange() {} }, undefined, undefined, [], undefined, undefined, main, slot);
+		managers.push(manager);
+		return manager;
+	};
 	return {
 		at: (name: string) => path.join(root, name),
-		make(slot = openStore.allocate()) {
-			const manager = new ChristinaWorkerManager("main", "real-release", root, root, config, "fixture/offline", "off", false, false,
-				{ onWakeup() {}, onStateChange() {} }, undefined, undefined, [], undefined, undefined, main, slot);
-			managers.push(manager);
-			return manager;
+		make,
+		makeRoster: (count: number) => {
+			const ids = Array.from({ length: count }, () => openStore.allocate());
+			return { ids, roster: new ChristinaRoster(openStore, make, () => {}) };
 		},
 	};
 }
@@ -128,6 +134,64 @@ function hasBuiltInMcp(): boolean {
 		return source.includes("MCP servers need attention") && source.includes("startConnection");
 	});
 }
+
+test("Windows real Pi uses a native release scan while three other workers restart", { skip: !hasCli || process.platform !== "win32" }, async t => {
+	const f = fixture(t, `
+	pi.registerCommand("observe-native-release", { handler: async () => {
+		const scope = process.env.MPEP_CHRISTINA_PROCESS_SCOPE;
+		if (!scope?.startsWith("win32:")) throw new Error("Fixture has no Windows Job");
+		const job = scope.slice("win32:".length);
+		const { createRequire, syncBuiltinESMExports } = await import("node:module");
+		const childProcess = createRequire(import.meta.url)("node:child_process");
+		const spawnSync = childProcess.spawnSync;
+		childProcess.spawnSync = (...args) => {
+			// Only reject the worker's old scan, not the manager starting Job helpers.
+			if (args[1]?.some(arg => arg.includes("Get-CimInstance Win32_Process"))) {
+				fs.writeFileSync(at("legacy-scan"), "");
+				throw new Error("Worker spawned the legacy scan");
+			}
+			return spawnSync(...args);
+		};
+		syncBuiltinESMExports();
+		pi.on("session_shutdown", () => {
+			try {
+				const marker = fs.readFileSync(path.join(job, "scan-v1"), "utf8").trim();
+				const [nonce, writer, mac] = fs.readFileSync(path.join(job, "scan-v1-response"), "utf8").split("\\n")[0].split(":");
+				fs.writeFileSync(at("native-release"), JSON.stringify({ marker, writer, nonce, mac }));
+			} finally {
+				childProcess.spawnSync = spawnSync;
+				syncBuiltinESMExports();
+			}
+		});
+	} });`);
+	const { roster, ids } = f.makeRoster(4);
+	for (const id of ids) await roster.manage("wake", id);
+	const [target, ...others] = ids;
+	const client = (roster.getWorker(target) as unknown as { client: ChristinaRpcClient }).client;
+	const writer = client.pid();
+	const previous = others.map(id => roster.getWorker(id).getSnapshot().sessionId);
+	const previousPids = others.map(id => (roster.getWorker(id) as unknown as { client: ChristinaRpcClient }).client.pid());
+	await client.prompt("/observe-native-release");
+	const released = roster.manage("release", target);
+	const restarts = others.map(id => roster.recover(id, "restart"));
+	const [release, ...recovered] = await Promise.allSettled([released, ...restarts]);
+	for (const [index, result] of [release, ...recovered].entries()) {
+		if (result.status === "rejected") assert.fail(`${index === 0 ? "release" : `restart ${index}`}: ${result.reason}`);
+	}
+	assert.equal(roster.row(target).state, "released");
+	for (const [index, id] of others.entries()) {
+		assert.equal(roster.row(id).state, "live");
+		assert.equal(roster.getWorker(id).getSnapshot().sessionId, previous[index]);
+		const current = (roster.getWorker(id) as unknown as { client: ChristinaRpcClient }).client.pid();
+		assert.notEqual(current, previousPids[index], "restart launched a replacement writer");
+	}
+	assert.equal(fs.existsSync(f.at("legacy-scan")), false);
+	const proof = JSON.parse(fs.readFileSync(f.at("native-release"), "utf8"));
+	assert.equal(proof.marker, `native-v1:${writer}`);
+	assert.equal(proof.writer, String(writer));
+	assert.match(proof.nonce, /^[0-9a-f-]{36}$/);
+	assert.match(proof.mac, /^[0-9a-f]{64}$/);
+});
 
 test("release accepts an unchanged Pi archive containing a losslessly loaded signed zero", t => {
 	const dir = fs.mkdtempSync(path.join(tmpdir(), "mpep-release-leaf-"));

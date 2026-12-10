@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { ChildProcess } from "node:child_process";
+import { createHmac, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
@@ -9,8 +10,10 @@ import test from "node:test";
 import { inspectPosixChristinaGroup } from "./helpers/posix-guardian.ts";
 import { parseDarwinProcessTable, parseLinuxPosixStat, posixProcMountIdentity } from "../../mpep/christina-mode/process-posix-table.mjs";
 import { launchWindowsChristinaProcess } from "../../mpep/christina-mode/process-windows.ts";
+import { decodeWindowsNativeScan } from "../../mpep/christina-mode/process-windows-scan.ts";
 import {
-	childStatus, classifyReleaseProcesses, probePosixReleaseProcesses, probeWindowsReleaseProcesses, probeWindowsReleaseScope,
+	childStatus, classifyReleaseProcesses, probePosixReleaseProcesses, probeWindowsNativeReleaseProcesses,
+	probeWindowsReleaseProcesses, probeWindowsReleaseScope,
 } from "../../mpep/christina-mode/worker/release-children.ts";
 import { installMcpOwnership } from "../../mpep/christina-mode/worker/release-mcp.ts";
 
@@ -226,6 +229,86 @@ test("Windows release requires stable Job ancestry for every layer below an owne
 	assert.equal(classifyReleaseProcesses(anomalous, owned), "children");
 	assert.equal(classifyReleaseProcesses(inspect(intermediate({ Name: "conhost.exe" })), owned), "children",
 		"an unavailable console detail lookup cannot turn a conhost into an ordinary descendant");
+});
+
+test("native Windows release binds authenticated ancestry, direct children and exact console instances", () => {
+	const nonce = randomUUID();
+	const key = Buffer.alloc(32, 0x4a);
+	const root = "C:\\Windows";
+	const exe = `${root}\\System32\\conhost.exe`;
+	const command = `\\??\\${exe} 0x4`;
+	const writer = "11@100";
+	const members = `${writer},20@200,21@210,30@300`;
+	const row = (pid: number, ppid: number, start: number) => `${pid}:${ppid}:${start}:0::`;
+	const b64 = (value: string) => Buffer.from(value, "utf16le").toString("base64");
+	const consoleRow = (image = exe, args = command, start = 300) => `30:11:${start}:1:${b64(image)}:${b64(args)}`;
+	const reply = (first: string, last: string, rows: string[] = [], prefix = `${nonce}:11:`) => {
+		const payload = [first, last, ...rows, ""].join("\n");
+		const mac = createHmac("sha256", key).update(prefix + "\n" + payload).digest("hex");
+		return `${prefix}${mac}\n${payload}`;
+	};
+	const decode = (text: string) => decodeWindowsNativeScan(text, nonce, 11, key);
+	const probe = (first: string, last: string, ...rows: string[]) => {
+		const scan = decode(reply(first, last, rows));
+		assert.ok(scan);
+		return probeWindowsNativeReleaseProcesses(scan, root, 11);
+	};
+	const status = (scope: ReturnType<typeof probe>, owned: (pid: number) => boolean = () => false) =>
+		classifyReleaseProcesses(scope, owned);
+	assert.equal(status(probe(writer, writer)), "clear");
+	assert.deepEqual(probe(writer, writer, row(22, 11, 220)), { direct: [22], managed: [] });
+	assert.equal(status(probe(writer, writer, row(22, 11, 220))), "children", "direct but outside Job");
+	assert.equal(status(probe(writer, `${writer},22@220`)), "children", "joined Job after the process table snapshot");
+	assert.equal(status(probe(members, members, row(20, 11, 200), row(21, 20, 210), consoleRow()), ownsTransport), "clear");
+	assert.equal(status(probe(members, members, row(20, 11, 200), row(21, 20, 210), consoleRow())), "children");
+	for (const anomalous of [consoleRow(exe.replace("System32", "Other")), consoleRow(exe, command + " --headless"),
+		consoleRow(exe, command + "\n"), consoleRow(exe, command + "A"), consoleRow(exe, command, 299), "30:11:300:1::"]) {
+		assert.equal(status(probe(`${writer},30@300`, `${writer},30@300`, anomalous), () => true), "children");
+	}
+	assert.equal(status(probe(writer, writer, consoleRow()), () => true), "children", "no final Job instance for the console");
+	assert.equal(status(probe(writer, writer, row(22, 11, 0)), () => true), "children", "inaccessible or newly seen direct child");
+	assert.equal(status(probe(writer, writer, row(22, 11, 100)), () => true), "children", "stale writer PPID");
+	assert.equal(status(probe(`${writer},20@220,21@210`, `${writer},20@220,21@210`, row(20, 11, 220), row(21, 20, 210)),
+		pid => pid === 20), "children", "a younger parent cannot own a preexisting child");
+	assert.equal(status(probe(`${writer},20@200`, `${writer},20@222`, row(20, 11, 200)), () => true), "children", "Job PID was reused");
+
+	const valid = reply(writer, writer);
+	for (const invalid of [valid.replace("11@100", "11@101"), reply(writer, "11@101"), reply(writer, writer, [], `${nonce}:12:`),
+		reply(writer, writer, [], `${randomUUID()}:11:`), reply(writer, writer, [row(22, 11, 220), row(22, 11, 220)]),
+		valid + "x".repeat(4 * 1024 * 1024)]) assert.equal(decode(invalid), undefined);
+	assert.equal(decodeWindowsNativeScan(valid, nonce, 11, Buffer.alloc(32)), undefined);
+});
+
+test("Windows release goes straight to the legacy scanner only when no native capability is advertised", t => {
+	const root = fs.mkdtempSync(join(tmpdir(), "mpep-release-capability-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const native = createRequire(import.meta.url)("node:child_process");
+	let calls = 0;
+	const samples: string[] = [];
+	t.mock.method(native, "spawnSync", (_exe: string, _args: string[], options: { timeout: number }) => {
+		calls++;
+		assert.equal(options.timeout, 12_000);
+		return { status: 0, pid: 12, stderr: "", stdout: '[{"ProcessId":12,"ParentProcessId":11}]' };
+	});
+	syncBuiltinESMExports();
+	try {
+		const read = (dir: string) => { samples.push(dir); return new Map<number, string>(); };
+		const probe = (dir?: string) => classifyReleaseProcesses(probeWindowsReleaseScope("C:\\Windows", 11, dir, read), () => false);
+		assert.equal(probe(root), "clear");
+		assert.equal(probe(), "clear");
+		assert.equal(calls, 2);
+		assert.deepEqual(samples, [root, root]);
+		assert.deepEqual(fs.readdirSync(root), [], "legacy probing did not touch the native mailbox");
+		fs.writeFileSync(join(root, "scan-v1"), "native-v1:11\n");
+		assert.equal(probe(root), "unverified", "native capability without writer credentials must fail closed");
+		fs.writeFileSync(join(root, "scan-v1"), "native-v1:12\n");
+		assert.equal(probe(root), "unverified", "a marker for the wrong writer is not permission to downgrade");
+		assert.equal(calls, 2);
+		assert.deepEqual(samples, [root, root]);
+	} finally {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	}
 });
 
 test("MCP ownership follows only the selected stdio transport across extension reload and reconnect", async t => {

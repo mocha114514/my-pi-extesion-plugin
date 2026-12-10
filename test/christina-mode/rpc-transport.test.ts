@@ -20,7 +20,7 @@ import type { ChristinaProcessContainment } from "../../mpep/christina-mode/proc
 import type { ChristinaWorkerEventPayload } from "../../mpep/christina-mode/protocol.ts";
 import { foregroundPiArgs, inspectPiRuntime } from "../../mpep/christina-mode/worker/pi-runtime.ts";
 import { WorkerApprovalBroker } from "../../mpep/christina-mode/worker/approvals.ts";
-import { requestGuardedRelease } from "../../mpep/christina-mode/worker/manager-release.ts";
+import { requestGuardedRelease, type IdleReleaseAttempt } from "../../mpep/christina-mode/worker/manager-release.ts";
 import { WorkerPrompt } from "../../mpep/christina-mode/worker/manager-prompt.ts";
 import { NAVIGATION_CAPABILITY, NAVIGATION_COMMAND, NAVIGATION_PREFIX, type NavigationResult } from "../../mpep/christina-mode/worker/navigation.ts";
 import type { WorkerStatus } from "../../mpep/christina-mode/worker/types.ts";
@@ -397,6 +397,19 @@ test("guarded release uses the writer's decoded exit code, including explicit nu
 		assert.deepEqual(notices, [writerCode]);
 		proc.stdin.destroy();
 	}
+});
+
+test("the Windows release RPC still accepts an explicit refusal after the worker scan budget", { skip: process.platform !== "win32" }, async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { client, writes, reply } = transport();
+	const attempt: IdleReleaseAttempt = { nonce: "fixture", disturbed: false, shutdownConfirmed: false };
+	const release = requestGuardedRelease(client, attempt, "/fixture-release");
+	t.mock.timers.tick(27_000);
+	assert.ok(attempt.refuse, "the foreground deadline includes time to report a scan refusal");
+	const refusal = { reason: "unverified" } as const;
+	attempt.refuse(refusal);
+	reply(writes[0]);
+	assert.deepEqual(await release, refusal);
 });
 
 test("JSON primitives and arrays cannot break the line reader; timed-out reads do not fence", async (t) => {

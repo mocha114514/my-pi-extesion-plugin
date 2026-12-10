@@ -7,13 +7,16 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { ChristinaProcessContainment, ChristinaProcessSpec } from "./process-containment.ts";
 import { decodeWindowsWriterExitReceipt, WINDOWS_WRITER_EXIT_RECEIPT_MAX_BYTES } from "./process-windows-exit.ts";
+import { WINDOWS_SCAN_FILES, WINDOWS_SCAN_KEY_ENV, type WindowsProcessInstances } from "./process-windows-scan.ts";
+
+export type { WindowsProcessInstances } from "./process-windows-scan.ts";
 
 const powershell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 // Resident 3608556 and b31dc5f launchers keep using the unversioned helper
 // after an in-place update. Both commands in the current launcher use V2.
 const source = fileURLToPath(new URL("./process-windows-job-v2.cs", import.meta.url));
 const writerExitFile = "writer-exit";
-const stateFiles = ["pid.tmp", "pid", "go", "stop", writerExitFile, "members-request", "members-response.tmp", "members-response"];
+const stateFiles = ["pid.tmp", "pid", "go", "stop", writerExitFile, "members-request", "members-response.tmp", "members-response", ...WINDOWS_SCAN_FILES];
 const pollMs = 25;
 const stopMs = 4_000;
 const syncWait = new Int32Array(new SharedArrayBuffer(4));
@@ -38,15 +41,13 @@ function windowsOwnerStart(): string {
 	return ownerStart = measured;
 }
 
-export type WindowsProcessInstances = ReadonlyMap<number, string>;
-
 /** Ask the owner of the exact anonymous Job for PID and native FILETIME pairs. */
-export function windowsManagedChristinaMembers(dir: string): WindowsProcessInstances | undefined {
+export function windowsManagedChristinaMembers(dir: string, releaseDeadline = Infinity): WindowsProcessInstances | undefined {
 	if (!isAbsolute(dir)) return;
 	const request = join(dir, "members-request");
 	const response = join(dir, "members-response");
 	const nonce = randomUUID();
-	const deadline = performance.now() + 1_500;
+	const deadline = Math.min(releaseDeadline, performance.now() + 1_500);
 	let sent = false;
 	while (performance.now() < deadline) {
 		try {
@@ -78,7 +79,8 @@ export function windowsManagedChristinaMembers(dir: string): WindowsProcessInsta
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code !== "ENOENT" && code !== "EEXIST" && code !== "EPERM" && code !== "EBUSY") return;
 		}
-		Atomics.wait(syncWait, 0, 0, pollMs);
+		const remaining = deadline - performance.now();
+		if (remaining > 0) Atomics.wait(syncWait, 0, 0, Math.min(pollMs, remaining));
 	}
 }
 
@@ -104,6 +106,8 @@ export function launchWindowsChristinaProcess(spec: ChristinaProcessSpec): Chris
 	let cleanDrainCode: number;
 	do { cleanDrainCode = randomInt(0x10000000, 0x7fffffff); } while (cleanDrainCode === drainCode);
 	const writerExitKey = randomBytes(32);
+	const scanKey = randomBytes(32);
+	const legacyRun = `[MpepChristinaJobV2]::Run(${process.pid}, ${start}, $dir, $app, $line, $drainCode, $cleanCode, $exitKey`;
 	const command = [
 		"$ErrorActionPreference = 'Stop'",
 		"$drainCode = [int]$env:MPEP_CHRISTINA_JOB_DRAIN_CODE; $env:MPEP_CHRISTINA_JOB_DRAIN_CODE = $null",
@@ -115,7 +119,9 @@ export function launchWindowsChristinaProcess(spec: ChristinaProcessSpec): Chris
 		"$line = $env:MPEP_CHRISTINA_JOB_LINE; $env:MPEP_CHRISTINA_JOB_LINE = $null",
 		"Add-Type -LiteralPath $source",
 		"$env:MPEP_CHRISTINA_PROCESS_SCOPE = 'win32:' + $dir",
-		`exit ([MpepChristinaJobV2]::Run(${process.pid}, ${start}, $dir, $app, $line, $drainCode, $cleanCode, $exitKey))`,
+		// A resident launcher can see a different on-disk helper during upgrade.
+		`if ([MpepChristinaJobV2].GetMethods() | Where-Object { $_.Name -eq 'Run' -and $_.GetParameters().Length -eq 9 }) { exit (${legacyRun}, $env:${WINDOWS_SCAN_KEY_ENV})) }`,
+		`$env:${WINDOWS_SCAN_KEY_ENV} = $null; exit (${legacyRun}))`,
 	].join("; ");
 	let proc;
 	try {
@@ -130,6 +136,7 @@ export function launchWindowsChristinaProcess(spec: ChristinaProcessSpec): Chris
 				MPEP_CHRISTINA_JOB_DRAIN_CODE: String(drainCode),
 				MPEP_CHRISTINA_JOB_CLEAN_CODE: String(cleanDrainCode),
 				MPEP_CHRISTINA_JOB_EXIT_KEY: writerExitKey.toString("base64"),
+				[WINDOWS_SCAN_KEY_ENV]: scanKey.toString("hex"),
 			},
 			// Windows PowerShell needs ordinary console startup. If libuv's job
 			// kills the helper on owner death, its own job handle closes as well.

@@ -187,7 +187,7 @@ test("resident 3608556 and b31dc5f Windows launchers use the upgraded on-disk he
 
 	// Both historical modules are already loaded from this same install path.
 	// Neither has started its native helper before the on-disk replacement.
-	for (const name of [launcherName, legacyHelper, "process-windows-job-v2.cs", exitDecoder]) {
+	for (const name of [launcherName, legacyHelper, "process-windows-job-v2.cs", exitDecoder, "process-windows-scan.ts"]) {
 		fs.copyFileSync(join(root, christinaDir, name), join(installed, name));
 	}
 	const { launchWindowsChristinaProcess: current } = await import(`${url}?updated`);
@@ -202,6 +202,9 @@ test("resident 3608556 and b31dc5f Windows launchers use the upgraded on-disk he
 		assert.equal(jobDirs.length, 1);
 		const jobDir = join(f.dir, jobDirs[0]);
 		assert.equal(fs.existsSync(join(jobDir, "creating")), pidOnly);
+		const nativeMarker = join(jobDir, "scan-v1");
+		if (version === "current") assert.equal(fs.readFileSync(nativeMarker, "utf8"), `native-v1:${pid}\n`);
+		else assert.equal(fs.existsSync(nativeMarker), false, "historical launchers do not opt into the native scan");
 		control.authorizeWriter();
 		await assertMemberReply(jobDir, pid, pidOnly);
 		control.proc.stdin!.end('{"type":"get_state","id":"upgrade"}\n');

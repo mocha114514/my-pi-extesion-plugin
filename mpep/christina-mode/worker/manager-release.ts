@@ -1,3 +1,4 @@
+import { WINDOWS_RELEASE_RPC_TIMEOUT_MS } from "../process-windows-scan.ts";
 import { ChristinaRpcClient } from "../rpc-client.ts";
 import { newReleaseAuthority, RELEASE_PUBLIC_KEY_ENV } from "./release-authority.ts";
 import { releaseCommand, type ReleaseIdentity, type ReleaseRefusal } from "./release-guard.ts";
@@ -35,7 +36,8 @@ export function drainedReleaseExit(client: ChristinaRpcClient, writerExitCode: n
 }
 
 export function requestGuardedRelease(client: ChristinaRpcClient, attempt: IdleReleaseAttempt, message: string): Promise<ReleaseOutcome> {
-	const timeout = 15_000;
+	// Windows leaves room beyond its 26s scan budget for the archive and clean drain.
+	const timeout = process.platform === "win32" ? WINDOWS_RELEASE_RPC_TIMEOUT_MS : 15_000;
 	return new Promise(resolve => {
 		let acknowledged = false;
 		let refusal: ReleaseRefusal | undefined;

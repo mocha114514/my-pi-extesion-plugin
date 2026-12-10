@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
@@ -37,6 +38,26 @@ public static class MpepChristinaJobV2 {
         public long UserTime, KernelTime, PeriodUserTime, PeriodKernelTime;
         public uint PageFaults, Total, Active, Terminated;
     }
+
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct ProcessEntry {
+        public uint Size, Usage, Pid;
+        public UIntPtr DefaultHeap;
+        public uint ModuleId, Threads, ParentPid;
+        public int Priority;
+        public uint Flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst=260)] public string Name;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct UnicodeString {
+        public ushort Length, MaximumLength;
+        public IntPtr Buffer;
+    }
+
+    [DllImport("kernel32", SetLastError=true)] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+    [DllImport("kernel32", SetLastError=true)] static extern bool Process32FirstW(IntPtr snapshot, ref ProcessEntry entry);
+    [DllImport("kernel32", SetLastError=true)] static extern bool Process32NextW(IntPtr snapshot, ref ProcessEntry entry);
+    [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder image, ref int length);
+    [DllImport("ntdll")] static extern int NtQueryInformationProcess(IntPtr process, int kind, IntPtr buffer, uint length, out uint returned);
 
     [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern IntPtr CreateJobObject(IntPtr security, string name);
@@ -125,7 +146,7 @@ public static class MpepChristinaJobV2 {
         return data.Active;
     }
 
-    static string Members(IntPtr job) {
+    static Dictionary<int, long> Members(IntPtr job) {
         // JOBOBJECT_BASIC_PROCESS_ID_LIST: two DWORDs followed by ULONG_PTR IDs.
         // ERROR_MORE_DATA can occur when the Job grows after the accounting query.
         uint capacity = Math.Max(16u, Active(job));
@@ -137,7 +158,7 @@ public static class MpepChristinaJobV2 {
                     int assigned = Marshal.ReadInt32(buffer), listed = Marshal.ReadInt32(buffer, 4);
                     if (assigned != listed || listed < 0 || listed > capacity)
                         throw new InvalidOperationException("Incomplete christina Job member list");
-                    var pids = new string[listed];
+                    var pids = new Dictionary<int, long>(listed);
                     for (int i = 0; i < listed; i++) {
                         int pid = checked((int)Marshal.ReadIntPtr(buffer, 8 + i * IntPtr.Size).ToInt64());
                         var process = OpenProcess(0x101000, false, pid); // SYNCHRONIZE | QUERY_LIMITED_INFORMATION
@@ -148,10 +169,12 @@ public static class MpepChristinaJobV2 {
                             if (!member || Exited(process)) throw new InvalidOperationException("Christina Job membership changed during sampling");
                             long started, ended, kernel, user;
                             Check(GetProcessTimes(process, out started, out ended, out kernel, out user));
-                            pids[i] = pid.ToString(CultureInfo.InvariantCulture) + "@" + started.ToString(CultureInfo.InvariantCulture);
+                            if (pid <= 0 || started <= 0 || pids.ContainsKey(pid))
+                                throw new InvalidOperationException("Invalid christina Job process identity");
+                            pids.Add(pid, started);
                         } finally { CloseHandle(process); }
                     }
-                    return String.Join(",", pids);
+                    return pids;
                 }
                 int error = Marshal.GetLastWin32Error();
                 if (error != 234) throw new Win32Exception(error);
@@ -159,6 +182,17 @@ public static class MpepChristinaJobV2 {
             } finally { Marshal.FreeHGlobal(buffer); }
         }
         throw new InvalidOperationException("Christina Job member list exceeded the query limit");
+    }
+
+    static string Decimal(long value) { return value.ToString(CultureInfo.InvariantCulture); }
+
+    static string MemberList(Dictionary<int, long> members) {
+        var list = new StringBuilder();
+        foreach (var member in members) {
+            if (list.Length != 0) list.Append(',');
+            list.Append(Decimal(member.Key)).Append('@').Append(Decimal(member.Value));
+        }
+        return list.ToString();
     }
 
     static void ReplyMembers(IntPtr job, uint writerPid, string dir) {
@@ -174,7 +208,7 @@ public static class MpepChristinaJobV2 {
                 Guid nonce;
                 if (parts.Length != 2 || !Guid.TryParseExact(parts[0], "D", out nonce) ||
                     parts[1] != writerPid.ToString(CultureInfo.InvariantCulture)) return;
-                File.WriteAllText(pending, parts[0] + ":" + Members(job) + "\n");
+                File.WriteAllText(pending, parts[0] + ":" + MemberList(Members(job)) + "\n");
             }
             // Retry publication on the next poll if the worker was reading
             // the previous response and Windows would not let us replace it.
@@ -184,6 +218,151 @@ public static class MpepChristinaJobV2 {
         catch (UnauthorizedAccessException) { /* The worker will refuse an unverified release. */ }
         catch (Win32Exception) { /* A failed query must not terminate the writer. */ }
         catch (InvalidOperationException) { /* An incomplete list is not a release proof. */ }
+    }
+
+    const int MaxScanBytes = 4 * 1024 * 1024;
+    const string ScanCapability = "scan-v1", ScanRequest = "scan-v1-request";
+    const string ScanPending = "scan-v1-response.tmp", ScanResponse = "scan-v1-response";
+
+    static List<ProcessEntry> ScanRows(int writer, Dictionary<int, long> before) {
+        // TH32CS_SNAPPROCESS enumerates system-wide, not just the writer's Job.
+        var snapshot = CreateToolhelp32Snapshot(2, 0);
+        Check(snapshot != new IntPtr(-1));
+        try {
+            var rows = new List<ProcessEntry>();
+            var entry = new ProcessEntry { Size = (uint)Marshal.SizeOf(typeof(ProcessEntry)) };
+            Check(Process32FirstW(snapshot, ref entry));
+            do {
+                if (entry.Pid == writer) continue;
+                if (entry.ParentPid == writer || (entry.Pid <= Int32.MaxValue && before.ContainsKey((int)entry.Pid))) {
+                    if (entry.Pid == 0 || entry.Pid > Int32.MaxValue || entry.ParentPid > Int32.MaxValue || rows.Count >= 65536)
+                        throw new InvalidOperationException("Invalid or oversized christina process snapshot");
+                    rows.Add(entry);
+                }
+            } while (Process32NextW(snapshot, ref entry));
+            if (Marshal.GetLastWin32Error() != 18) throw new Win32Exception(Marshal.GetLastWin32Error()); // ERROR_NO_MORE_FILES
+            return rows;
+        } finally { CloseHandle(snapshot); }
+    }
+
+    static long LiveStart(IntPtr process) {
+        long started, ended, kernel, user;
+        return GetProcessTimes(process, out started, out ended, out kernel, out user) && !Exited(process) ? started : 0;
+    }
+
+    // ProcessCommandLineInformation returns local-buffer text directly, without
+    // reading a remote PEB whose layout depends on the target's architecture.
+    static string ConsoleCommand(IntPtr process) {
+        uint needed;
+        const int infoClass = 60;
+        int header = Marshal.SizeOf(typeof(UnicodeString));
+        try { NtQueryInformationProcess(process, infoClass, IntPtr.Zero, 0, out needed); }
+        catch (EntryPointNotFoundException) { return null; } // Undocumented information may be unavailable.
+        if (needed < header || needed > 64 * 1024 + header) return null;
+        var buffer = Marshal.AllocHGlobal((int)needed);
+        try {
+            uint returned;
+            if (NtQueryInformationProcess(process, infoClass, buffer, needed, out returned) != 0 ||
+                returned < header || returned > needed) return null;
+            var text = (UnicodeString)Marshal.PtrToStructure(buffer, typeof(UnicodeString));
+            // Do not sign-extend a WoW64 pointer above 2 GiB when validating the returned span.
+            long offset = IntPtr.Size == 4
+                ? (long)unchecked((uint)text.Buffer.ToInt32()) - unchecked((uint)buffer.ToInt32())
+                : text.Buffer.ToInt64() - buffer.ToInt64();
+            if (text.Length == 0 || (text.Length & 1) != 0 || text.Length > text.MaximumLength ||
+                offset < header || offset > returned - (long)text.Length) return null;
+            return Marshal.PtrToStringUni(text.Buffer, text.Length / 2);
+        } finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    static void AppendScanRow(StringBuilder rows, ProcessEntry row, IntPtr handle) {
+        long started = handle == IntPtr.Zero ? 0 : LiveStart(handle);
+        bool console = String.Equals(row.Name, "conhost.exe", StringComparison.OrdinalIgnoreCase);
+        string image = null, command = null;
+        if (console && started > 0) {
+            var path = new StringBuilder(32768);
+            int length = path.Capacity;
+            if (QueryFullProcessImageName(handle, 0, path, ref length)) {
+                command = ConsoleCommand(handle);
+                if (!String.IsNullOrEmpty(command) && LiveStart(handle) == started) image = path.ToString();
+                else command = null;
+            }
+        }
+        rows.Append(Decimal(row.Pid)).Append(':').Append(Decimal(row.ParentPid)).Append(':')
+            .Append(Decimal(started)).Append(':').Append(console ? "1:" : "0:");
+        if (image != null) rows.Append(Convert.ToBase64String(Encoding.Unicode.GetBytes(image)));
+        rows.Append(':');
+        if (command != null) rows.Append(Convert.ToBase64String(Encoding.Unicode.GetBytes(command)));
+        rows.Append('\n');
+        if (rows.Length > MaxScanBytes) throw new InvalidOperationException("Oversized christina scan reply");
+    }
+
+    static string ScanRelease(IntPtr job, ProcessInfo writer) {
+        int writerPid = checked((int)writer.Pid);
+        long writerStarted = LiveStart(writer.Process);
+        var before = Members(job);
+        long bound;
+        if (writerStarted <= 0 || !before.TryGetValue(writerPid, out bound) || bound != writerStarted)
+            throw new InvalidOperationException("Unproved christina scan writer");
+        var pinned = new Dictionary<int, IntPtr>();
+        try {
+            foreach (var row in ScanRows(writerPid, before)) {
+                int pid = (int)row.Pid;
+                var handle = OpenProcess(0x101000, false, pid);
+                if (handle == IntPtr.Zero) continue; // Still report the row if the second snapshot sees it.
+                if (pinned.ContainsKey(pid)) { CloseHandle(handle); throw new InvalidOperationException("Duplicate scan PID"); }
+                pinned.Add(pid, handle);
+            }
+            // Obtain PPIDs while the corresponding handles are held. A row
+            // that newly appeared or cannot be pinned is never an exemption.
+            var rows = new StringBuilder();
+            foreach (var row in ScanRows(writerPid, before)) {
+                IntPtr handle;
+                pinned.TryGetValue((int)row.Pid, out handle);
+                AppendScanRow(rows, row, handle);
+            }
+            var after = Members(job);
+            if (!after.TryGetValue(writerPid, out bound) || bound != writerStarted || Exited(writer.Process))
+                throw new InvalidOperationException("Christina writer changed during release scan");
+            return MemberList(before) + "\n" + MemberList(after) + "\n" + rows.ToString();
+        } finally {
+            foreach (var handle in pinned.Values) CloseHandle(handle);
+        }
+    }
+
+    static void ReplyScan(IntPtr job, ProcessInfo writer, string dir, byte[] key) {
+        try {
+            var pending = Path.Combine(dir, ScanPending);
+            var published = Path.Combine(dir, ScanResponse);
+            if (!File.Exists(pending)) {
+                string request = Path.Combine(dir, ScanRequest);
+                if (!File.Exists(request)) return;
+                string fields;
+                using (var input = new FileStream(request, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                    byte[] bounded = new byte[49];
+                    int count = input.Read(bounded, 0, bounded.Length);
+                    fields = count < bounded.Length && input.Position == input.Length ? Encoding.ASCII.GetString(bounded, 0, count) : "";
+                }
+                File.Delete(request);
+                var parts = fields.Split(':');
+                Guid nonce;
+                if (parts.Length != 2 || !Guid.TryParseExact(parts[0], "D", out nonce) ||
+                    parts[0] != nonce.ToString("D") || parts[1] != Decimal(writer.Pid)) return;
+                string prefix = fields + ":";
+                string payload = ScanRelease(job, writer);
+                if (prefix.Length + 65 + payload.Length > MaxScanBytes) return;
+                using (var mac = new HMACSHA256(key)) {
+                    string tag = BitConverter.ToString(mac.ComputeHash(Encoding.ASCII.GetBytes(prefix + "\n" + payload)))
+                        .Replace("-", "").ToLowerInvariant();
+                    File.WriteAllText(pending, prefix + tag + "\n" + payload);
+                }
+            }
+            File.Delete(published);
+            File.Move(pending, published);
+        } catch (IOException) { /* Retry publication or let the worker request a fresh scan. */ }
+        catch (UnauthorizedAccessException) { /* Missing evidence is not a clean release. */ }
+        catch (Win32Exception) { /* Snapshot failure is not negative evidence. */ }
+        catch (InvalidOperationException) { /* Never publish a partial snapshot. */ }
     }
 
     static void Drain(IntPtr job, IntPtr writer, bool membershipVerified) {
@@ -210,7 +389,7 @@ public static class MpepChristinaJobV2 {
         }
     }
 
-    static uint? Supervise(IntPtr job, IntPtr owner, string dir, string app, string line,
+    static uint? Supervise(IntPtr job, IntPtr owner, string dir, string app, string line, byte[] scanKey,
         ref ProcessInfo writer, ref bool membershipVerified) {
         string stop = Path.Combine(dir, "stop"), go = Path.Combine(dir, "go");
         if (Exited(owner) || File.Exists(stop)) return null;
@@ -221,6 +400,8 @@ public static class MpepChristinaJobV2 {
             throw new InvalidOperationException("Christina writer job assignment was not verified");
         membershipVerified = true;
 
+        // The writer cannot run before the owner sees the PID and writes go.
+        if (scanKey != null) File.WriteAllText(Path.Combine(dir, ScanCapability), "native-v1:" + Decimal(writer.Pid) + "\n");
         var pending = Path.Combine(dir, "pid.tmp");
         File.WriteAllText(pending, writer.Pid.ToString(CultureInfo.InvariantCulture));
         File.Move(pending, Path.Combine(dir, "pid"));
@@ -242,7 +423,10 @@ public static class MpepChristinaJobV2 {
                 Check(ResumeThread(writer.Thread) == 1);
                 authorized = true;
             }
-            if (authorized) ReplyMembers(job, writer.Pid, dir);
+            if (authorized) {
+                ReplyMembers(job, writer.Pid, dir);
+                if (scanKey != null) ReplyScan(job, writer, dir, scanKey);
+            }
         }
     }
 
@@ -286,6 +470,18 @@ public static class MpepChristinaJobV2 {
 
     public static int Run(int ownerPid, long ownerStart, string dir, string app, string line,
         int drainCode, int cleanDrainCode, string exitKey) {
+        return Run(ownerPid, ownerStart, dir, app, line, drainCode, cleanDrainCode, exitKey, null);
+    }
+
+    public static int Run(int ownerPid, long ownerStart, string dir, string app, string line,
+        int drainCode, int cleanDrainCode, string exitKey, string scanSecret) {
+        byte[] scanKey = null;
+        if (scanSecret != null) {
+            if (scanSecret.Length != 64) throw new ArgumentException("Invalid christina scan key");
+            scanKey = new byte[32];
+            for (int i = 0; i < scanKey.Length; i++)
+                scanKey[i] = Byte.Parse(scanSecret.Substring(i * 2, 2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture);
+        }
         var owner = OpenProcess(0x101000, false, ownerPid); // SYNCHRONIZE | QUERY_LIMITED_INFORMATION
         Check(owner != IntPtr.Zero);
         bool sameOwner = false;
@@ -306,7 +502,7 @@ public static class MpepChristinaJobV2 {
                 uint? writerExit = null;
                 Exception failure = null;
                 try {
-                    writerExit = Supervise(job, owner, dir, app, line, ref writer, ref membershipVerified);
+                    writerExit = Supervise(job, owner, dir, app, line, scanKey, ref writer, ref membershipVerified);
                 } catch (Exception error) {
                     failure = error;
                 } finally {
@@ -330,7 +526,8 @@ public static class MpepChristinaJobV2 {
             try {
                 if (sameOwner && Exited(owner)) {
                     foreach (var name in new[] { "pid.tmp", "pid", "go", "stop", "writer-exit",
-                        "members-request", "members-response.tmp", "members-response" })
+                        "members-request", "members-response.tmp", "members-response",
+                        ScanCapability, ScanRequest, ScanRequest + ".tmp", ScanPending, ScanResponse })
                         File.Delete(Path.Combine(dir, name));
                     Directory.Delete(dir);
                 }

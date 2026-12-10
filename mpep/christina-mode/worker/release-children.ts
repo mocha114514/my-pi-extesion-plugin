@@ -2,6 +2,10 @@ import { spawnSync } from "node:child_process";
 import * as path from "node:path";
 import { confirmPosixChristinaTopology, readPosixProcessTable, type PosixProcessTable } from "../process-posix-table.mjs";
 import { windowsManagedChristinaMembers, type WindowsProcessInstances } from "../process-windows.ts";
+import {
+	readWindowsNativeScan, WINDOWS_RELEASE_BUDGET_MS, windowsNativeScanCapability,
+	type WindowsNativeScan, type WindowsScanRow,
+} from "../process-windows-scan.ts";
 import type { McpChildOwnership } from "./release-mcp.ts";
 
 type ChildStatus = "clear" | "children" | "unverified";
@@ -105,10 +109,17 @@ export function probeWindowsReleaseProcesses(
 	output: string, systemRoot: string, writerPid: number, scannerPid: number,
 	before: WindowsProcessInstances, after: WindowsProcessInstances,
 ): ReleaseProcesses | undefined {
-	if (scannerPid === writerPid || scannerPid <= 0) return;
+	if (!Number.isInteger(scannerPid) || scannerPid === writerPid || scannerPid <= 0 || scannerPid > 0x7fffffff) return;
 	let rows: unknown;
 	try { rows = JSON.parse(output); } catch { return; }
 	if (!Array.isArray(rows)) return;
+	return classifyWindowsRows(rows, systemRoot, writerPid, before, after, scannerPid);
+}
+
+function classifyWindowsRows(
+	rows: readonly unknown[], systemRoot: string, writerPid: number, before: WindowsProcessInstances,
+	after: WindowsProcessInstances, scannerPid?: number, writerStarted?: string,
+): ReleaseProcesses | undefined {
 	const host = path.win32.join(systemRoot, "System32", "conhost.exe").toLowerCase();
 	const prefix = `\\??\\${host} `;
 	const direct: number[] = [];
@@ -120,12 +131,14 @@ export function probeWindowsReleaseProcesses(
 		const instance = after.get(pid);
 		return instance !== undefined && before.get(pid) === instance && /^[1-9]\d{0,18}$/.test(instance) ? instance : undefined;
 	};
-	let scannerSeen = false;
-	for (const row of rows) {
+	// The resident helper is not a child of the writer and spawns no scanner.
+	let scannerSeen = scannerPid === undefined;
+	for (const value of rows) {
+		const row = value as WindowsScanRow | null;
 		const pid = row?.ProcessId;
 		const parent = row?.ParentProcessId;
-		if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff || seen.has(pid) ||
-			!Number.isInteger(parent) || parent < 0 || parent > 0x7fffffff) return;
+		if (!row || pid === undefined || !Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff || seen.has(pid) ||
+			parent === undefined || !Number.isInteger(parent) || parent < 0 || parent > 0x7fffffff) return;
 		seen.add(pid);
 		if (pid === scannerPid) {
 			scannerSeen = parent === writerPid;
@@ -133,14 +146,15 @@ export function probeWindowsReleaseProcesses(
 			// that sample must never be subtracted using this old CIM row.
 			continue;
 		}
-		const command = typeof row.ConsoleCommand === "string" ? row.ConsoleCommand.toLowerCase() : "";
+		const command = typeof row.ConsoleCommand === "string" ? row.ConsoleCommand : "";
 		const start = row.ConsoleStarted;
 		const instance = after.get(pid);
 		// Exempt only the system image's internal handle-only form and only
 		// for the exact instance, not a replacement in the final Job snapshot.
 		if (typeof start === "string" && /^[1-9]\d{0,18}$/.test(start) &&
 			typeof row.ExecutablePath === "string" && row.ExecutablePath.toLowerCase() === host &&
-			command.startsWith(prefix) && /^0x[0-9a-f]+$/.test(command.slice(prefix.length))) {
+			command.slice(0, prefix.length).toLowerCase() === prefix && /^0x[0-9a-f]+(?![\s\S])/.test(command.slice(prefix.length)) &&
+			(writerStarted === undefined || instance === start)) {
 			if (instance === start) managed.delete(pid);
 			// A replacement keeps its Job membership and cannot inherit the
 			// old console's parent relationship or exemption.
@@ -149,6 +163,14 @@ export function probeWindowsReleaseProcesses(
 		const consoleHost = (typeof row.Name === "string" && row.Name.toLowerCase() === "conhost.exe") ||
 			(typeof row.ExecutablePath === "string" && row.ExecutablePath.toLowerCase() === host);
 		if (parent === writerPid) {
+			// A newly observed/inaccessible direct child cannot acquire an MCP
+			// exemption via PID alone. Likewise, a stale writer PPID proves no edge.
+			if (writerStarted !== undefined && (!row.Started || BigInt(row.Started) <= BigInt(writerStarted) ||
+				(instance !== undefined && row.Started !== instance))) {
+				direct.push(pid);
+				unexemptable.push(pid);
+				continue;
+			}
 			// Keep the existing direct-child proof, but never use an anomalous
 			// console process as the root of an exemption.
 			if (instance === undefined || instance === before.get(pid)) {
@@ -173,29 +195,48 @@ export function probeWindowsReleaseProcesses(
 	};
 }
 
+export function probeWindowsNativeReleaseProcesses(proof: WindowsNativeScan, root: string, writerPid: number): ReleaseProcesses | undefined {
+	return classifyWindowsRows(proof.rows, root, writerPid, proof.before, proof.after, undefined, proof.writerStarted);
+}
+
 export function probeWindowsReleaseScope(
 	root: string, writerPid: number, jobDir: string | undefined,
 	readMembers = windowsManagedChristinaMembers,
 ): ReleaseProcesses | undefined {
-	const sample = () => jobDir === undefined ? new Map<number, string>() : readMembers(jobDir);
+	const deadline = performance.now() + WINDOWS_RELEASE_BUDGET_MS;
+	if (jobDir !== undefined) {
+		const capability = windowsNativeScanCapability(jobDir, writerPid);
+		if (capability === "invalid") return;
+		if (capability === "native") {
+			// A helper which advertised this protocol must prove its own scan.
+			// Do not hide invalid or unauthenticated responses behind a downgrade.
+			for (let attempt = 0; attempt < 2 && performance.now() < deadline; attempt++) {
+				const proof = readWindowsNativeScan(jobDir, writerPid, Math.min(deadline, performance.now() + 2_000));
+				if (!proof) continue;
+				const result = probeWindowsNativeReleaseProcesses(proof, root, writerPid);
+				if (result) return result;
+			}
+			return;
+		}
+	}
+	const sample = () => jobDir === undefined ? new Map<number, string>() : readMembers(jobDir, deadline);
 	const powershell = path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-	const deadline = performance.now() + 11_000;
 	for (let attempt = 0; attempt < 2 && performance.now() < deadline; attempt++) {
 		// The supervisor consumes the request before enumerating the Job. A
 		// member exiting mid-sample can leave that nonce unanswered. Restart
 		// the whole proof with fresh requests, not an empty or old snapshot.
 		const beforeScan = sample();
 		if (!beforeScan) continue;
-		const timeout = Math.min(5_000, Math.floor(deadline - performance.now() - 1_500));
+		const timeout = Math.min(12_000, Math.floor(deadline - performance.now() - 1_500));
 		if (timeout <= 0) return;
 		const args = ["-NoProfile", "-NonInteractive", "-Command", windowsChildQuery(writerPid, beforeScan)];
 		const scan = spawnSync(powershell, args, {
 			encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, timeout, maxBuffer: 4 * 1024 * 1024,
 		});
-		if (scan.error || scan.status !== 0 || !scan.pid || scan.stderr.trim()) continue;
+		if (scan.error || scan.status !== 0 || !scan.pid || scan.stderr.trim() || performance.now() >= deadline) continue;
 		// Include work started during CIM, but join only proven instances.
 		const afterScan = sample();
-		if (!afterScan) continue;
+		if (!afterScan || performance.now() >= deadline) continue;
 		const processes = probeWindowsReleaseProcesses(scan.stdout, root, writerPid, scan.pid, beforeScan, afterScan);
 		if (processes) return processes;
 	}
