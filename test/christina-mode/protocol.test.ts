@@ -44,8 +44,12 @@ test("wakeup batch formatting wraps worker and roster_ready events into a single
 		totalLength: 9,
 		nextActions: [{ tool: "christina_status", args: { workerId: "w1", view: "output", outputId: "report-one" } }],
 	};
-	const workerEvent = attachWorkerId("w1", workerPayload);
-	const readyEvent = buildRosterReadyEvent(["w1", "w2"], [{ workerId: "w3", error: "boom" }]);
+	const spoofedPayload = { ...workerPayload, workerId: "w99", name: "Spoofed" };
+	const workerEvent = attachWorkerId("w1", spoofedPayload, "Mei");
+	assert.equal(Object.hasOwn(attachWorkerId("w1", spoofedPayload), "name"), false);
+	const readyEvent = buildRosterReadyEvent(["w1", "w2"], [{ workerId: "w3", error: "boom" }], [
+		{ workerId: "w1", name: "Mei" }, { workerId: "w2", name: undefined },
+	]);
 
 	assert.equal(isChristinaWorkerEventPayload(workerPayload), true);
 	assert.equal(isChristinaWorkerNoticeEvent(workerEvent), true);
@@ -63,9 +67,13 @@ test("wakeup batch formatting wraps worker and roster_ready events into a single
 	assert.equal(parsed.issuedAt, "2026-01-01T00:00:00.000Z");
 	assert.equal(parsed.events.length, 2);
 	assert.equal(parsed.events[0]?.eventType, "roster_ready");
+	assert.deepEqual(readyEvent.liveWorkers, ["w1", "w2"]);
+	assert.deepEqual(readyEvent.liveWorkerDetails, [{ workerId: "w1", name: "Mei" }, { workerId: "w2" }]);
 	assert.equal(parsed.events[1]?.eventType, "worker_finished");
 	if (parsed.events[1]?.eventType === "worker_finished") {
 		assert.equal(parsed.events[1].workerId, "w1");
+		assert.equal(parsed.events[1].name, "Mei");
+		assert.deepEqual(parsed.events[1].nextActions, workerPayload.nextActions);
 		assert.equal(parsed.events[1].outputId, "report-one");
 		assert.equal(parsed.events[1].totalLength, 9);
 		assert.equal(Object.hasOwn(parsed.events[1], "untrustedPreview"), false);
@@ -77,6 +85,7 @@ test("an empty roster is ready without suggesting a worker ID", () => {
 	assert.ok(isChristinaNoticeEvent(ready));
 	assert.deepEqual(ready.liveWorkers, []);
 	assert.equal(ready.failedWorkers, undefined);
+	assert.equal(Object.hasOwn(ready, "liveWorkerDetails"), false);
 	assert.deepEqual(ready.nextActions, [{ tool: "christina_worker", args: { action: "list" } }]);
 });
 
@@ -91,10 +100,13 @@ test("tool success/error envelope builders and error code classification stay co
 	const errText = formatToolErrorJson({
 		tool: "christina_send",
 		workerId: "w2",
+		name: "Mei",
 		code: "invalid_arguments",
 		message: "Bad input.",
 	});
 	assert.equal(isChristinaToolEnvelopeText(errText), true);
+	assert.equal(JSON.parse(errText).name, "Mei");
+	assert.equal(Object.hasOwn(JSON.parse(okText), "name"), false);
 	assert.equal(isChristinaToolEnvelopeText("plain error text"), false);
 	assert.equal(isChristinaToolEnvelopeText('{"protocol":"other","kind":"tool_error"}'), false);
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -11,6 +11,8 @@ import {
 	type ChristinaWorkerEventPayload,
 } from "../../mpep/christina-mode/protocol.ts";
 import { ChristinaRpcClient, type RpcEvent, type RpcUIResponder } from "../../mpep/christina-mode/rpc-client.ts";
+import { workerDir } from "../../mpep/christina-mode/paths.ts";
+import { WORKER_SLOT_FILE } from "../../mpep/christina-mode/worker-name.ts";
 import { FleetSession } from "../../mpep/christina-mode/fleet-session.ts";
 import { ChristinaUnreadEvents } from "../../mpep/christina-mode/unread-events.ts";
 import type { WorkerActivity } from "../../mpep/christina-mode/worker/manager-activity.ts";
@@ -384,14 +386,20 @@ test("each terminal run is recorded once even when a follow-up outruns the idle 
 	const empty = await fleet.roster.manage("list");
 	assert.equal(empty.aliveCount, 0);
 	assert.deepEqual(empty.workers, []);
-	assert.equal((await fleet.roster.manage("create")).workerId, "w1");
+	const name = "Run reporter";
+	assert.equal((await fleet.roster.manage("create", undefined, undefined, undefined, name)).workerId, "w1");
+	const slotFile = join(workerDir(fleet.key, "w1", root), WORKER_SLOT_FILE);
+	const originalSlot = readFileSync(slotFile, "utf8");
+	assert.deepEqual(JSON.parse(originalSlot), { name });
 	// Read through a separate storage handle rather than the fleet's retry queue.
 	const saved = () => ChristinaUnreadEvents.open(fleet.store).list("w1").map(event => event.message);
 	f.inject({ type: "agent_start" });
 	endRun(f, "first result");
 	f.inject({ type: "agent_settled" });
 	assert.equal(saved().length, 1);
-	const firstId = JSON.parse(saved()[0]!).outputId;
+	const firstEvent = JSON.parse(saved()[0]!);
+	assert.equal(firstEvent.name, name);
+	const firstId = firstEvent.outputId;
 	assert.equal(fleet.getOutput("w1", firstId)?.text, "first result");
 	assert.doesNotMatch(saved()[0]!, /first result/);
 	assert.deepEqual(notified, []);
@@ -425,6 +433,8 @@ test("each terminal run is recorded once even when a follow-up outruns the idle 
 	f.state.client.gracefulStop = async () => f.disconnect();
 	f.state.spawnProcess = async () => true;
 	assert.match(await f.worker.control("reset"), /started fresh session/);
+	assert.equal(readFileSync(slotFile, "utf8"), originalSlot, "reset must preserve the exact slot metadata");
+	assert.equal(fleet.store.nameOf("w1"), name);
 	assert.equal(fleet.getOutput("w1", firstId), undefined);
 	assert.equal(fleet.getOutput("w1", secondId), undefined);
 	assert.equal(fleet.getLatestOutput("w1"), undefined);

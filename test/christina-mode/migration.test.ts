@@ -7,6 +7,7 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { buildLegacyWindowsWorkerSessionKey, buildWorkerSessionKey, legacyWorkerSessionKeys, legacyWorkerDir, mainSessionDir, rosterLockDir, workerDir } from "../../mpep/christina-mode/paths.ts";
 import { ChristinaRosterStore } from "../../mpep/christina-mode/roster-store.ts";
+import { WORKER_SLOT_FILE } from "../../mpep/christina-mode/worker-name.ts";
 import { ChristinaLifecycleLock, WorkerDirectoryLock } from "../../mpep/christina-mode/worker/locks.ts";
 import { loadWorkerMeta } from "../../mpep/christina-mode/worker/manager-meta.ts";
 import { findExistingSessionFile, REBASE_COMPLETE_FILE } from "../../mpep/christina-mode/worker/session-files.ts";
@@ -633,6 +634,38 @@ test("migration preserves free modern ordinals before assigning singletons and r
 	assert.ok(moved.close());
 	// A reopen can read the committed route without re-discovering the alias.
 	assert.equal(f.open(key).importedWorkerId(alias, "w1"), "w5");
+});
+
+test("cross-key migration warns and keeps the archive when an imported name conflicts", (t) => {
+	const f = fixture(t);
+	const key = "named-target";
+	const alias = "named-predecessor";
+	const target = f.open(key);
+	assert.equal(target.allocate("Café"), "w1");
+	assert.ok(target.close());
+
+	const old = f.open(alias);
+	const sourceName = "CAFE\u0301";
+	assert.equal(old.allocate(sourceName), "w1");
+	assert.ok(old.close());
+	const source = workerDir(alias, "w1", f.root);
+	const transcript = writeLegacy(source, f.root, f.mainSessionFile);
+	fs.appendFileSync(transcript, '{"type":"message","id":"archived-message"}\n');
+	const originalTranscript = fs.readFileSync(transcript, "utf8");
+	const originalSlot = fs.readFileSync(path.join(source, WORKER_SLOT_FILE), "utf8");
+
+	const warnings: Array<{ name: string; id: string }> = [];
+	const migrated = f.open(key, { legacyWindowsKey: alias, onNameConflict: (name, id) => warnings.push({ name, id }) });
+	assert.deepEqual(migrated.ids(), ["w1", "w2"]);
+	assert.equal(migrated.importedWorkerId(alias, "w1"), "w2");
+	assert.equal(migrated.nameOf("w1"), "Café");
+	assert.equal(migrated.nameOf("w2"), undefined);
+	assert.deepEqual(warnings, [{ name: sourceName, id: "w2" }]);
+	const destination = workerDir(key, "w2", f.root);
+	assert.equal(fs.existsSync(path.join(destination, WORKER_SLOT_FILE)), false);
+	assert.equal(fs.readFileSync(path.join(destination, "legacy.jsonl"), "utf8"), originalTranscript);
+	assert.equal(fs.readFileSync(transcript, "utf8"), originalTranscript);
+	assert.equal(fs.readFileSync(path.join(source, WORKER_SLOT_FILE), "utf8"), originalSlot);
 });
 
 test("an unpublished receipt does not expose a route and resumes without the alias", (t) => {

@@ -3,12 +3,12 @@ import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { formatCompactDuration } from "../shared/duration.ts";
 import { getLocale, t } from "../shared/i18n/index.ts";
 import type { ChristinaRosterRow } from "./roster-types.ts";
+import { formatWorkerLabel } from "./worker-name.ts";
 
-export function sanitizeChristinaText(text: string): string {
-	return stripTerminalSequences(text)
-		.replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, " ")
-		.replace(/\s+/g, " ")
-		.trim();
+export function sanitizeChristinaText(text: string, preserveSpacing = false): string {
+	const clean = stripTerminalSequences(text)
+		.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\p{Bidi_Control}]/gu, " ");
+	return (preserveSpacing ? clean : clean.replace(/\s+/g, " ")).trim();
 }
 
 export type ChristinaRosterTheme = Pick<Theme, "fg">;
@@ -62,7 +62,9 @@ function workerStatus(row: ChristinaRosterRow, now: number): [Parameters<Theme["
 export function formatChristinaRosterRow(row: ChristinaRosterRow, theme: ChristinaRosterTheme, now = Date.now()): string {
 	const [color, status] = workerStatus(row, now);
 	const id = sanitizeChristinaText(row.workerId) || t("christina.roster.unknownWorker");
-	const parts = [`${theme.fg("text", id)} ${theme.fg("dim", "—")} ${theme.fg(color, status)}`];
+	const name = row.name === undefined ? undefined : sanitizeChristinaText(row.name, true) || undefined;
+	const label = formatWorkerLabel(id, name);
+	const parts = [`${theme.fg("text", label)} ${theme.fg("dim", "—")} ${theme.fg(color, status)}`];
 	const zh = getLocale() === "zh-CN";
 	// A release may temporarily fence the archive. Until the roster settles the
 	// transition, waiting is the only actionable status, not archive recovery.

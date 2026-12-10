@@ -17,6 +17,7 @@ import { workerDir } from "../paths.ts";
 import { untrustedText } from "../protocol.ts";
 import { ChristinaRosterStore } from "../roster-store.ts";
 import { ChristinaRpcClient, type RpcUIResponder } from "../rpc-client.ts";
+import { WORKER_SLOT_FILE } from "../worker-name.ts";
 import {
 	DELETE_CANCEL_PREFIX,
 	type DeleteApprovalDecision,
@@ -1327,7 +1328,7 @@ export class ChristinaWorkerManager {
 				}
 				try {
 					for (const entry of fs.readdirSync(this.dir)) {
-						if (entry === WORKER_LEASE_DIR) continue;
+						if (entry === WORKER_LEASE_DIR || entry === WORKER_SLOT_FILE) continue;
 						fs.rmSync(path.join(this.dir, entry), { recursive: true, force: true });
 					}
 				} catch (error) {

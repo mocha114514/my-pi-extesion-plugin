@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { ChristinaRosterStore } from "../../mpep/christina-mode/roster-store.ts";
 import { ChristinaRoster, TREE_INSTANCE_PROTOCOL } from "../../mpep/christina-mode/roster.ts";
 import type { ChristinaWorkerManager } from "../../mpep/christina-mode/worker/manager.ts";
 import type { WorkerSnapshot } from "../../mpep/christina-mode/worker/types.ts";
@@ -151,7 +155,7 @@ test("fresh and archived rosters stay at zero until an explicit create or wake",
 	assert.deepEqual(empty.workers, []);
 	assert.deepEqual(fresh.ids, []);
 	assert.deepEqual(fresh.created, []);
-	assert.equal((await fresh.roster.manage("create")).workerId, "w1");
+	assert.equal((await fresh.roster.manage("create", undefined, undefined, undefined, "Fresh worker")).workerId, "w1");
 	assert.deepEqual(fresh.roster.liveIds(), ["w1"]);
 
 	const archived = setup(["w1", "w2", "w3"]);
@@ -172,17 +176,53 @@ test("membership is read once, then updated in memory when allocating", async ()
 	assert.equal(roster.row("w2").state, "released");
 	await roster.manage("wake", "w5");
 	assert.deepEqual(roster.liveIds(), ["w5"]);
-	const created = await roster.manage("create");
+	const created = await roster.manage("create", undefined, undefined, undefined, "New member");
 	assert.equal(created.workerId, "w6");
 	assert.equal(roster.row("w6").state, "live");
 	assert.deepEqual((await roster.manage("list")).workers.map(({ workerId }) => workerId), ["w5", "w2", "w6"]);
 	assert.equal(state.storeReads, 1);
 });
 
+test("released slots and failed creates reserve their names under NFC and case folding", async t => {
+	const root = mkdtempSync(join(tmpdir(), "christina-roster-names-"));
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = join(root, "agent");
+	t.after(() => {
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+		rmSync(root, { recursive: true, force: true });
+	});
+	const store = ChristinaRosterStore.open("roster-names", root, { cwd: root });
+	try {
+		const roster = new ChristinaRoster(store, id => {
+			const manager = new FakeManager(id);
+			if (id === "w2") manager.onStart = async () => { throw new Error("fixture launch failed"); };
+			return manager as unknown as ChristinaWorkerManager;
+		}, () => {});
+		const create = (name: string) => roster.manage("create", undefined, undefined, undefined, name);
+
+		assert.equal((await create("  Café  ")).workerId, "w1");
+		assert.equal(store.nameOf("w1"), "Café");
+		await assert.rejects(create("CAFE\u0301"), /already in use/);
+		await roster.manage("release", "w1");
+		assert.equal(roster.row("w1").state, "released");
+		await assert.rejects(create("CAFE\u0301"), /already in use/);
+
+		await assert.rejects(create("Résumé"), /w2.*fixture launch failed/);
+		assert.equal(roster.row("w2").state, "crashed");
+		assert.equal(store.nameOf("w2"), "Résumé");
+		await assert.rejects(create("RE\u0301SUME\u0301"), /already in use/);
+		assert.deepEqual(store.ids(), ["w1", "w2"], "name conflicts must not allocate a slot");
+		assert.equal((await create("Distinct worker")).workerId, "w3");
+	} finally {
+		store.close();
+	}
+});
+
 test("roster actions validate targets and give released workers an exact wake command", async () => {
 	const { roster, created } = setup(["w1"]);
 	await assert.rejects(roster.manage("list", "w1"), /does not accept workerId/);
-	await assert.rejects(roster.manage("create", "w1"), /does not accept workerId/);
+	await assert.rejects(Reflect.apply(roster.manage, roster, ["create", "w1", undefined, undefined, "Invalid target"]), /does not accept workerId/);
 	await assert.rejects(roster.manage("wake"), /nonblank workerId/);
 	await assert.rejects(roster.manage("release", "   "), /nonblank workerId/);
 	await assert.rejects(roster.manage("wake", "w2"), /Unknown christina worker 'w2'/);
@@ -198,7 +238,9 @@ test("roster actions validate targets and give released workers an exact wake co
 
 test("concurrent creates respect the six-process cap without allocating an extra ID", async () => {
 	const { roster, ids, created } = setup();
-	const creates = await Promise.allSettled(Array.from({ length: 7 }, () => roster.manage("create")));
+	const creates = await Promise.allSettled(Array.from({ length: 7 }, (_, i) =>
+		roster.manage("create", undefined, undefined, undefined, `Concurrent ${i + 1}`),
+	));
 	const full = await roster.manage("list");
 	assert.equal(full.aliveCount, 6);
 	assert.equal(full.limit, 6);
@@ -214,7 +256,7 @@ test("concurrent creates respect the six-process cap without allocating an extra
 	const released = await roster.manage("release", "w1");
 	assert.equal(released.workerId, "w1");
 	assert.equal(released.aliveCount, 5);
-	assert.deepEqual(roster.row("w1"), { workerId: "w1", state: "released" });
+	assert.deepEqual(roster.row("w1"), { workerId: "w1", name: "Concurrent 1", state: "released" });
 	const woke = await roster.manage("wake", "w1");
 	assert.equal(woke.workerId, "w1");
 	assert.equal(woke.aliveCount, 6);
@@ -223,11 +265,11 @@ test("concurrent creates respect the six-process cap without allocating an extra
 
 test("releasing the last worker leaves zero processes and permits an explicit wake or create", async () => {
 	const { roster, created, ids } = setup();
-	assert.equal((await roster.manage("create")).workerId, "w1");
+	assert.equal((await roster.manage("create", undefined, undefined, undefined, "First worker")).workerId, "w1");
 	const released = await roster.manage("release", "w1");
 	assert.equal(released.workerId, "w1");
 	assert.equal(released.aliveCount, 0);
-	assert.deepEqual(released.workers, [{ workerId: "w1", state: "released" }]);
+	assert.deepEqual(released.workers, [{ workerId: "w1", name: "First worker", state: "released" }]);
 	assert.deepEqual(roster.liveIds(), []);
 	assert.deepEqual(roster.managers(), []);
 	assert.equal(created.length, 1, "release must not start a replacement");
@@ -239,7 +281,7 @@ test("releasing the last worker leaves zero processes and permits an explicit wa
 	assert.notEqual(created[0], created[1]);
 
 	assert.equal((await roster.manage("release", "w1")).aliveCount, 0);
-	const replacement = await roster.manage("create");
+	const replacement = await roster.manage("create", undefined, undefined, undefined, "Replacement");
 	assert.equal(replacement.workerId, "w2");
 	assert.equal(replacement.aliveCount, 1);
 	assert.equal(roster.row("w1").state, "released");
@@ -314,18 +356,20 @@ test("release can finish while the only peer is recovering, and wake does not du
 
 test("a disconnected child occupies a physical slot and recovery reserves a replacement slot", async () => {
 	const { roster, created, ids } = setup();
-	await Promise.all(Array.from({ length: 6 }, () => roster.manage("create")));
+	await Promise.all(Array.from({ length: 6 }, (_, i) =>
+		roster.manage("create", undefined, undefined, undefined, `Resident ${i + 1}`),
+	));
 	const worker = created[0];
 	worker.crash(false);
 	assert.equal((await roster.manage("list")).aliveCount, 6);
-	await assert.rejects(roster.manage("create"), /process limit/);
+	await assert.rejects(roster.manage("create", undefined, undefined, undefined, "Over capacity"), /process limit/);
 	const woken = await roster.manage("wake", "w1");
 	assert.equal(woken.workers.find(({ workerId }) => workerId === "w1")?.state, "crashed");
 	assert.deepEqual(worker.recoveryActions, [], "wake must not restart a physically live child");
 	assert.equal(created.length, 6);
 
 	worker.crash();
-	const { workerId } = await roster.manage("create");
+	const { workerId } = await roster.manage("create", undefined, undefined, undefined, "Spare worker");
 	assert.equal(workerId, "w7");
 	await assert.rejects(roster.recover("w1", "restart"), /process limit/);
 	await assert.rejects(roster.recover("w1", "reset"), /process limit/);
@@ -338,7 +382,7 @@ test("a disconnected child occupies a physical slot and recovery reserves a repl
 	const recovery = roster.recover("w1", "reset");
 	assert.equal(roster.row("w1").state, "starting");
 	assert.equal((await roster.manage("list")).aliveCount, 5);
-	await assert.rejects(roster.manage("create"), /process limit/);
+	await assert.rejects(roster.manage("create", undefined, undefined, undefined, "During recovery"), /process limit/);
 	worker.physical = true; // The replacement process has spawned but is not RPC-ready.
 	assert.equal((await roster.manage("list")).aliveCount, 6);
 	assert.equal(ids.length, 7);
@@ -374,12 +418,14 @@ test("startup failures keep diagnostics and reserve a slot until the disconnecte
 		};
 		manager.onDispose = async () => {}; // The physical child has not exited yet.
 	});
-	await assert.rejects(roster.manage("create"), /w1.*handshake failed/);
+	await assert.rejects(roster.manage("create", undefined, undefined, undefined, "Failed handshake"), /w1.*handshake failed/);
 	assert.deepEqual(created[0].disposals, [{ preserveEphemeralDir: true }]);
 	assert.equal(roster.row("w1").state, "crashed");
 	assert.equal(roster.row("w1").snapshot?.lastError, "handshake failed");
-	await Promise.all(Array.from({ length: 5 }, () => roster.manage("create")));
-	await assert.rejects(roster.manage("create"), /process limit/);
+	await Promise.all(Array.from({ length: 5 }, (_, i) =>
+		roster.manage("create", undefined, undefined, undefined, `Healthy ${i + 1}`),
+	));
+	await assert.rejects(roster.manage("create", undefined, undefined, undefined, "No spare capacity"), /process limit/);
 	created[0].completeCleanup();
 	assert.equal(roster.managers().length, 5);
 	assert.equal(await roster.recover("w1", "restart"), "w1: restart");
@@ -407,7 +453,7 @@ test("cancelling a queued create neither waits for the head nor reserves a slot"
 	const head = roster.manage("wake", "w1");
 	await started.wait;
 	const controller = new AbortController();
-	const queued = roster.manage("create", undefined, controller.signal);
+	const queued = roster.manage("create", undefined, controller.signal, undefined, "Cancelled request");
 	controller.abort();
 	await assert.rejects(queued, /cancelled/);
 	resume.open();
@@ -426,7 +472,7 @@ test("retirement immediately rejects queued work, suppresses callbacks, and reta
 	});
 	const waking = roster.manage("wake", "w1");
 	await booted.wait;
-	const queued = roster.manage("create");
+	const queued = roster.manage("create", undefined, undefined, undefined, "Retired request");
 	const [manager] = roster.managers();
 	assert.equal(roster.owns("w1", manager), true);
 	const notifications = observed.length;
@@ -464,17 +510,17 @@ test("create forwards per-worker launch overrides to the factory and rejects ove
 	);
 
 	await roster.manage("wake", "w1");
-	await roster.manage("create", undefined, undefined, { model: "provider/custom", thinking: "low" });
+	await roster.manage("create", undefined, undefined, { model: "provider/custom", thinking: "low" }, "Custom model");
 	assert.deepEqual(seen, [
 		{ id: "w1", overrides: undefined },
 		{ id: "w2", overrides: { model: "provider/custom", thinking: "low" } },
 	]);
 	await assert.rejects(
-		roster.manage("wake", "w1", undefined, { model: "provider/custom" }),
-		/Action 'wake' does not accept launch overrides/,
+		Reflect.apply(roster.manage, roster, ["wake", "w1", undefined, { model: "provider/custom" }]),
+		/Action 'wake' does not accept name or launch overrides/,
 	);
 	await assert.rejects(
-		roster.manage("list", undefined, undefined, { thinking: "low" }),
-		/Action 'list' does not accept launch overrides/,
+		Reflect.apply(roster.manage, roster, ["list", undefined, undefined, { thinking: "low" }]),
+		/Action 'list' does not accept name or launch overrides/,
 	);
 });

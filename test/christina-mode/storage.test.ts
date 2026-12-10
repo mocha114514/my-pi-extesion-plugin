@@ -146,6 +146,27 @@ test("adopts the old singleton as w1 and hydrates stable disk reservations", asy
 	assert.equal(reopened.allocate(), "w8");
 });
 
+test("named reservations survive reopen while older slots remain unnamed", t => {
+	const f = fixture(t);
+	const store = f.open("named-reservations");
+	assert.equal(store.allocate(), "w1");
+	const name = "前端 · RÉVIEW [Σ]";
+	assert.equal(store.allocate(`  ${name}  `), "w2");
+	assert.throws(() => store.allocate("前端 · re\u0301view [ς]"), /already in use/);
+	assert.deepEqual(store.ids(), ["w1", "w2"]);
+	const dir = workerDir("named-reservations", "w2", f.root);
+	assert.deepEqual(fs.readdirSync(dir), ["slot.json"], "a named slot does not initialize a worker archive");
+	assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "slot.json"), "utf8")), { name });
+	assert.equal(store.close(), true);
+
+	const reopened = f.open("named-reservations");
+	assert.equal(reopened.nameOf("w1"), undefined);
+	assert.equal(reopened.nameOf("w2"), name);
+	assert.throws(() => reopened.allocate(name.toLowerCase()), /already in use/);
+	assert.equal(reopened.allocate("🧪".repeat(40)), "w3");
+	assert.equal(f.open("another-roster").allocate(name), "w1");
+});
+
 test("blocks a live old Windows worker before migrating its verified history", (t) => {
 	const f = fixture(t);
 	const key = "current-windows-key";

@@ -101,9 +101,10 @@ test("fleet wake, retry, and cold recovery use one stable ID per notification", 
 		reportUnreadError(message: string) { reported.push(message); },
 		changed() {},
 	};
+	const name = "Unread courier";
 	const fleet = fixture.open("unread-wakeup-routing", binding);
 	fleet.commitBinding();
-	assert.equal((await fleet.roster.manage("create")).workerId, "w1");
+	assert.equal((await fleet.roster.manage("create", undefined, undefined, undefined, name)).workerId, "w1");
 	const dir = fleet.store.archiveDirectory;
 	const snapshot = join(dir, "christina-unread-events.json");
 	const journal = join(dir, "christina-unread-pending.json");
@@ -121,11 +122,11 @@ test("fleet wake, retry, and cold recovery use one stable ID per notification", 
 		const coldPayload = samplePayload("survives cold open");
 		const displayOnly = attachWorkerId("w1", samplePayload("display only"));
 		hooks.onWakeup(before);
-		assert.deepEqual(JSON.parse(written()[0].message), attachWorkerId("w1", before));
+		assert.deepEqual(JSON.parse(written()[0].message), attachWorkerId("w1", before, name));
 		block = journal;
 		hooks.onWakeup(retryPayload);
 		assert.equal(written().length, 1);
-		assert.deepEqual(delivered.at(-1), attachWorkerId("w1", retryPayload));
+		assert.deepEqual(delivered.at(-1), attachWorkerId("w1", retryPayload, name));
 		block = "";
 		// Observe disk directly: listing through Fleet would itself retry.
 		for (let i = 0; i < 20 && written().length < 2; i++) await delay(50);
@@ -146,9 +147,9 @@ test("fleet wake, retry, and cold recovery use one stable ID per notification", 
 		const successor = fixture.open(fleet.key, idleBinding);
 		assert.deepEqual(
 			written().map(({ message }: { message: string }) => JSON.parse(message)),
-			[attachWorkerId("w1", before), attachWorkerId("w1", retryPayload), attachWorkerId("w1", coldPayload)],
+			[attachWorkerId("w1", before, name), attachWorkerId("w1", retryPayload, name), attachWorkerId("w1", coldPayload, name)],
 		);
-		const coldSerialized = serializeChristinaJson(attachWorkerId("w1", coldPayload));
+		const coldSerialized = serializeChristinaJson(attachWorkerId("w1", coldPayload, name));
 		assert.equal(successor.listUnreadPage("w1").events.find(event => event.message === coldSerialized)?.id, stagedId);
 		FleetSession.adopt(successor);
 		assert.equal(successor.listUnread("w1").length, 3);
@@ -168,8 +169,8 @@ test("mixed retained managers are reconciled even when the fleet already lists u
 	};
 	const fleet = fixture.open("mixed-managers", binding);
 	fleet.commitBinding();
-	const peer = (await fleet.roster.manage("create")).workerId!;
-	const old = (await fleet.roster.manage("create")).workerId!;
+	const peer = (await fleet.roster.manage("create", undefined, undefined, undefined, "Current peer")).workerId!;
+	const old = (await fleet.roster.manage("create", undefined, undefined, undefined, "Retained peer")).workerId!;
 	const manager = fleet.roster.getWorker(old);
 	const hooks = manager["hooks"];
 	const displayOnly = attachWorkerId(old, samplePayload("display-only retained event"));
@@ -187,10 +188,12 @@ test("mixed retained managers are reconciled even when the fleet already lists u
 	assert.equal(hooks.onWakeup, installed, "the per-manager wrapper is installed only once");
 	hooks.onWakeup(identical);
 	hooks.onWakeup(identical);
-	const expectedEvent = attachWorkerId(old, identical);
+	const expectedEvent = attachWorkerId(old, identical, "Retained peer");
 	assert.deepEqual(fleet.listUnread(old).map(event => JSON.parse(event.message)), [expectedEvent, expectedEvent]);
 	assert.equal(new Set(fleet.listUnread(old).map(event => event.id)).size, 2);
-	assert.deepEqual(delivered, [displayOnly, expectedEvent, expectedEvent]);
+	// The historical wake callback still delivers its original, unnamed notice.
+	const legacyDelivery = attachWorkerId(old, identical);
+	assert.deepEqual(delivered, [displayOnly, legacyDelivery, legacyDelivery]);
 	await assert.rejects(fleet.roster.useWorker(old, () => {}, "tree identity"), /previous christina runtime/i);
 	assert.equal(await fleet.roster.useWorker(peer, current => current.workerId, "tree identity"), peer);
 });

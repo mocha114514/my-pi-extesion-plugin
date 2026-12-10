@@ -6,6 +6,7 @@ import {
 	serializeChristinaJson,
 	type ChristinaNoticeEvent,
 	type ChristinaWorkerEventPayload,
+	type ChristinaWorkerNoticeEvent,
 } from "./protocol.ts";
 import { ChristinaOutputStore, type WorkerCompletionOutput, type WorkerOutput, type WorkerOutputSummary } from "./output-store.ts";
 import { ChristinaRoster } from "./roster.ts";
@@ -106,7 +107,7 @@ export class FleetSession {
 		this.store = store;
 		this.stageBinding(binding);
 		this.roster = new ChristinaRoster(
-			store,
+			ChristinaRosterStore.namedSlots(store),
 			(id, launchOverrides) => this.createManager(id, launchOverrides),
 			() => this.binding?.changed(),
 			true,
@@ -130,7 +131,7 @@ export class FleetSession {
 
 	private deliverWorkerWake(id: string, manager: ChristinaWorkerManager, payload: ChristinaWorkerEventPayload): void {
 		if (this.retired || !this.roster.owns(id, manager)) return;
-		const notice = attachWorkerId(id, payload);
+		const notice = attachWorkerId(id, payload, this.roster.nameOf(id));
 		if (this.binding) this.binding.wake(notice);
 		else this.notices.push(notice);
 	}
@@ -155,7 +156,11 @@ export class FleetSession {
 	}
 
 	private reconcileManagers(): void {
-		ChristinaRoster.adopt(this.roster, (id, launchOverrides) => this.createManager(id, launchOverrides));
+		ChristinaRoster.adopt(
+			this.roster,
+			(id, launchOverrides) => this.createManager(id, launchOverrides),
+			ChristinaRosterStore.namedSlots(this.store),
+		);
 		for (const manager of this.roster.managers()) {
 			const { workerId } = manager;
 			const { hooks } = manager as unknown as { hooks?: ChristinaWorkerHooks };
@@ -247,7 +252,7 @@ export class FleetSession {
 	}
 
 	private saveWorkerUnread(id: string, payload: ChristinaWorkerEventPayload): void {
-		const message = serializeChristinaJson(attachWorkerId(id, payload));
+		const message = serializeChristinaJson(attachWorkerId(id, payload, this.roster.nameOf(id)));
 		this.enqueueUnread({ id: randomUUID(), workerId: id, message, createdAt: Date.now() });
 		this.tryFlushUnread();
 	}
@@ -255,6 +260,18 @@ export class FleetSession {
 	private enqueueUnread(event: ChristinaUnreadEvent): void {
 		const pending = this.pendingUnread ??= new Map();
 		if (!pending.has(event.id)) pending.set(event.id, event);
+	}
+
+	/** A proven handoff uses the destination's identity, including its name if one survived import. */
+	remapWorkerNotice(notice: ChristinaWorkerNoticeEvent, workerId: string): ChristinaWorkerNoticeEvent {
+		const remapped = attachWorkerId(workerId, notice, this.roster.nameOf(workerId));
+		if (workerId === notice.workerId || !("nextActions" in remapped) || !remapped.nextActions) return remapped;
+		return {
+			...remapped,
+			nextActions: remapped.nextActions.map(action => action.args?.workerId === notice.workerId
+				? { ...action, args: { ...action.args, workerId } }
+				: action),
+		};
 	}
 
 	/** Import buffered notices across a proven store handoff without losing unread durability. */
@@ -276,7 +293,7 @@ export class FleetSession {
 				? sourceWorkerId
 				: this.store.importedWorkerId?.(sourceKey, sourceWorkerId);
 			if (!workerId || !known.has(workerId)) return { index, sourceWorkerId, status: "unmapped" };
-			let remapped = workerId === sourceWorkerId ? notice : { ...notice, workerId };
+			let remapped = this.remapWorkerNotice(notice, workerId);
 			if (remapped.eventType === "worker_finished") {
 				const { outputId } = remapped;
 				let output: WorkerOutput | undefined;
@@ -285,10 +302,6 @@ export class FleetSession {
 					catch { /* An unavailable report does not block importing the notice itself. */ }
 				}
 				if (!output) remapped = this.withoutOutputReference(remapped);
-				else if (workerId !== sourceWorkerId) {
-					remapped = { ...remapped, nextActions: remapped.nextActions.map(action =>
-						action.args?.workerId === sourceWorkerId ? { ...action, args: { ...action.args, workerId } } : action) };
-				}
 			}
 			const eventId = "handoff-" + createHash("sha256")
 				.update(JSON.stringify([sourceKey, batch.id, index, sourceWorkerId]))

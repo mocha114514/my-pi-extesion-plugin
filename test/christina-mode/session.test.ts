@@ -155,7 +155,8 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 				if (input) panel.handleInput(input);
 			};
 			const call = (name: string, params: object) => tools.get(name)!.execute("test-call", params, undefined, undefined, ctx);
-			const manage = (action: string, workerId?: string) => call("christina_worker", { action, ...(workerId ? { workerId } : {}) });
+			const create = (name: string) => call("christina_worker", { action: "create", name });
+			const manage = (action: "list" | "wake" | "release", workerId?: string) => call("christina_worker", { action, ...(workerId ? { workerId } : {}) });
 			const roster = async () => {
 				const { details } = await manage("list");
 				const workers = details.workers as { workerId: string; state: string }[];
@@ -191,7 +192,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 				}));
 			};
 			return {
-				call, manage, roster, summary, close, identity, start, emit, unread, pressShortcut, usePanel,
+				call, create, manage, roster, summary, close, identity, start, emit, unread, pressShortcut, usePanel,
 				isPanelOpen: () => Boolean(panel),
 				activeTools: () => active,
 			};
@@ -201,13 +202,14 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		const releasedPair = { aliveCount: 0, workers: [["w1", "released"], ["w2", "released"]] };
 		let host = await open("startup");
 		assert.deepEqual(await host.roster(), emptyRoster, "first activation must not allocate or start w1");
-		assert.equal((await host.manage("create")).details.workerId, "w1");
+		await assert.rejects(() => host.call("christina_worker", { action: "create" }), /create requires a name/i);
+		assert.equal((await host.create("Reporter One")).details.workerId, "w1");
 		const first = await host.identity("w1");
 		const independent = { mode: "print", independent: true, expectInactive: true } as const;
 		await (await open("startup", false, false, independent)).close("quit");
 		assert.deepEqual(await host.identity("w1"), first, "headless startup and quit cannot detach the TUI owner");
 		await assert.rejects(() => host.call("christina_send", { workerId: "w1", message: "/mpep-christina-release-idle bypass" }), /reserved worker command/i);
-		assert.equal((await host.manage("create")).details.workerId, "w2");
+		assert.equal((await host.create("Reporter Two")).details.workerId, "w2");
 		const second = await host.identity("w2");
 		assert.notEqual(first.pid, second.pid);
 		const reports = ["w1", "w2"];
@@ -224,6 +226,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		await Promise.all(reports.map(workerId => host.call("christina_send", { workerId, message: `report-${workerId}` })));
 		for (let n = 0; n < 100 && !reports.every(receivedReport); n++) await delay(30);
 		assert.ok(reports.every(receivedReport), notices.join("\n"));
+		assert.deepEqual(reports.map(id => receivedReport(id)!.name), ["Reporter One", "Reporter Two"]);
 		for (const id of reports) assert.equal(await readReport(id, receivedReport(id)!.outputId), `report-${id}`);
 
 		// A second normal completion must not slide the deadline; an approval
@@ -347,14 +350,14 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		await host.manage("wake", "w2");
 		assert.equal((await host.identity("w2")).session, second.session);
 		assert.equal((await host.manage("release", "w2")).details.aliveCount, 0, "last release also works after an explicit wake");
-		assert.equal((await host.manage("create")).details.workerId, "w3");
+		assert.equal((await host.create("Third reporter")).details.workerId, "w3");
 		await host.close("quit");
 
 		// Retain both live writers across a reload of the ephemeral foreground.
 		host = await open("startup", true);
-		assert.equal((await host.manage("create")).details.workerId, "w1");
+		assert.equal((await host.create("Ephemeral One")).details.workerId, "w1");
 		const ephemeralW1 = await host.identity("w1");
-		assert.equal((await host.manage("create")).details.workerId, "w2");
+		assert.equal((await host.create("Ephemeral Two")).details.workerId, "w2");
 		const ephemeralW2 = await host.identity("w2");
 		await host.close("reload");
 		host = await open("reload", true);
@@ -435,7 +438,7 @@ test("RPC subprocesses: explicit starts, release/wake, reload ownership and cold
 		writePluginStates({ "christina-mode": true });
 		host = await open("reload", true);
 		assert.deepEqual(await host.roster(), emptyRoster, "re-enabling must not restore membership from the purged ephemeral handoff");
-		assert.equal((await host.manage("create")).details.workerId, "w1");
+		assert.equal((await host.create("Re-enabled worker")).details.workerId, "w1");
 		assert.notEqual((await host.identity("w1")).session, ephemeralW1.session);
 		await host.close("quit");
 

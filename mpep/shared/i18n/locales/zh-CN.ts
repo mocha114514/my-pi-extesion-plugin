@@ -296,6 +296,8 @@ export const zhCN = {
   "christina.roster.unavailable": "状态不可用",
   "christina.roster.unknownWorker": "未知员工",
   "christina.roster.empty": "暂无助手员工",
+  "christina.roster.importNameConflict": "已导入员工 {id} 的历史档案，但名字「{name}」已被占用，因此该员工未命名。",
+  "christina.roster.hoverEmpty": "暂无活跃员工",
   "christina.roster.title": "员工（{count}）",
   "christina.roster.more": "另有 {count} 名 · 打开设置查看",
   "christina.roster.scrollHint": "滚轮/PgUp/PgDn 滚动员工列表",

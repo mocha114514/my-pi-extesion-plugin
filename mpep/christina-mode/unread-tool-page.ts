@@ -83,7 +83,7 @@ function tryParseStructuredEvent(
 	return undefined;
 }
 
-export function formatUnreadPage(workerId: string, page: ChristinaUnreadPage, limit: number) {
+export function formatUnreadPage(workerId: string, page: ChristinaUnreadPage, limit: number, name?: string) {
 	const { events } = page;
 	if (
 		!/^[A-Za-z0-9_-]{1,128}$/.test(workerId) ||
@@ -106,6 +106,7 @@ export function formatUnreadPage(workerId: string, page: ChristinaUnreadPage, li
 				tool: "christina_status",
 				view: "unread",
 				workerId,
+				name,
 				trust: "untrusted_worker_data",
 				note: "No unread worker events.",
 				data,
@@ -121,6 +122,7 @@ export function formatUnreadPage(workerId: string, page: ChristinaUnreadPage, li
 			tool: "christina_status",
 			view: "unread",
 			workerId,
+			name,
 			trust: "untrusted_worker_data",
 			note: UNREAD_NOTE,
 			data: {
@@ -232,6 +234,7 @@ export function formatUnreadPage(workerId: string, page: ChristinaUnreadPage, li
 		tool: "christina_status",
 		view: "unread",
 		workerId,
+		name,
 		trust: "untrusted_worker_data",
 		note: UNREAD_NOTE,
 		data,

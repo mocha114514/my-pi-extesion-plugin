@@ -2,6 +2,7 @@ import type { ChristinaRosterRow } from "./roster-types.ts";
 import type { WorkerLaunchOverrides } from "./worker/launch-settings.ts";
 import type { ChristinaWorkerManager } from "./worker/manager.ts";
 import type { WorkerSnapshot } from "./worker/types.ts";
+import { normalizeWorkerName } from "./worker-name.ts";
 
 const LIVE_WORKER_LIMIT = 6;
 
@@ -13,7 +14,8 @@ type RosterAction = "list" | "create" | "release" | "wake";
 type RecoveryAction = "restart" | "reset";
 interface SlotStorage {
 	ids(): string[];
-	allocate(): string;
+	allocate(name: string): string;
+	nameOf?(id: string): string | undefined;
 }
 
 type RosterResult = {
@@ -36,13 +38,24 @@ function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
+/** The slot already exists even when its new process cannot start. */
+export class ChristinaWorkerStartError extends Error {
+	readonly workerId: string;
+
+	constructor(workerId: string, message: string, options?: ErrorOptions) {
+		super(message, options);
+		this.workerId = workerId;
+	}
+}
+
 export class ChristinaRoster {
 	private readonly entries = new Map<string, WorkerEntry>();
 	private readonly queued = new Set<(error: Error) => void>();
 	private mutationTail = Promise.resolve();
 	private retired = false;
 	private readonly ids: Set<string>;
-	private readonly store: SlotStorage;
+	private names = new Map<string, string>();
+	private store: SlotStorage;
 	private factory: (id: string, launchOverrides?: WorkerLaunchOverrides) => ChristinaWorkerManager;
 	private readonly changed: () => void;
 	private verifyManagerProtocol: boolean;
@@ -56,14 +69,22 @@ export class ChristinaRoster {
 		this.store = store;
 		// This roster owns allocation; its membership need not be read from disk on UI refreshes.
 		this.ids = new Set(store.ids());
+		this.loadNames();
 		this.factory = factory;
 		this.changed = changed;
 		this.verifyManagerProtocol = verifyManagerProtocol;
 	}
 
 	/** A retained roster can contain managers created by different code generations. */
-	static adopt(roster: ChristinaRoster, factory: (id: string, launchOverrides?: WorkerLaunchOverrides) => ChristinaWorkerManager): void {
+	static adopt(
+		roster: ChristinaRoster,
+		factory: (id: string, launchOverrides?: WorkerLaunchOverrides) => ChristinaWorkerManager,
+		store?: SlotStorage,
+	): void {
+		const upgrade = Object.getPrototypeOf(roster) !== ChristinaRoster.prototype;
 		Object.setPrototypeOf(roster, ChristinaRoster.prototype);
+		if (store) roster.store = store;
+		if (upgrade || !roster.names) roster.loadNames();
 		roster.factory = factory;
 		roster.verifyManagerProtocol = true;
 		for (const entry of roster.entries.values()) roster.checkManagerProtocol(entry);
@@ -77,6 +98,18 @@ export class ChristinaRoster {
 
 	rows(): ChristinaRosterRow[] {
 		return Array.from(this.ids, (id) => this.readRow(id));
+	}
+
+	private loadNames(): void {
+		this.names = new Map();
+		for (const id of this.ids) {
+			const name = this.store.nameOf?.(id);
+			if (name !== undefined) this.names.set(id, name);
+		}
+	}
+
+	nameOf(id: string): string | undefined {
+		return this.names.get(id);
 	}
 
 	row(id: string): ChristinaRosterRow {
@@ -110,24 +143,27 @@ export class ChristinaRoster {
 		// whose startup or shutdown was in progress when the roster retired.
 	}
 
+	manage(action: "create", workerId: undefined, signal: AbortSignal | undefined,
+		launchOverrides: WorkerLaunchOverrides | undefined, name: string): Promise<RosterResult>;
+	manage(action: Exclude<RosterAction, "create">, workerId?: string, signal?: AbortSignal): Promise<RosterResult>;
 	async manage(
 		action: RosterAction,
 		workerId?: string,
 		signal?: AbortSignal,
 		launchOverrides?: WorkerLaunchOverrides,
+		name?: string,
 	): Promise<RosterResult> {
 		this.assertActive();
 		signal?.throwIfAborted();
 		const hasOverrides = Boolean(launchOverrides?.model !== undefined || launchOverrides?.thinking !== undefined);
-		if (action !== "create" && hasOverrides) {
-			throw new Error(`Action '${action}' does not accept launch overrides.`);
+		if (action !== "create" && (hasOverrides || name !== undefined)) {
+			throw new Error(`Action '${action}' does not accept name or launch overrides.`);
 		}
 		if (action === "list" || action === "create") {
 			if (workerId !== undefined) throw new Error(`Action '${action}' does not accept workerId.`);
 			if (action === "list") return this.result();
 			return this.mutate(async () => {
-				this.assertCapacity();
-				const id = this.allocateSlot();
+				const id = this.allocateSlot(name);
 				await this.startRequestedWorker(id, (manager) => manager.startReady(signal), launchOverrides);
 				return this.result(id);
 			}, signal);
@@ -204,11 +240,13 @@ export class ChristinaRoster {
 
 	private readRow(id: string): ChristinaRosterRow {
 		const entry = this.entries.get(id);
-		if (!entry) return { workerId: id, state: "released" };
+		const name = this.nameOf(id);
+		const identity = { workerId: id, ...(name !== undefined ? { name } : {}) };
+		if (!entry) return { ...identity, state: "released" };
 		const snapshot = entry.failedStart?.snapshot ?? entry.manager?.getSnapshot();
 		const state = entry.transition ?? (this.isLive(entry, snapshot) ? "live" : "crashed");
 		return {
-			workerId: id,
+			...identity,
 			state,
 			...(entry.failedStart ? { startupError: entry.failedStart.error } : {}),
 			...(snapshot ? { snapshot: entry.failedStart
@@ -253,10 +291,14 @@ export class ChristinaRoster {
 		}
 	}
 
-	private allocateSlot(): string {
-		const id = this.store.allocate();
+	private allocateSlot(requestedName: string | undefined): string {
+		// A create queued by predecessor code must not reserve an unnamed slot.
+		const name = normalizeWorkerName(requestedName);
+		this.assertCapacity();
+		const id = this.store.allocate(name);
 		if (this.ids.has(id)) throw new Error(`Christina worker ID '${id}' was already allocated.`);
 		this.ids.add(id);
+		this.names.set(id, name);
 		return id;
 	}
 
@@ -366,7 +408,9 @@ export class ChristinaRoster {
 				});
 			}
 			const cleanup = cleanupError === undefined ? "" : `; cleanup failed: ${errorMessage(cleanupError)}`;
-			throw new Error(`Could not start christina worker '${id}': ${errorMessage(error)}${cleanup}`, { cause: error });
+			throw new ChristinaWorkerStartError(id, `Could not start christina worker '${id}': ${errorMessage(error)}${cleanup}`, {
+				cause: error,
+			});
 		} finally {
 			entry.transition = undefined;
 			this.notify();

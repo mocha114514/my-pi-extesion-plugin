@@ -201,6 +201,10 @@ test("shared formatter distinguishes lifecycle, navigation, and running details 
 		snapshot: snapshot("running", { activeTool: "\x1b[31mread\x1b[0m", runStartedAt: 0, navigation: "pending" }),
 	};
 	assert.equal(formatChristinaRosterRow(row, theme, 65_000), "worker A — Running read 1m5s");
+	assert.equal(formatChristinaRosterRow({ ...row, name: "\x1b[31m审阅\x1b[0m\nLead\u202e" }, theme, 65_000),
+		"审阅 Lead (worker A) — Running read 1m5s");
+	assert.equal(formatChristinaRosterRow({ workerId: "w1", name: "\x1b[31m\x1b[0m", state: "released" }, theme),
+		"w1 — Released");
 	assert.equal(formatChristinaRosterRow({ ...row, state: "released" }, theme), "worker A — Released");
 	assert.equal(formatChristinaRosterRow({ ...row, state: "releasing" }, theme), "worker A — Releasing…");
 	assert.equal(formatChristinaRosterRow({ ...row, state: "starting" }, theme), "worker A — Starting…");
@@ -226,17 +230,17 @@ test("shared roster and panel keep archive and compaction warnings distinct from
 	const crashed: ChristinaRosterRow = {
 		workerId: "crashed", state: "crashed", snapshot: snapshot("crashed", { compaction: { pending: true } }),
 	};
-	const released: ChristinaRosterRow = { ...crashed, workerId: "parked", state: "released" };
+	const released: ChristinaRosterRow = { ...crashed, workerId: "parked", name: "Archivist", state: "released" };
 	assert.equal(formatChristinaRosterRow(blocked, theme), "blocked — Shutdown unconfirmed · Archive recovery blocked");
 	assert.match(formatChristinaRosterRow(compact, theme), /Idle · Compaction pending confirmation/);
 	assert.match(formatChristinaRosterRow(crashed, theme), /Crashed · Compaction pending confirmation/);
-	assert.equal(formatChristinaRosterRow(released, theme), "parked — Released");
+	assert.equal(formatChristinaRosterRow(released, theme), "Archivist (parked) — Released");
 	const closing: ChristinaRosterRow = { ...blocked, workerId: "closing", state: "releasing" };
 	const f = panelFixture(32, () => [blocked, compact, crashed, released, closing]);
 	const screen = f.panel.render(68).join("\n");
 	assert.match(screen, /Shutdown unconfirmed · Archive recovery blocked/);
 	assert.match(screen, /Crashed · Compaction pending confirmation/);
-	assert.match(screen, /parked — Released/);
+	assert.match(screen, /Archivist \(parked\) — Released/);
 	assert.doesNotMatch(screen, /parked[^\n]*Compaction pending confirmation/);
 	assert.match(screen, /closing — Releasing…/);
 	assert.doesNotMatch(screen, /closing[^\n]*(?:Archive recovery blocked|Shutdown unconfirmed)/);
@@ -446,9 +450,10 @@ test("fullscreen hover uses the painted label cells, yields clicks, and hides ac
 	let panelOpen = false;
 	let clicks = 0;
 	let roster: ChristinaRosterRow[] = [
-		{ workerId: "run", state: "live", snapshot: snapshot("running", { activeTool: "read" }) },
+		{ workerId: "run", name: "Reader", state: "live", snapshot: snapshot("running", { activeTool: "read" }) },
 		{ workerId: "parked", state: "released" },
 		{ workerId: "new", state: "starting" },
+		{ workerId: "failed", state: "crashed" },
 		// The bottom three preview rows overlap the dock, not the transcript.
 		{ workerId: "closing", state: "releasing" },
 	];
@@ -470,12 +475,20 @@ test("fullscreen hover uses the painted label cells, yields clicks, and hides ac
 		assert.equal(f.overlays.length, 0);
 		const labelEnd = x + "Christina Mode".length;
 		f.terminal.mouse(35, labelEnd - 1, y);
+		f.terminal.mouse(35, labelEnd - 1, y - 5);
+		assert.equal(f.tui.hasOverlay(), false, "released workers do not extend the pre-paint preview");
+		f.terminal.mouse(35, labelEnd - 1, y);
 		const preview = f.overlays.at(-1)!;
 		assert.equal(preview.handle.getBounds(), undefined);
 		f.terminal.mouse(35, labelEnd - 1, y - 1);
 		assert.equal(f.tui.hasOverlay(), true, "the planned preview accepts motion before its first paint");
 		f.tui.renderNow();
-		assert.match(f.screen().join("\n"), /run — Running read/);
+		const screen = f.screen().join("\n");
+		assert.match(screen, /Reader \(run\) — Running read/);
+		assert.match(screen, /new — Starting…/);
+		assert.match(screen, /failed — Crashed/);
+		assert.match(screen, /closing — Releasing…/);
+		assert.doesNotMatch(screen, /parked/);
 		assert.equal(preview.options?.nonCapturing, true);
 		assert.equal(preview.handle.isFocused(), false);
 		const bounds = preview.handle.getBounds()!;
@@ -484,7 +497,7 @@ test("fullscreen hover uses the painted label cells, yields clicks, and hides ac
 		f.terminal.mouse(35, bounds.col, bounds.row);
 		f.terminal.mouse(35, x, y);
 		f.terminal.mouse(35, labelEnd - 1, y - 1);
-		assert.equal(f.overlays.length, 1);
+		assert.equal(f.overlays.length, 2);
 		assert.deepEqual(preview.handle.getBounds(), bounds);
 		f.terminal.mouse(35, labelEnd, y - 1);
 		assert.equal(f.tui.hasOverlay(), false, "motion outside both the badge and preview closes it");
@@ -506,7 +519,13 @@ test("fullscreen hover uses the painted label cells, yields clicks, and hides ac
 		roster = [{ workerId: "finished", state: "released" }];
 		badge.sync();
 		f.tui.renderNow();
-		assert.match(f.screen().join("\n"), /finished — Released/);
+		assert.match(f.screen().join("\n"), /No active workers/);
+		assert.doesNotMatch(f.screen().join("\n"), /finished/);
+		assert.equal(f.overlays.at(-1)!.handle.getBounds()?.height, 1);
+		roster = [];
+		badge.sync();
+		f.tui.renderNow();
+		assert.match(f.screen().join("\n"), /No active workers/);
 		f.terminal.mouse(0, x, y);
 		f.terminal.mouse(0, x, y, true);
 		assert.equal(clicks, 1);
@@ -561,16 +580,17 @@ test("hover fills the usable height and yields to open settings without losing s
 		f.tui.renderNow();
 		const { x, y } = f.label();
 		assert.ok(y > 8);
-		roster = Array.from({ length: y }, (_, index) => ({ workerId: `worker-${index + 1}`, state: "released" }));
+		roster = Array.from({ length: y }, (_, index) => ({ workerId: `worker-${index + 1}`, state: "starting" }));
+		roster.splice(1, 0, { workerId: "parked", state: "released" });
 		f.terminal.mouse(35, x, y);
 		f.terminal.mouse(35, x, 0); // hit the full-height preview before paint
 		f.tui.renderNow();
 		const preview = f.overlays.at(-1)!.handle;
 		assert.equal(preview.getBounds()?.row, 0);
 		assert.equal(preview.getBounds()?.height, y);
-		assert.match(f.screen()[y - 1]!, new RegExp(`worker-${y} — Released`));
+		assert.match(f.screen()[y - 1]!, new RegExp(`worker-${y} — Starting…`));
 
-		roster.push({ workerId: "overflow", state: "released" });
+		roster.push({ workerId: "overflow", state: "crashed" });
 		badge.sync();
 		f.tui.renderNow();
 		assert.equal(preview.getBounds()?.height, y);
@@ -627,7 +647,7 @@ test("hover follows the renderer facade when settings switches between regular a
 	} } as ExtensionContext;
 	const badge = createChristinaBorderBadge(ctx, {
 		isActive: () => true, isPanelOpen: () => false,
-		readRoster: () => [{ workerId: "moved", state: "released" }], onClick() {},
+		readRoster: () => [{ workerId: "moved", state: "starting" }], onClick() {},
 	})!;
 	try {
 		first.tui.renderNow();
@@ -651,9 +671,9 @@ test("hover follows the renderer facade when settings switches between regular a
 		const movedBadge = second.label();
 		second.terminal.mouse(35, movedBadge.x, movedBadge.y);
 		second.tui.renderNow();
-		assert.match(second.screen().join("\n"), /moved — Released/);
+		assert.match(second.screen().join("\n"), /moved — Starting…/);
 		badge.dispose();
-		assert.doesNotMatch(second.screen().join("\n"), /moved — Released|Christina Mode/);
+		assert.doesNotMatch(second.screen().join("\n"), /moved — Starting…|Christina Mode/);
 	} finally {
 		badge.dispose();
 		assert.equal(Reflect.get(second.tui, "handleTerminalInput"), nativeSecond);

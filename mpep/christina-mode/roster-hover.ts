@@ -133,6 +133,7 @@ export function createChristinaRosterHover(tui: TUI, options: HoverOptions): { s
 	let shownAt: BadgeHit | undefined;
 	let scheduled = false;
 	let disposed = false;
+	const readActiveRoster = () => options.readRoster().filter((row) => row.state !== "released");
 	const isCurrent = () => options.isCurrentRenderer?.() ?? true;
 	const allowed = () => !disposed && isCurrent() && options.isActive() && !options.isPanelOpen() && !host.isOverlayFocused?.();
 	const hide = (repaint: boolean) => {
@@ -169,18 +170,18 @@ export function createChristinaRosterHover(tui: TUI, options: HoverOptions): { s
 		};
 		// Motion may reach the preview before Pi paints it. Compute the same
 		// rectangle up front, then refresh its height as the roster changes.
-		setPreviewBounds(Math.max(1, Math.min(maxHeight, options.readRoster().length)));
+		setPreviewBounds(Math.max(1, Math.min(maxHeight, readActiveRoster().length)));
 		preview = tui.showOverlay({
 			invalidate() {},
 			render(width) {
 				previewRendered = true;
-				const roster = options.readRoster();
+				const roster = readActiveRoster();
 				const theme = options.theme();
 				const now = Date.now();
 				const overflow = roster.length > maxHeight;
 				const shown = overflow && maxHeight > 1 ? maxHeight - 1 : maxHeight;
 				const lines = roster.length === 0
-					? [theme.fg("dim", t("christina.roster.empty"))]
+					? [theme.fg("dim", t("christina.roster.hoverEmpty"))]
 					: roster.slice(0, shown).map((row) => formatChristinaRosterRow(row, theme, now));
 				if (overflow && maxHeight > 1) lines.push(theme.fg("dim", t("christina.roster.more", { count: roster.length - shown })));
 				setPreviewBounds(lines.length);

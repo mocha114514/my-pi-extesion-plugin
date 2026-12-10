@@ -295,6 +295,8 @@ export const en = {
   "christina.roster.unavailable": "Status unavailable",
   "christina.roster.unknownWorker": "Unknown worker",
   "christina.roster.empty": "No Christina workers",
+  "christina.roster.importNameConflict": "Imported worker {id} without a name because ‘{name}’ is already in use. Its history was preserved.",
+  "christina.roster.hoverEmpty": "No active workers",
   "christina.roster.title": "Workers ({count})",
   "christina.roster.more": "+{count} more · open settings",
   "christina.roster.scrollHint": "Wheel/PgUp/PgDn scroll workers",

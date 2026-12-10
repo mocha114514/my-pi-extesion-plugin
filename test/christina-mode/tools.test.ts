@@ -11,7 +11,7 @@ import {
 	type ChristinaToolErrorEnvelope,
 	type ChristinaToolSuccessEnvelope,
 } from "../../mpep/christina-mode/protocol.ts";
-import { ChristinaRoster } from "../../mpep/christina-mode/roster.ts";
+import { ChristinaRoster, ChristinaWorkerStartError } from "../../mpep/christina-mode/roster.ts";
 import { ChristinaRosterStore } from "../../mpep/christina-mode/roster-store.ts";
 import type { ChristinaRosterRow } from "../../mpep/christina-mode/roster-types.ts";
 import { registerChristinaTools, type ChristinaToolsHost } from "../../mpep/christina-mode/tools.ts";
@@ -192,12 +192,12 @@ test("lists compact roster status and forwards create/release/wake with the righ
 	];
 	const calls: unknown[][] = [];
 	const signal = new AbortController().signal;
-	const { execute } = fixture({ rows, manage: async (context, action, workerId, receivedSignal) => {
+	const { execute, tool } = fixture({ rows, manage: async (context, action, workerId, receivedSignal, _overrides, name) => {
 		assert.equal(context, ctx);
-		calls.push([action, workerId, receivedSignal]);
+		calls.push([action, workerId, receivedSignal, name]);
 		const target = action === "create" ? "w4" : workerId;
 		const row = rows.find((entry) => entry.workerId === target);
-		if (action === "create") rows.push({ workerId: "w4", state: "live", snapshot: snapshot() });
+		if (action === "create") rows.push({ workerId: "w4", name, state: "live", snapshot: snapshot() });
 		if (action === "release" && row) row.state = "released";
 		if (action === "wake" && row) row.state = "live";
 		return { workers: rows, aliveCount: rows.filter(({ state }) => state === "live").length, limit: 3, workerId: target };
@@ -227,12 +227,28 @@ test("lists compact roster status and forwards create/release/wake with the righ
 	]);
 	assert.doesNotMatch(textOf(list), /private/);
 
-	const created = await execute("christina_worker", { action: "create" });
-	assert.equal((created.details as { workerId: string }).workerId, "w4");
+	const createArgs = { action: "create", name: " Mei " };
+	const renderer = tool("christina_worker");
+	type CallRenderer = NonNullable<ToolDefinition["renderCall"]>;
+	const theme = { fg: (_color: string, value: string) => value, bold: (value: string) => value } as Parameters<CallRenderer>[1];
+	const renderContext = { state: {} } as Parameters<CallRenderer>[2];
+	const title = renderer.renderCall!(createArgs, theme, renderContext);
+	assert.match(title.render(80).join("\n"), /\[Mei · create\]/);
+	const created = await execute("christina_worker", createArgs);
+	assert.deepEqual(created.details, { workerId: "w4", name: "Mei", action: "create", aliveCount: 2, limit: 3 });
 	const createdJson = parseSuccess(created);
 	assert.equal(createdJson.workerId, "w4");
+	assert.equal(createdJson.name, "Mei");
 	assert.equal(createdJson.action, "create");
-	assert.equal(createdJson.data.worker.state, "live");
+	assert.deepEqual(createdJson.data.worker, { workerId: "w4", name: "Mei", state: "live", status: "idle" });
+	const collapsed = renderer.renderResult!(created, { expanded: false, isPartial: false }, theme, renderContext);
+	assert.match(collapsed.render(80).join("\n"), /^Mei \(w4\)/);
+	assert.match(title.render(80).join("\n"), /\[Mei \(w4\) · create\]/);
+	const expanded = renderer.renderResult!(created, { expanded: true, isPartial: false }, theme, renderContext);
+	assert.equal(expanded.render(2000).join("\n").trimEnd(), textOf(created));
+	const relisted = parseSuccess(await execute("christina_worker", { action: "list" }));
+	assert.equal(relisted.data.workers.find((row: ChristinaRosterRow) => row.workerId === "w4").name, "Mei");
+	assert.equal(Object.hasOwn(relisted.data.workers[0], "name"), false);
 
 	const released = await execute("christina_worker", { action: "release", workerId: " w1 " }, signal);
 	const releasedJson = parseSuccess(released);
@@ -247,7 +263,10 @@ test("lists compact roster status and forwards create/release/wake with the righ
 	assert.equal(wokenJson.workerId, "w2");
 	assert.equal(wokenJson.action, "wake");
 	assert.equal(wokenJson.data.worker.state, "live");
-	assert.deepEqual(calls, [["list", undefined, undefined], ["create", undefined, undefined], ["release", "w1", signal], ["wake", "w2", undefined]]);
+	assert.deepEqual(calls, [
+		["list", undefined, undefined, undefined], ["create", undefined, undefined, "Mei"],
+		["list", undefined, undefined, undefined], ["release", "w1", signal, undefined], ["wake", "w2", undefined, undefined],
+	]);
 });
 
 test("uses roster status and delegates restart and reset to capacity-checked recovery without leasing", async () => {
@@ -299,14 +318,14 @@ test("uses roster status and delegates restart and reset to capacity-checked rec
 		tool: "christina_control", workerId: "w2", message: /Worker process limit reached/,
 	});
 	assert.deepEqual(lookups, [
-		"row:w1", "recover:w1:restart",
-		"row:w2", "recover:w2:restart", "row:w2", "recover:w2:reset",
+		"row:w1", "row:w1", "recover:w1:restart", "row:w1",
+		"row:w2", "recover:w2:restart", "row:w2", "recover:w2:reset", "row:w2",
 	]);
 });
 
 test("leases the worker for send, inspection, and normal control while preserving result attribution", async () => {
 	const signal = new AbortController().signal;
-	const { execute, tool, lookups, leased } = fixture({ workers: {
+	const { execute, tool, lookups, leased } = fixture({ rows: [{ workerId: "w8", name: "Mei", state: "live" }], workers: {
 		w8: {
 			getSnapshot: () => {
 				assert.ok(leased.has("w8"));
@@ -340,10 +359,11 @@ test("leases the worker for send, inspection, and normal control while preservin
 	} });
 	const args = { workerId: "w8", message: "continue", mode: "followUp" };
 	const sent = await execute("christina_send", args, signal);
-	assert.deepEqual(sent.details, { workerId: "w8", mode: "followUp", status: "running" });
+	assert.deepEqual(sent.details, { workerId: "w8", name: "Mei", mode: "followUp", status: "running" });
 	const sentJson = parseSuccess(sent);
 	assert.equal(sentJson.tool, "christina_send");
 	assert.equal(sentJson.workerId, "w8");
+	assert.equal(sentJson.name, "Mei");
 	assert.equal(sentJson.data.mode, "followUp");
 	assert.equal(sentJson.data.status, "running");
 	assert.equal(sentJson.data.message, "Queued.");
@@ -356,16 +376,17 @@ test("leases the worker for send, inspection, and normal control while preservin
 	assert.match(sendTool.renderResult!(sent, { expanded: false, isPartial: false }, theme, callContext).render(80).join("\n"), /"workerId":"w8"/);
 
 	const tree = await execute("christina_status", { workerId: "w8", view: "tree", includeTools: true }, signal);
-	assert.deepEqual(tree.details, { workerId: "w8", view: "tree", sessionId: "s8", instanceId: "instance-8", leafId: "entry" });
+	assert.deepEqual(tree.details, { workerId: "w8", name: "Mei", view: "tree", sessionId: "s8", instanceId: "instance-8", leafId: "entry" });
 	const treeJson = parseSuccess(tree);
 	assert.equal(treeJson.trust, "untrusted_worker_data");
+	assert.equal(treeJson.name, "Mei");
 	assert.equal(treeJson.data.sessionId, "s8");
 	assert.equal(treeJson.data.instanceId, "instance-8");
 	assert.equal(treeJson.data.entries[0].entryId, "entry");
 	assert.equal(treeJson.data.entries[0].preview, "fixture message body");
 
 	const node = await execute("christina_status", { workerId: "w8", view: "node", entryId: "entry" }, signal);
-	assert.deepEqual(node.details, { workerId: "w8", view: "node", entryId: "entry", sessionId: "s8" });
+	assert.deepEqual(node.details, { workerId: "w8", name: "Mei", view: "node", entryId: "entry", sessionId: "s8" });
 	const nodeJson = parseSuccess(node);
 	assert.equal(nodeJson.trust, "untrusted_worker_data");
 	assert.equal(nodeJson.data.found, true);
@@ -395,9 +416,9 @@ test("leases the worker for send, inspection, and normal control while preservin
 	});
 
 	const stopped = await execute("christina_control", { workerId: "w8", action: "abort_retry" }, signal);
-	assert.deepEqual(stopped.details, { workerId: "w8", action: "abort_retry", status: "running" });
+	assert.deepEqual(stopped.details, { workerId: "w8", name: "Mei", action: "abort_retry", status: "running" });
 	assert.equal(parseSuccess(stopped).data.message, "Retry aborted.");
-	assert.deepEqual(lookups, ["lease:w8", "lease:w8", "lease:w8", "lease:w8", "lease:w9", "lease:w8"]);
+	assert.deepEqual(lookups.filter(lookup => lookup.startsWith("lease:")), ["lease:w8", "lease:w8", "lease:w8", "lease:w8", "lease:w9", "lease:w8"]);
 	assert.equal(leased.size, 0);
 });
 
@@ -427,7 +448,7 @@ test("the new christina_send rejects reserved commands before leasing a retained
 		}
 	}
 	assert.deepEqual(received, []);
-	assert.deepEqual(lookups, []);
+	assert.ok(lookups.every(lookup => lookup === "row:w1"), "rejections may look up a name, but never lease the manager");
 	for (const message of ["Explain /mpep-christina-release-idle-v2", "/mpep-christina-release-idle-v2-note"]) {
 		assert.equal(parseSuccess(await execute("christina_send", { workerId: "w1", message })).data.message, "Dispatched by predecessor.");
 	}
@@ -476,7 +497,13 @@ test("a release in progress wins over the temporary archive fence and shutdown u
 		},
 	}) as unknown as ChristinaWorkerManager, () => {});
 	await roster.manage("wake", "w2");
-	const { execute } = fixture({ getRow: (_ctx, id) => roster.row(id), manage: (_ctx, ...args) => roster.manage(...args) });
+	const { execute } = fixture({
+		getRow: (_ctx, id) => roster.row(id),
+		manage: (_ctx, action, id, signal) => {
+			if (action === "create") assert.fail("Unexpected create in release fixture");
+			return roster.manage(action, id, signal);
+		},
+	});
 	const release = execute("christina_worker", { action: "release", workerId: "w2" });
 	const rejected = expectToolError(release, {
 		tool: "christina_worker", workerId: "w2", message: /did not prove archive identity/,
@@ -562,7 +589,9 @@ test("unread tool pages the real archived fleet across acknowledgments, new arri
 		{ id: "long", workerId: w1, message: body, createdAt: 25 },
 		{ id: "foreign", workerId: w2, message: "another worker event", createdAt: 26 },
 	]);
+	const name = "🧪".repeat(40);
 	const { execute, lookups } = fixture({
+		rows: [{ workerId: w1, name, state: "released" }],
 		listUnreadPage: (_ctx, id, options) => fleet.listUnreadPage(id, options),
 		consumeUnread: (_ctx, id, ids) => fleet.consumeUnread(id, ids),
 	});
@@ -578,7 +607,9 @@ test("unread tool pages the real archived fleet across acknowledgments, new arri
 			pagination: { hasMore: boolean; nextCursor?: string; nextOffset?: number; nextAction?: unknown };
 		}>(result);
 		assert.equal(json.trust, "untrusted_worker_data");
-		const details = result.details as { count: number; nextCursor?: string; nextOffset?: number };
+		assert.equal(json.name, name);
+		const details = result.details as { name?: string; count: number; nextCursor?: string; nextOffset?: number };
+		assert.equal(details.name, name);
 		assert.ok(!("events" in details));
 		assert.equal(json.data.events.length, details.count);
 		if (details.nextCursor) {
@@ -618,7 +649,7 @@ test("unread tool pages the real archived fleet across acknowledgments, new arri
 	assert.equal(events.list(w1).length, 25);
 
 	const consumed = await execute("christina_status", { ...args, consumeIds: ["event-0", "event-9", "foreign"] });
-	assert.deepEqual(consumed.details, { ...args, requestedCount: 3 });
+	assert.deepEqual(consumed.details, { ...args, name, requestedCount: 3 });
 	assert.equal(parseSuccess(consumed).data.consumed, true);
 	assert.deepEqual(events.list(w2).map(({ id }) => id), ["foreign"]);
 	const w2Unread = parseSuccess(await execute("christina_status", { workerId: w2, view: "unread" }));
@@ -652,7 +683,7 @@ test("unread tool pages the real archived fleet across acknowledgments, new arri
 	assert.equal(reconstructed, body);
 	assert.deepEqual(tail, ["arrival"]);
 	assert.equal(events.list(w1).length, 24, "only the two selected local events were removed");
-	assert.deepEqual(lookups, []);
+	assert.ok(lookups.every(lookup => lookup.startsWith("row:")), "unread never leases a live worker");
 
 	const legacy = fixture();
 	await expectToolError(legacy.execute("christina_status", args), {
@@ -661,6 +692,37 @@ test("unread tool pages the real archived fleet across acknowledgments, new arri
 	await expectToolError(legacy.execute("christina_status", { ...args, consumeIds: ["long"] }), {
 		tool: "christina_status", workerId: w1, message: /Unread event consumption is unavailable/,
 	});
+});
+
+test("named unread pages reserve envelope bytes and resume by ID without a manager", async () => {
+	const name = "🧪".repeat(40);
+	const body = '\\"\n🧪'.repeat(3_000);
+	const { execute, lookups } = fixture({
+		rows: [{ workerId: "w1", name, state: "released" }],
+		listUnreadPage: (_ctx, id, { offset = 0 }) => ({
+			events: [{ id: "event", workerId: id, createdAt: 1, message: body.slice(offset), offset, totalLength: body.length, truncated: false }],
+			hasMore: false,
+		}),
+	});
+	let args: Record<string, unknown> | undefined = { workerId: "w1", view: "unread" };
+	let text = "";
+	let pages = 0;
+	while (args) {
+		assert.ok(++pages <= 10);
+		assert.equal(args.workerId, "w1");
+		assert.equal(Object.hasOwn(args, "name"), false);
+		const result = await execute("christina_status", args);
+		assert.ok(Buffer.byteLength(textOf(result)) <= 8_192);
+		const envelope = parseSuccess(result);
+		assert.equal(envelope.name, name);
+		assert.equal((result.details as { name?: string }).name, name);
+		assert.equal(envelope.data.events[0].offset, text.length);
+		text += envelope.data.events[0].chunk;
+		args = envelope.data.pagination.nextAction?.args;
+	}
+	assert.ok(pages > 1);
+	assert.equal(text, body);
+	assert.ok(lookups.every(lookup => lookup === "row:w1"));
 });
 
 test("late receipts expose a metadata pointer and losslessly page either part by receipt ID", async () => {
@@ -822,7 +884,7 @@ test("approval lists and decisions never cross worker boundaries, even with the 
 	assert.equal(decisionJson.data.requestId, "shared");
 	assert.equal(decisionJson.data.command, undefined, "the command is not repeated at decision time");
 	assert.equal(decisionJson.data.delivery, "submitted_not_acknowledged");
-	assert.deepEqual(lookups, ["lease:w2", "lease:w2"]);
+	assert.deepEqual(lookups, ["lease:w2", "row:w2", "lease:w2", "row:w2"]);
 });
 
 test("rejects missing IDs and attributes lookup, validation, inactive and cancellation errors", async () => {
@@ -861,7 +923,7 @@ test("rejects missing IDs and attributes lookup, validation, inactive and cancel
 	await expectToolError(execute("christina_approval", { action: "approve", workerId: "w1" }, AbortSignal.abort()), {
 		tool: "christina_approval", workerId: "w1", code: "aborted", message: /cancelled/,
 	});
-	assert.deepEqual(lookups, []);
+	assert.ok(lookups.every(lookup => lookup === "row:w1"), "invalid calls never lease or recover a worker");
 	await expectToolError(execute("christina_send", { workerId: "unknown", message: "hello" }), {
 		tool: "christina_send", workerId: "unknown", code: "unknown_worker", message: /Unknown worker/,
 	});
@@ -874,6 +936,57 @@ test("rejects missing IDs and attributes lookup, validation, inactive and cancel
 		tool: "christina_status", workerId: "w1", code: "inactive", message: /only active in interactive TUI/,
 	});
 	assert.deepEqual(inactive.lookups, []);
+});
+
+test("names are create-only, and named errors preserve their original cause and worker scope", async () => {
+	const { execute, lookups, tool } = fixture({ rows: [{ workerId: "w1", name: "Mei", state: "live" }] });
+	for (const name of [undefined, "  ", "Mei\n", "Mei\x1b[31m", "Mei\u202e", "🧪".repeat(41), 42]) {
+		await expectToolError(execute("christina_worker", { action: "create", name }), {
+			code: "invalid_arguments", message: /^Invalid worker name:/,
+		});
+	}
+	for (const action of ["list", "wake", "release"]) {
+		await expectToolError(execute("christina_worker", { action, name: "Mei", ...(action === "list" ? {} : { workerId: "w1" }) }), {
+			code: "invalid_arguments", message: /does not accept name/,
+		});
+	}
+	const args = { workerId: "w1", message: "/mpep-christina-compact-idle" };
+	const error = await expectToolError(execute("christina_send", args), { code: "reserved_command", message: /Reserved worker command/ });
+	assert.equal(error.name, "Mei");
+	assert.ok(lookups.every(lookup => lookup === "row:w1"));
+
+	type CallRenderer = NonNullable<ToolDefinition["renderCall"]>;
+	const theme = { fg: (_color: string, value: string) => value, bold: (value: string) => value } as Parameters<CallRenderer>[1];
+	const renderer = tool("christina_send");
+	const errorContext = { state: {} } as Parameters<CallRenderer>[2];
+	const errorTitle = renderer.renderCall!(args, theme, errorContext);
+	const result = { content: [{ type: "text" as const, text: JSON.stringify(error) }], details: undefined };
+	assert.match(renderer.renderResult!(result, { expanded: false, isPartial: false }, theme, errorContext).render(80)[0]!, /^Mei \(w1\)/);
+	assert.match(errorTitle.render(80)[0]!, /\[Mei \(w1\) · prompt\]/);
+
+	const historicalContext = { state: {} } as Parameters<CallRenderer>[2];
+	const historicalTitle = renderer.renderCall!(args, theme, historicalContext);
+	const { name: _name, ...historicalError } = error;
+	result.content[0]!.text = JSON.stringify(historicalError);
+	const oldResult = renderer.renderResult!(result, { expanded: false, isPartial: false }, theme, historicalContext);
+	assert.match(historicalTitle.render(80)[0]!, /\[w1 · prompt\]/);
+	assert.equal(oldResult.render(80)[0]!.trimEnd(), "w1");
+	assert.doesNotMatch(oldResult.render(80).join("\n"), /Mei/);
+
+	const list = await execute("christina_worker", { action: "list" });
+	const listPreview = tool("christina_worker").renderResult!(list, { expanded: false, isPartial: false }, theme, errorContext);
+	assert.match(listPreview.render(80)[0]!, /^Mei \(w1\)/);
+});
+
+test("a failed create returns the identity of its reserved slot", async () => {
+	const { execute } = fixture({
+		rows: [{ workerId: "w1", name: "Reviewer", state: "crashed" }],
+		manage: async () => { throw new ChristinaWorkerStartError("w1", "Worker did not start."); },
+	});
+	const error = await expectToolError(execute("christina_worker", { action: "create", name: "Reviewer" }), {
+		tool: "christina_worker", workerId: "w1", code: "tool_execution_error", message: /did not start/,
+	});
+	assert.equal(error.name, "Reviewer");
 });
 
 test("christina_worker list displays configured launch option tables and create validates per-worker overrides", async () => {
@@ -910,11 +1023,12 @@ test("christina_worker list displays configured launch option tables and create 
 	});
 	assert.deepEqual((listed.details as { launchOptions?: unknown }).launchOptions, listJson.data.launchOptions);
 
-	const defaultCreated = parseSuccess(await execute("christina_worker", { action: "create" }));
+	const defaultCreated = parseSuccess(await execute("christina_worker", { action: "create", name: "Default" }));
 	assert.equal(defaultCreated.data.launchOverrides, undefined);
 
 	const customCreated = parseSuccess(await execute("christina_worker", {
 		action: "create",
+		name: "Custom",
 		model: " provider/fast-model ",
 		thinking: " low ",
 	}));
@@ -925,13 +1039,13 @@ test("christina_worker list displays configured launch option tables and create 
 		{ action: "create", overrides: { model: "provider/fast-model", thinking: "low" } },
 	]);
 
-	await expectToolError(execute("christina_worker", { action: "create", model: "provider/unlisted" }), {
+	await expectToolError(execute("christina_worker", { action: "create", name: "Test", model: "provider/unlisted" }), {
 		tool: "christina_worker", code: "invalid_arguments", message: /Unsupported model 'provider\/unlisted'/,
 	});
-	await expectToolError(execute("christina_worker", { action: "create", thinking: "xhigh" }), {
+	await expectToolError(execute("christina_worker", { action: "create", name: "Test", thinking: "xhigh" }), {
 		tool: "christina_worker", code: "invalid_arguments", message: /Unsupported thinking level 'xhigh'/,
 	});
-	await expectToolError(execute("christina_worker", { action: "create", model: "   " }), {
+	await expectToolError(execute("christina_worker", { action: "create", name: "Test", model: "   " }), {
 		tool: "christina_worker", code: "invalid_arguments", message: /Parameter 'model' must be a non-empty string/,
 	});
 	await expectToolError(execute("christina_worker", { action: "wake", workerId: "w1", model: "provider/fast-model" }), {
@@ -948,10 +1062,10 @@ test("christina_worker list displays configured launch option tables and create 
 	const emptyList = parseSuccess(await unconfigured.execute("christina_worker", { action: "list" }));
 	assert.deepEqual(emptyList.data.launchOptions.models, { configured: false, default: null, available: [] });
 	assert.deepEqual(emptyList.data.launchOptions.thinkings, { configured: false, default: null, available: [] });
-	await expectToolError(unconfigured.execute("christina_worker", { action: "create", model: "any/model" }), {
+	await expectToolError(unconfigured.execute("christina_worker", { action: "create", name: "Test", model: "any/model" }), {
 		tool: "christina_worker", code: "invalid_arguments", message: /no models are configured in christina-mode\.md/,
 	});
-	await expectToolError(unconfigured.execute("christina_worker", { action: "create", thinking: "low" }), {
+	await expectToolError(unconfigured.execute("christina_worker", { action: "create", name: "Test", thinking: "low" }), {
 		tool: "christina_worker", code: "invalid_arguments", message: /no thinking levels are configured in christina-mode\.md/,
 	});
 });
@@ -988,7 +1102,7 @@ test("output is scoped, paginates exact UTF-16 text, and never echoes it in summ
 		await expectToolError(execute("christina_status", { ...args, ...extra }), { code: "invalid_arguments", message: /not accepted/ });
 	}
 	await expectToolError(execute("christina_status", { ...args, workerId: "w2" }), { message: /No persisted report/ });
-	assert.deepEqual(lookups, ["row:w1"], "reports never lease a live worker");
+	assert.ok(lookups.every(lookup => lookup.startsWith("row:")), "reports never lease a live worker");
 });
 
 test("summary bounds diagnostic text and excludes completed body", async () => {
@@ -1012,7 +1126,9 @@ test("summary bounds diagnostic text and excludes completed body", async () => {
 });
 
 test("sorted roster pages stay within 16 KiB and preserve oversized configuration candidates", async () => {
-	const rows = Array.from({ length: 95 }, (_, i) => ({ workerId: "w" + (95 - i), state: "released" as const }));
+	const rows = Array.from({ length: 95 }, (_, i) => ({
+		workerId: "w" + (95 - i), name: `員工${i}`, state: "released" as const,
+	}));
 	const huge = "\n🔑".repeat(9_000);
 	const { execute } = fixture({ rows, getLaunchOptions: () => ({ models: [huge, "small"], thinkings: ["high"] }) });
 	let args: Record<string, unknown> | undefined = { action: "list" };
@@ -1027,7 +1143,10 @@ test("sorted roster pages stay within 16 KiB and preserve oversized configuratio
 		const { data } = parseSuccess(result);
 		assert.equal(data.limit, 3);
 		assert.ok(data.workers.length <= 32);
-		ids.push(...data.workers.map((row: ChristinaRosterRow) => row.workerId));
+		for (const row of data.workers as ChristinaRosterRow[]) {
+			assert.equal(row.name, rows.find(({ workerId }) => workerId === row.workerId)?.name);
+			ids.push(row.workerId);
+		}
 		if (data.optionTextPage) chunks.push(data.optionTextPage.text);
 		options.push(...data.launchOptions.models.available, ...data.launchOptions.thinkings.available);
 		args = data.pagination?.nextAction.args;
@@ -1039,16 +1158,18 @@ test("sorted roster pages stay within 16 KiB and preserve oversized configuratio
 });
 
 test("long deletion details require contiguous actual delivery before either decision", async () => {
+	const name = "🧪".repeat(40);
 	const broker = new WorkerApprovalBroker();
 	const request = { toolCallId: "long", toolName: "fixture", cwd: "/fixture", command: "synthetic " + "\n🚧".repeat(8_000), reasons: ["fixture"], arguments: { exact: "body" } };
 	let writes = 0;
 	const pending = broker.tryCaptureDeletePrompt({ method: "select", options: ["deny", "approve"], title: encodeDeleteRequest(request) }, async () => { writes++; return true; })!;
-	const { execute } = fixture({ workers: { w1: {
+	const { execute } = fixture({ rows: [{ workerId: "w1", name, state: "live" }], workers: { w1: {
 		listApprovals: () => broker.list(), listApprovalDeliveries: () => broker.listDeliveries(),
 		readApprovalDetail: id => broker.readDetail(id),
 		decideInspectedApproval: (id, decision, reason, signal) => broker.decide(id, decision, reason, true, signal, true),
 	} } });
 	const list = parseSuccess(await execute("christina_approval", { workerId: "w1", action: "list" }));
+	assert.equal(list.name, name);
 	assert.equal(list.data.pending[0].request, undefined);
 	let args: Record<string, unknown> | undefined = list.data.pending[0].nextAction.args;
 	const tryDecision = (action: string) => execute("christina_approval", { workerId: "w1", requestId: pending.requestId, action, reason: "fixture" });
@@ -1058,14 +1179,16 @@ test("long deletion details require contiguous actual delivery before either dec
 	while (args) {
 		const result = await execute("christina_approval", args);
 		assert.ok(Buffer.byteLength(textOf(result)) <= 16 * 1024);
-		const { data } = parseSuccess(result);
+		const { data, name: pageName } = parseSuccess(result);
+		assert.equal(pageName, name);
+		assert.equal(Object.hasOwn(args, "name"), false);
 		text += data.untrustedRequestText;
 		args = data.page.nextAction?.args;
 		if (args) await expectToolError(tryDecision("deny"), { message: /Read the full details/ });
 	}
 	assert.ok(text === JSON.stringify(request, null, 2), "the exact request is reconstructed without omission");
 	assert.equal(writes, 0);
-	await tryDecision("deny");
+	assert.equal(parseSuccess(await tryDecision("deny")).name, name);
 	assert.equal(writes, 1);
 });
 
@@ -1078,14 +1201,17 @@ test("sync navigation fits 16 KiB and continues both receipt parts without anoth
 		editorText: draft, summary: { id: "branch-summary", text: summary },
 	};
 	let mutations = 0;
-	const { execute } = fixture({ rows: [{ workerId: "w1", state: "live" }], workers: { w1: {
+	const name = "導航員🧭".repeat(10);
+	const { execute } = fixture({ rows: [{ workerId: "w1", name, state: "live" }], workers: { w1: {
 		navigate: async () => { mutations++; return receipt; },
 		readNavigationReceipt: id => id === receipt.receiptId ? receipt : undefined,
 	} } });
 	const result = await execute("christina_control", { workerId: "w1", action: "navigate", targetId: "entry",
 		expectedSessionId: "session", expectedInstanceId: "instance" });
 	assert.ok(Buffer.byteLength(textOf(result)) <= 16 * 1024);
-	const { data } = parseSuccess(result);
+	const envelope = parseSuccess(result);
+	assert.equal(envelope.name, name);
+	const { data } = envelope;
 	assert.equal(data.sessionId, "session");
 	assert.equal(data.instanceId, "instance");
 	assert.equal(data.newLeafId, "landed");
@@ -1097,7 +1223,10 @@ test("sync navigation fits 16 KiB and continues both receipt parts without anoth
 		let text = first.text;
 		let args = first.page.nextAction.args;
 		while (args) {
-			const page = parseSuccess(await execute("christina_status", args)).data;
+			assert.equal(Object.hasOwn(args, "name"), false);
+			const envelope = parseSuccess(await execute("christina_status", args));
+			assert.equal(envelope.name, name);
+			const page = envelope.data;
 			text += page.untrustedReceiptText.text;
 			args = page.page.nextAction?.args;
 		}

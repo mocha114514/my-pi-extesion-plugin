@@ -195,12 +195,14 @@ const WORKER_EVENT_TYPES: ReadonlySet<string> = new Set<ChristinaWorkerEventType
 /** Worker wakeup event bound to a specific roster worker ID. */
 export type ChristinaWorkerNoticeEvent = ChristinaWorkerEventPayload & {
 	workerId: string;
+	name?: string;
 };
 
 /** Session-level readiness notice emitted when christina-mode activates or recovers. */
 export interface ChristinaRosterReadyEvent {
 	eventType: "roster_ready";
 	liveWorkers: string[];
+	liveWorkerDetails?: Array<{ workerId: string; name?: string }>;
 	failedWorkers?: Array<{ workerId: string; error: string }>;
 	summary: string;
 	nextActions: ChristinaToolHint[];
@@ -230,6 +232,7 @@ export interface ChristinaToolSuccessEnvelope<TData = Record<string, unknown>> {
 	action?: string;
 	view?: string;
 	workerId?: string;
+	name?: string;
 	trust: "plugin_data" | "untrusted_worker_data";
 	note?: string;
 	data: TData;
@@ -251,6 +254,7 @@ export interface ChristinaToolErrorEnvelope {
 	ok: false;
 	tool: ChristinaToolName;
 	workerId?: string;
+	name?: string;
 	trust: "plugin_notice";
 	error: {
 		code: ChristinaToolErrorCode;
@@ -297,8 +301,11 @@ export function jsonEscapedContentBytes(text: string): number {
 export function attachWorkerId(
 	workerId: string,
 	payload: ChristinaWorkerEventPayload,
+	name?: string,
 ): ChristinaWorkerNoticeEvent {
-	return { ...payload, workerId };
+	// Only the roster is authoritative for employee identity.
+	const { name: _untrustedName, ...event } = payload as ChristinaWorkerEventPayload & { name?: unknown };
+	return { ...event, workerId, ...(name === undefined ? {} : { name }) };
 }
 
 export function isChristinaWorkerEventPayload(value: unknown): value is ChristinaWorkerEventPayload {
@@ -329,6 +336,7 @@ export function isChristinaNoticeEvent(value: unknown): value is ChristinaNotice
 export function buildRosterReadyEvent(
 	liveWorkers: readonly string[],
 	failedWorkers?: ReadonlyArray<{ workerId: string; error: string }>,
+	liveWorkerDetails?: ReadonlyArray<{ workerId: string; name?: string }>,
 ): ChristinaRosterReadyEvent {
 	const liveDesc = liveWorkers.length > 0 ? liveWorkers.join(", ") : "none";
 	const failedDesc = failedWorkers && failedWorkers.length > 0
@@ -337,6 +345,11 @@ export function buildRosterReadyEvent(
 	return {
 		eventType: "roster_ready",
 		liveWorkers: [...liveWorkers],
+		...(liveWorkerDetails === undefined ? {} : {
+			liveWorkerDetails: liveWorkerDetails.map(({ workerId, name }) => ({
+				workerId, ...(name === undefined ? {} : { name }),
+			})),
+		}),
 		...(failedWorkers && failedWorkers.length > 0
 			? { failedWorkers: failedWorkers.map((item) => ({ workerId: item.workerId, error: item.error })) }
 			: {}),
@@ -372,6 +385,7 @@ export function buildToolSuccessEnvelope<TData>(options: {
 	action?: string;
 	view?: string;
 	workerId?: string;
+	name?: string;
 	trust: "plugin_data" | "untrusted_worker_data";
 	note?: string;
 	data: TData;
@@ -385,6 +399,7 @@ export function buildToolSuccessEnvelope<TData>(options: {
 		...(options.action !== undefined ? { action: options.action } : {}),
 		...(options.view !== undefined ? { view: options.view } : {}),
 		...(options.workerId !== undefined ? { workerId: options.workerId } : {}),
+		...(options.name !== undefined ? { name: options.name } : {}),
 		trust: options.trust,
 		...(options.note !== undefined ? { note: options.note } : {}),
 		data: options.data,
@@ -396,6 +411,7 @@ export function formatToolSuccessJson<TData>(options: {
 	action?: string;
 	view?: string;
 	workerId?: string;
+	name?: string;
 	trust: "plugin_data" | "untrusted_worker_data";
 	note?: string;
 	data: TData;
@@ -406,6 +422,7 @@ export function formatToolSuccessJson<TData>(options: {
 export function buildToolErrorEnvelope(options: {
 	tool: ChristinaToolName;
 	workerId?: string;
+	name?: string;
 	code: ChristinaToolErrorCode;
 	message: string;
 }): ChristinaToolErrorEnvelope {
@@ -416,6 +433,7 @@ export function buildToolErrorEnvelope(options: {
 		ok: false,
 		tool: options.tool,
 		...(options.workerId !== undefined ? { workerId: options.workerId } : {}),
+		...(options.name !== undefined ? { name: options.name } : {}),
 		trust: "plugin_notice",
 		error: {
 			code: options.code,
@@ -427,6 +445,7 @@ export function buildToolErrorEnvelope(options: {
 export function formatToolErrorJson(options: {
 	tool: ChristinaToolName;
 	workerId?: string;
+	name?: string;
 	code: ChristinaToolErrorCode;
 	message: string;
 }): string {

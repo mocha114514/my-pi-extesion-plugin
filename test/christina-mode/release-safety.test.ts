@@ -543,8 +543,8 @@ test("release drops the lease of a confirmed-dead crashed worker without respawn
 test("uncertain shutdown blocks its own release and consumes capacity without blocking a peer's release", async t => {
 	const f = fixture(t);
 	const roster = new ChristinaRoster(f.store, f.make, () => {});
-	await roster.manage("create");
-	await roster.manage("create");
+	await roster.manage("create", undefined, undefined, undefined, "Shutdown recovery worker");
+	await roster.manage("create", undefined, undefined, undefined, "Independent release peer");
 	const worker = roster.getWorker("w1");
 	f.mark(worker, "uncertain");
 	await assert.rejects(roster.manage("release", "w1"), /writer ownership was not released.*christina_control/);
@@ -566,7 +566,13 @@ test("uncertain shutdown blocks its own release and consumes capacity without bl
 		getRow: (_ctx, id) => roster.row(id),
 		useWorker: (_ctx, id, op) => roster.useWorker(id, op),
 		recover: (_ctx, id, action, signal) => roster.recover(id, action, signal),
-		manage: (_ctx, action, id) => roster.manage(action, id),
+		manage: (_ctx, action, id, signal, launchOverrides, name) => {
+			if (action === "create") {
+				assert.ok(name !== undefined);
+				return roster.manage(action, undefined, signal, launchOverrides, name);
+			}
+			return roster.manage(action, id, signal);
+		},
 	});
 	const list = await tools.get("christina_worker")!.execute("call", { action: "list" }, undefined, undefined, {});
 	const listJson = JSON.parse(list.content[0]!.text) as {
@@ -578,8 +584,13 @@ test("uncertain shutdown blocks its own release and consumes capacity without bl
 	assert.deepEqual(listJson.data.workers[0]?.nextAction, {
 		tool: "christina_control", args: { action: "restart", workerId: "w1" },
 	});
-	for (let i = 0; i < 5; i++) await roster.manage("create");
-	await assert.rejects(roster.manage("create"), /process limit \(6\)/);
+	for (let i = 0; i < 5; i++) {
+		await roster.manage("create", undefined, undefined, undefined, `Capacity worker ${i + 1}`);
+	}
+	await assert.rejects(
+		roster.manage("create", undefined, undefined, undefined, "Overflow worker"),
+		/process limit \(6\)/,
+	);
 
 	f.mark(worker, "crash-now");
 	await eventually(() => !worker.hasLiveProcess() && f.notices.some(event =>
@@ -621,7 +632,13 @@ test("an idle or cold-start worker with an archive fence reports manual recovery
 		getRow: (_ctx, id) => roster.row(id),
 		useWorker: (_ctx, id, op) => roster.useWorker(id, op),
 		recover: (_ctx, id, action, signal) => roster.recover(id, action, signal),
-		manage: (_ctx, action, id) => roster.manage(action, id),
+		manage: (_ctx, action, id, signal, launchOverrides, name) => {
+			if (action === "create") {
+				assert.ok(name !== undefined);
+				return roster.manage(action, undefined, signal, launchOverrides, name);
+			}
+			return roster.manage(action, id, signal);
+		},
 	});
 	for (const workerId of [idleId, coldId]) {
 		const summary = await tools.get("christina_status")!.execute("call", { workerId, view: "summary" }, undefined, undefined, {});

@@ -50,6 +50,7 @@ import {
 import { TREE_INSTANCE_PROTOCOL } from "./roster.ts";
 import { registerChristinaTools, type ChristinaToolsHost } from "./tools.ts";
 import { createChristinaBorderBadge, type ChristinaBorderBadgeHandle } from "./widget.ts";
+import { normalizeWorkerName } from "./worker-name.ts";
 import { sampleForegroundLaunch, verifyForegroundApiKey } from "./worker/launch-settings.ts";
 import {
 	isSamePath,
@@ -100,7 +101,7 @@ function mapParkedNotices(current: FleetSession, parked: ParkedFleet): Christina
 		if (!isChristinaWorkerNoticeEvent(notice)) continue;
 		const target = find(notice.workerId);
 		if (!target) return undefined;
-		notices.push(target === notice.workerId ? notice : { ...notice, workerId: target });
+		notices.push(current.remapWorkerNotice(notice, target));
 	}
 	return notices;
 }
@@ -450,8 +451,13 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		useWorker: (ctx, id, operation, proof) => sessionFleet(ctx).roster.useWorker(id, operation, proof),
 		recover: (ctx, id, action, signal) => sessionFleet(ctx).roster.recover(id, action, signal),
 		getRow: (ctx, id) => sessionFleet(ctx).roster.row(id),
-		manage: (ctx, action, id, signal, launchOverrides) =>
-			sessionFleet(ctx).roster.manage(action, id, signal, launchOverrides),
+		getWorkerName: (ctx, id) => sessionFleet(ctx).roster.nameOf(id),
+		manage: (ctx, action, id, signal, launchOverrides, name) => {
+			const { roster } = sessionFleet(ctx);
+			return action === "create"
+				? roster.manage(action, undefined, signal, launchOverrides, normalizeWorkerName(name))
+				: roster.manage(action, id, signal);
+		},
 		getLaunchOptions: () => ({
 			models: currentConfig?.models ?? [],
 			thinkings: currentConfig?.thinkings ?? [],
@@ -667,8 +673,14 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 				// Pi may have changed the tool loadout while the old store was stopping.
 				requireChristinaTools();
 			}
-			current = retained ? adoptRetainedFleet(retained) : FleetSession.open(storageKey, ephemeral, LAUNCH_CWD,
-				{ cwd: ctx.cwd, mainSessionFile: sessionFile, legacyWindowsKey }, binding);
+			current = retained ? adoptRetainedFleet(retained) : FleetSession.open(storageKey, ephemeral, LAUNCH_CWD, {
+				cwd: ctx.cwd,
+				mainSessionFile: sessionFile,
+				legacyWindowsKey,
+				onNameConflict: (name, id) => ctx.ui.notify(
+					t("christina.roster.importNameConflict", { name, id }), "warning",
+				),
+			}, binding);
 			fleet = shared.fleet = current;
 			const replay: Array<{ parked: ParkedFleet; notices: ChristinaNoticeEvent[] }> = [];
 			for (const parked of departing) {
@@ -686,7 +698,13 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 			// A retained fleet keeps its original writers. A newly opened fleet
 			// only loads saved slots, including when reopening a parked archive.
 			if (!stillCurrent() || fleet !== current) return false;
-			const resumeNotice = buildRosterReadyEvent(current.roster.liveIds());
+			const { roster } = current;
+			const liveWorkers = roster.liveIds();
+			const named = liveWorkers.flatMap(workerId => {
+				const name = roster.nameOf(workerId);
+				return name === undefined ? [] : [{ workerId, name }];
+			});
+			const resumeNotice = buildRosterReadyEvent(liveWorkers, undefined, named.length ? named : undefined);
 			// Recheck the tool policy before committing the binding.
 			requireChristinaTools();
 			if (activation.persistEntry) tryAppendSessionState(true, true);
@@ -1108,7 +1126,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		promptHookActiveForRun = false;
 	});
 
-	pi.on("tool_result", (event) => {
+	pi.on("tool_result", (event, ctx) => {
 		if (!CHRISTINA_TOOL_NAMES.has(event.toolName) || !event.isError) return;
 		if (
 			event.content.length === 1 &&
@@ -1130,6 +1148,7 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 				text: formatToolErrorJson({
 					tool: event.toolName as ChristinaToolName,
 					workerId,
+					name: workerId && fleet && ownsContext(ctx) ? fleet.roster.nameOf(workerId) : undefined,
 					code: "validation_error",
 					message: rawText || `Tool ${event.toolName} failed.`,
 				}),

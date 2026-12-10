@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { buildLegacyWindowsWorkerSessionKey, buildWorkerSessionKey, legacyWorkerSessionKeys, legacyWorkerDir, mainSessionDir, rosterLockDir, sanitizeId, workerDir, workerOrdinal, workersDir } from "./paths.ts";
 import { fsyncDirectoryBestEffort } from "./storage-fs.ts";
+import { normalizeWorkerName, workerNameMatcher, WORKER_SLOT_FILE } from "./worker-name.ts";
 import { legacyPinCwdFromMetadata } from "./worker/manager-meta.ts";
 import { ChristinaLifecycleLock, WorkerDirectoryLock } from "./worker/locks.ts";
 import type { LeaseGeneration } from "./worker/lease-lifecycle.ts";
@@ -17,6 +18,7 @@ const IMPORT_PAYLOAD = "payload";
 const LEGACY_IMPORT_PIN = "source-pin.json";
 const IMPORT_PIN = "source-pin-v2.json";
 const IMPORT_ROUTE = "source-slot.json";
+const IMPORT_NAME_CONFLICT = "name-conflict.json";
 
 class LegacyWindowsIdentityConflict extends Error {}
 
@@ -92,6 +94,7 @@ interface RosterOptions {
 	cwd: string;
 	mainSessionFile?: string;
 	legacyWindowsKey?: string;
+	onNameConflict?(name: string, workerId: string): void;
 }
 
 interface LegacyEntry {
@@ -145,6 +148,26 @@ function diskIds(dir: string): string[] {
 		if (!entry.isDirectory()) throw new Error(`Invalid christina worker slot: ${path.join(dir, entry.name)}`);
 		return [entry.name];
 	}).sort((a, b) => workerOrdinal(a)! - workerOrdinal(b)!);
+}
+
+function readSlotName(dir: string): string | undefined {
+	const file = path.join(dir, WORKER_SLOT_FILE);
+	const info = fs.lstatSync(file, { throwIfNoEntry: false });
+	if (!info?.isFile() || info.nlink !== 1) return undefined;
+	const text = fs.readFileSync(file, "utf8");
+	try {
+		return normalizeWorkerName(JSON.parse(text)?.name);
+	} catch {
+		return undefined;
+	}
+}
+
+function findNamedSlot(dir: string, name: string): string | undefined {
+	const matches = workerNameMatcher(name);
+	return diskIds(dir).find(id => {
+		const existing = readSlotName(path.join(dir, id));
+		return existing !== undefined && matches(existing);
+	});
 }
 
 function compatibilityLock(key: string, launchCwd: string): WorkerDirectoryLock {
@@ -797,6 +820,14 @@ export class ChristinaRosterStore {
 				pinFormat: "exact-v1",
 			});
 		}
+		const importedName = readSlotName(payload);
+		if (importedName !== undefined && findNamedSlot(this.dir, importedName)) {
+			// Save the diagnostic before stripping the staged label: a retry after
+			// interruption must still explain why it publishes an unnamed slot.
+			writeImportRecord(transaction, IMPORT_NAME_CONFLICT, importedName);
+			fs.rmSync(path.join(payload, WORKER_SLOT_FILE));
+		}
+		const conflictedName = readReceipt(path.join(transaction, IMPORT_NAME_CONFLICT));
 		const committedRoute = route && { ...route, destinationId };
 		if (committedRoute) {
 			// A route is only visible once the payload has moved. Persist the
@@ -806,6 +837,12 @@ export class ChristinaRosterStore {
 		}
 		fs.renameSync(payload, destination);
 		this.recordRoute(committedRoute);
+		if (typeof conflictedName === "string") {
+			try {
+				if (options.onNameConflict) options.onNameConflict(conflictedName, destinationId);
+				else process.emitWarning(`Imported Christina worker ${destinationId} without the duplicate name ${JSON.stringify(conflictedName)}.`);
+			} catch { /* A notification cannot undo a published archive. */ }
+		}
 		return true;
 	}
 
@@ -851,11 +888,45 @@ export class ChristinaRosterStore {
 		return this.importRoutes.get(`${sanitizeId(sourceKey)}/${sourceWorkerId}`);
 	}
 
-	allocate(): string {
+	/** Use current naming logic with the predecessor store's original lease on hot reload. */
+	static namedSlots(store: ChristinaRosterStore) {
+		return {
+			ids: () => store.ids(),
+			allocate: (name: string) => ChristinaRosterStore.prototype.allocate.call(store, name),
+			nameOf: (id: string) => ChristinaRosterStore.prototype.nameOf.call(store, id),
+		};
+	}
+
+	nameOf(id: string): string | undefined {
 		this.assertOpen();
+		return readSlotName(workerDir(this.key, id, this.launchCwd));
+	}
+
+	allocate(name?: string): string {
+		this.assertOpen();
+		const normalized = name === undefined ? undefined : normalizeWorkerName(name);
+		if (normalized !== undefined && findNamedSlot(this.dir, normalized)) {
+			throw new Error(`Invalid worker name: ${JSON.stringify(normalized)} is already in use in this roster.`);
+		}
 		const id = this.nextId();
 		fs.mkdirSync(this.dir, { recursive: true });
-		fs.mkdirSync(workerDir(this.key, id, this.launchCwd));
+		const destination = workerDir(this.key, id, this.launchCwd);
+		if (normalized === undefined) {
+			// Standalone managers can still reserve their original unnamed slot.
+			fs.mkdirSync(destination);
+			return id;
+		}
+
+		const stage = fs.mkdtempSync(path.join(this.dir, ".naming-"));
+		try {
+			fs.writeFileSync(path.join(stage, WORKER_SLOT_FILE), `${JSON.stringify({ name: normalized })}\n`, { flag: "wx", flush: true });
+			fsyncDirectoryBestEffort(stage);
+			fs.renameSync(stage, destination);
+		} catch (error) {
+			try { fs.rmSync(stage, { recursive: true, force: true }); } catch { /* Not a published slot. */ }
+			throw error;
+		}
+		fsyncDirectoryBestEffort(this.dir);
 		return id;
 	}
 

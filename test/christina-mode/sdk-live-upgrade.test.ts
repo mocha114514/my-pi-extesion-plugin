@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,8 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ExtensionFactory, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { workerDir } from "../../mpep/christina-mode/paths.ts";
+import { WORKER_SLOT_FILE } from "../../mpep/christina-mode/worker-name.ts";
 import { setChristinaPiEntryForTest } from "../../mpep/christina-mode/rpc-client.ts";
 
 const root = new URL("../../", import.meta.url);
@@ -138,6 +140,7 @@ await import(${JSON.stringify(fixture.href)});
 			assert.ok(sessionId && writer, text);
 			return { sessionId, writer };
 		};
+		// This call still runs the historical tool, before names were required.
 		await call("christina_worker", { action: "create" });
 		const before = await Promise.all([historicalSlot("w1"), historicalSlot("w2")]);
 		assert.notEqual(before[0].sessionId, before[1].sessionId);
@@ -147,6 +150,7 @@ await import(${JSON.stringify(fixture.href)});
 		assert.ok(oldFleet);
 		const oldWorker = oldFleet.roster.getWorker("w2");
 		assert.equal(typeof oldFleet.listUnread, "undefined");
+		assert.equal(typeof Reflect.get(oldFleet.store, "nameOf"), "undefined", "the predecessor store cannot read names");
 		if (baseline === "3608556") {
 			assert.equal(typeof Reflect.get(oldFleet, "restore"), "function", "the direct predecessor already supports fleet restoration");
 			assert.equal(typeof oldWorker.rebindRuntime, "function", "rebinding also predates tree instance provenance");
@@ -161,6 +165,12 @@ await import(${JSON.stringify(fixture.href)});
 		assert.equal(shared.fleet, oldFleet);
 		assert.equal(oldFleet.roster.getWorker("w2"), oldWorker);
 		assert.match(await call("christina_worker", { action: "list" }), /w2/);
+		const name = "First after reload";
+		const { workerId } = JSON.parse(await call("christina_worker", { action: "create", name }));
+		assert.equal(workerId, "w3");
+		assert.equal(oldFleet.roster.row(workerId).name, name);
+		const slotFile = join(workerDir(oldFleet.key, workerId, dir), WORKER_SLOT_FILE);
+		assert.deepEqual(JSON.parse(readFileSync(slotFile, "utf8")), { name });
 		await assert.rejects(call("christina_status", { workerId: "w2", view: "tree" }), /previous christina runtime.*tree provenance/i);
 		await assert.rejects(call("christina_worker", { workerId: "w2", action: "release" }), /cannot prove managed release/i);
 		assert.deepEqual(await slot("w2"), after[1], "unsupported proofs do not disturb the old writer");
@@ -217,6 +227,7 @@ await import(${JSON.stringify(fixture.href)});
 			assert.equal(readOwner()?.sessionManager, sessionManager);
 			assert.notEqual(shared.fleet, originalFleet);
 			assert.deepEqual(readFleet()?.roster.liveIds(), [], "cold SDK rebind does not restart archived writers");
+			assert.equal(readFleet()?.roster.row(workerId).name, name, "cold rebind reloads the name from disk");
 			await call("christina_worker", { workerId: "w1", action: "wake" });
 			assert.equal((await slot("w1")).sessionId, before[0].sessionId);
 			assert.deepEqual(readFleet()?.roster.liveIds(), ["w1"]);
@@ -329,13 +340,45 @@ const christinaStateType = "mpep-christina-mode-state";
 
 async function manageWorker(
 	session: import("@earendil-works/pi-coding-agent").AgentSession,
-	args: { action: "create" } | { action: "wake"; workerId: string },
+	args: { action: "create"; name: string } | { action: "wake"; workerId: string },
 ): Promise<void> {
 	const runner = session.extensionRunner;
 	const tool = runner.getToolDefinition("christina_worker");
 	assert.ok(tool && session.getActiveToolNames().includes("christina_worker"));
 	await tool.execute("foreground-worker", args, undefined, undefined, runner.createToolContext("foreground-worker", undefined));
 }
+
+test("the first SDK create after reload persists its name with a legacy-shaped store", { timeout: 30_000 }, t =>
+	withForegroundSdk(async ({ dir, sdk, shared, create }) => {
+		const { default: install } = await import("../../mpep/christina-mode/index.ts");
+		const manager = sdk.SessionManager.create(dir, dir);
+		manager.appendCustomEntry(christinaStateType, { enabled: true });
+		const session = await create(manager, () => install);
+		await session.bindExtensions({ mode: "tui", uiContext: fixtureUI([]) });
+		const fleet = shared.fleet!;
+		const oldRunner = session.extensionRunner;
+		const allocateUnnamed = fleet.store.allocate.bind(fleet.store);
+		const oldAllocate = t.mock.method(fleet.store, "allocate", () => allocateUnnamed());
+		Object.defineProperty(fleet.store, "nameOf", { configurable: true, value: undefined });
+		// The predecessor's allocator ignored extra arguments and its roster had no name cache.
+		Reflect.set(fleet.roster, "store", { ids: () => fleet.store.ids(), allocate: () => fleet.store.allocate() });
+		Reflect.deleteProperty(fleet.roster, "names");
+		try {
+			await session.reload();
+			assert.notEqual(session.extensionRunner, oldRunner);
+			assert.equal(shared.fleet, fleet, "the old store and its lease are retained");
+			const name = "First after reload";
+			await manageWorker(session, { action: "create", name });
+			assert.deepEqual(fleet.roster.liveIds(), ["w1"]);
+			assert.equal(fleet.roster.row("w1").name, name);
+			const slotFile = join(workerDir(fleet.key, "w1", dir), WORKER_SLOT_FILE);
+			assert.deepEqual(JSON.parse(readFileSync(slotFile, "utf8")), { name });
+			assert.equal(oldAllocate.mock.callCount(), 0);
+		} finally {
+			Reflect.deleteProperty(fleet.store, "nameOf");
+			oldAllocate.mock.restore();
+		}
+	}));
 
 // One manager and one transcript ID are deliberately reused; the physical file is the only difference.
 test("SDK rebinding uses the exact file identity and returns the claim on UI initialization failure", { timeout: 30_000 }, () =>
@@ -403,7 +446,7 @@ test("SDK print rebind preserves the ephemeral archive and retries a rolled-back
 		const first = shared.fleet!;
 		const archive = mainSessionDir(first.key);
 		assert.deepEqual(first.roster.rows(), []);
-		await manageWorker(session, { action: "create" });
+		await manageWorker(session, { action: "create", name: "Ephemeral archive" });
 		assert.deepEqual(first.roster.liveIds(), ["w1"]);
 		const originalId = first.roster.getWorker("w1").getSnapshot().sessionId;
 		assert.ok(originalId);
