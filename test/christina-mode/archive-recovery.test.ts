@@ -5,9 +5,11 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test, { type TestContext } from "node:test";
+import type { SystemMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { buildWorkerSessionKey } from "../../mpep/christina-mode/paths.ts";
 import { linkPrivateArchive } from "../../mpep/christina-mode/storage-fs.ts";
+import { recordedBranchProof } from "../../mpep/christina-mode/worker/archive-active-branch.ts";
 import { loadWorkerMeta } from "../../mpep/christina-mode/worker/manager-meta.ts";
 import { validateReleaseIdentity } from "../../mpep/christina-mode/worker/release-guard.ts";
 import {
@@ -27,6 +29,48 @@ function header(id: string, cwd: string): string {
 }
 
 const row = `${JSON.stringify({ type: "session_info", id: "row-1", parentId: null, name: "keep" })}\n`;
+
+function proveRecordedMessage(message: unknown): boolean {
+	const proof = recordedBranchProof();
+	proof.visit({ type: "message", id: "system", parentId: null, message });
+	proof.visit({ type: "message", id: "user", parentId: "system", message: { role: "user", content: "continue" } });
+	return proof.complete();
+}
+
+test("recorded branch proof accepts Pi 1.9 system messages and normalizable empty content", () => {
+	const prompt = { role: "system", content: "Base instructions", timestamp: 0 } satisfies SystemMessage;
+	const update = {
+		...prompt,
+		content: [{ type: "text", text: "More instructions" }],
+		sections: { current: "Current section", obsolete: null },
+		toolsAdded: [{ name: "fixture", description: "Offline tool", parameters: { type: "object" },
+			constrainedSampling: { type: "json_schema", strict: "prefer" } }],
+		toolsRemoved: [{ name: "obsolete" }],
+	} satisfies SystemMessage;
+	assert.equal(proveRecordedMessage(prompt), true);
+	assert.equal(proveRecordedMessage(update), true);
+	assert.equal(proveRecordedMessage({ role: "system", timestamp: 0 }), true);
+	assert.equal(proveRecordedMessage({ ...prompt, content: null }), true);
+});
+
+test("recorded branch proof rejects malformed Pi 1.9 system messages on the active path", () => {
+	const base = { role: "system", content: "prompt", timestamp: 0 };
+	const tool = { name: "fixture", description: "Offline tool", parameters: { type: "object" } };
+	const malformed = {
+		"missing timestamp": { role: "system", content: "prompt" },
+		"string timestamp": { ...base, timestamp: "0" },
+		"non-text content": { ...base, content: [{ type: "image", data: "AA==", mimeType: "image/png" }] },
+		"invalid text block": { ...base, content: [{ type: "text", text: 17 }] },
+		"invalid section": { ...base, sections: { instructions: 17 } },
+		"invalid toolsAdded container": { ...base, toolsAdded: {} },
+		"missing tool parameters": { ...base, toolsAdded: [{ name: tool.name, description: tool.description }] },
+		"invalid sampling config": { ...base, toolsAdded: [{ ...tool, constrainedSampling: { type: "json_schema", strict: true } }] },
+		"invalid tool reference": { ...base, toolsRemoved: [{ id: "fixture" }] },
+	};
+	for (const [reason, message] of Object.entries(malformed)) {
+		assert.equal(proveRecordedMessage(message), false, reason);
+	}
+});
 
 function stage(dir: string, base: string, id: string): string {
 	const stagingDir = fs.mkdtempSync(path.join(dir, ".rebase-"));

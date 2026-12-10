@@ -52,6 +52,7 @@ import { installSubagentWidget, type SubagentWidgetController } from "./widget.t
 import {
 	renderSubagentCall,
 	renderSubagentResult,
+	snapshotProgress,
 	truncate,
 } from "./render.ts";
 
@@ -412,9 +413,8 @@ export default function (pi: ExtensionAPI): void {
 					status: "running",
 					instanceId: instance.meta.id,
 					agent: instance.meta.agent,
-					displayItems: instance.displayItems,
+					...snapshotProgress(instance),
 					finalOutput: "",
-					usage: instance.usage,
 				},
 			};
 		},
@@ -674,9 +674,8 @@ export default function (pi: ExtensionAPI): void {
 					details: {
 						instanceId: instance.meta.id,
 						agent: instance.meta.agent,
-						displayItems: instance.displayItems,
+						...snapshotProgress(instance),
 						finalOutput: output,
-						usage: instance.usage,
 						foreignOwnerPid: instance.foreignOwner.pid,
 						writerPid: instance.foreignOwner.writerPid,
 						writerKind: instance.foreignOwner.writerKind,
@@ -699,9 +698,8 @@ export default function (pi: ExtensionAPI): void {
 					details: {
 						instanceId: instance.meta.id,
 						agent: instance.meta.agent,
-						displayItems: instance.displayItems,
+						...snapshotProgress(instance),
 						finalOutput: "",
-						usage: instance.usage,
 						status: instance.starting ? "starting" : "running",
 					},
 				};
@@ -720,9 +718,8 @@ export default function (pi: ExtensionAPI): void {
 					details: {
 						instanceId: instance.meta.id,
 						agent: instance.meta.agent,
-						displayItems: instance.displayItems,
+						...snapshotProgress(instance),
 						finalOutput: "",
-						usage: instance.usage,
 						status: "recovered",
 						isError: true,
 						errorMessage: lastError ?? "The run was interrupted without a result.",
@@ -738,9 +735,8 @@ export default function (pi: ExtensionAPI): void {
 				details: {
 					instanceId: instance.meta.id,
 					agent: instance.meta.agent,
-					displayItems: instance.displayItems,
+					...snapshotProgress(instance),
 					finalOutput: output,
-					usage: instance.usage,
 					outputTruncated,
 					isError,
 					errorMessage: lastError,

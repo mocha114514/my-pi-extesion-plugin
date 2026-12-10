@@ -5,9 +5,10 @@ import path from "node:path";
 import test from "node:test";
 import { createAgentSession, DefaultResourceLoader, SessionManager } from "@earendil-works/pi-coding-agent";
 import extension from "../../mpep/subagent/index.ts";
-import { RpcSubprocess } from "../../mpep/subagent/client.ts";
+import { finishReleaseArchive } from "../../mpep/christina-mode/worker/release-guard.ts";
+import { RpcSubprocess, type RpcEvent } from "../../mpep/subagent/client.ts";
 import { agentsDir, instanceDir, legacyV2MainSessionKey, mainSessionIdentity, mainSessionStorageKey } from "../../mpep/subagent/paths.ts";
-import { InstancePool } from "../../mpep/subagent/pool.ts";
+import { emptyUsage, InstancePool } from "../../mpep/subagent/pool.ts";
 
 import { sandbox } from "./helpers/lifecycle-runner.ts";
 
@@ -129,6 +130,70 @@ test("the Pi 1.8 child reports a registered local command as handled without a m
 		const instance = add.mock.calls.at(-1)?.arguments[0];
 		if (instance && fs.existsSync(instance.dir)) await r.call("subagent_decide", { instance: instance.meta.id, decision: "drop" });
 	}
+});
+
+test("subagent results stay unchanged as a child runs and keep the Pi archive releasable", async t => {
+	const { root, runner } = sandbox(t);
+	const r = runner();
+	fs.writeFileSync(path.join(agentsDir(), "snapshot.md"), "---\nname: snapshot\ndescription: fixture\n---\nTest.");
+	await r.emit("session_start");
+
+	// Keep the real extension, dispatcher and mailbox; feed deterministic child RPC events.
+	const listeners = new Set<(event: RpcEvent) => void>();
+	const emit = (event: RpcEvent) => { for (const listener of listeners) listener(event); };
+	t.mock.method(RpcSubprocess.prototype, "onEvent", (listener: (event: RpcEvent) => void) => {
+		listeners.add(listener);
+		return () => { listeners.delete(listener); };
+	});
+	t.mock.method(RpcSubprocess.prototype, "start", async function (this: RpcSubprocess) { this.alive = true; });
+	t.mock.method(RpcSubprocess.prototype, "stopAndConfirm", async function (this: RpcSubprocess) { this.alive = false; });
+	t.mock.method(RpcSubprocess.prototype, "prompt", async () => ({ disposition: "started" }));
+	let busy = true;
+	t.mock.method(RpcSubprocess.prototype, "getState", async () => ({
+		sessionId: "child", isStreaming: busy, isCompacting: false, pendingMessageCount: 0,
+	}));
+	const add = t.mock.method(InstancePool.prototype, "add");
+
+	const result = await r.call("subagent", { agent: "snapshot", name: "test", task: "fixture" });
+	const instance = add.mock.calls.at(-1)!.arguments[0];
+	const archiveDir = path.join(root, "worker-archive");
+	const manager = SessionManager.create(root, archiveDir);
+	manager.appendMessage({ role: "user", content: "Run the fixture", timestamp: Date.now() });
+	manager.appendMessage({ role: "toolResult", toolCallId: "call", toolName: "subagent",
+		content: result.content, details: result.details, isError: false, timestamp: Date.now() });
+	const sessionFile = manager.getSessionFile()!;
+	const saved = fs.readFileSync(sessionFile, "utf8");
+
+	const stream = (delta: string) => emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta } });
+	stream("first");
+	const runningCheck = await r.call("subagent_check", { instance: instance.meta.id });
+	assert.equal(runningCheck.details.status, "running");
+	stream(" second");
+	emit({ type: "agent_end", messages: [{ role: "assistant", stopReason: "stop", usage: { input: 12, output: 1 },
+		content: [{ type: "text", text: "done" }] }] });
+	busy = false;
+	emit({ type: "agent_settled", aborted: false });
+	await instance.runPromise;
+
+	assert.deepEqual(instance.displayItems, [{ type: "text", text: "first second" }]);
+	assert.equal(instance.usage.input, 12);
+	assert.deepEqual(result.details.displayItems, []);
+	assert.deepEqual(result.details.usage, emptyUsage());
+	assert.deepEqual(runningCheck.details.displayItems, [{ type: "text", text: "first" }]);
+	assert.deepEqual(runningCheck.details.usage, emptyUsage());
+
+	const finishedCheck = await r.call("subagent_check", { instance: instance.meta.id });
+	assert.equal(finishedCheck.details.usage.input, 12);
+	assert.notEqual(finishedCheck.details.usage, instance.usage);
+	assert.notEqual(finishedCheck.details.displayItems, instance.displayItems);
+	assert.notEqual(finishedCheck.details.displayItems[0], instance.displayItems[0]);
+
+	let released = false;
+	assert.equal(finishReleaseArchive(manager, { sessionFile, sessionId: manager.getSessionId(), empty: false }, () => {
+		released = true;
+	}), undefined);
+	assert.equal(released, true);
+	assert.equal(fs.readFileSync(sessionFile, "utf8"), saved);
 });
 
 test("aborting a fresh startup waits for its owner; a resumed turn flushes a held delivery", async t => {

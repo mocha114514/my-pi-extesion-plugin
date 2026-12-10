@@ -23,6 +23,15 @@ export interface UsageStats {
 	turns: number;
 }
 
+/** Detach tool results and progress updates from mutable child-run state. */
+export function snapshotProgress({ displayItems, usage }: {
+	displayItems: readonly DisplayItem[];
+	usage: UsageStats;
+}): { displayItems: DisplayItem[]; usage: UsageStats } {
+	// Streaming can rewrite an existing item's text, not just append new items.
+	return { displayItems: displayItems.map(item => ({ ...item })), usage: { ...usage } };
+}
+
 const TRUNCATE_LENGTH = 160;
 const COLLAPSED_ITEM_COUNT = 8;
 

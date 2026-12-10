@@ -52,7 +52,8 @@ function dispatchFixture(t: TestContext, handled = false) {
 	});
 	return {
 		instance, notices,
-		start: (structured: boolean) => dispatch(instance, structured, "task", pool),
+		start: (structured: boolean, onUpdate?: Parameters<typeof dispatch>[4]) => dispatch(instance, structured, "task", pool, onUpdate),
+		emit: (message: object) => event?.(message),
 		counts: () => ({ kills, prompts, probes }),
 		async tick(ms: number) { t.mock.timers.tick(ms); await Promise.resolve(); },
 		finish(reason: string) {
@@ -89,4 +90,27 @@ test("a quiet accepted prompt survives ten minutes of busy RPC; length delivers 
 	assert.equal(run.instance.meta.outputTruncated, true);
 	assert.equal(run.instance.finalOutput, "partial answer");
 	assert.match(run.notices.join(""), /truncated/i);
+});
+
+test("progress callbacks retain their text and usage after subsequent child events", async t => {
+	const run = dispatchFixture(t);
+	const progress: { displayItems: unknown; usage: unknown }[] = [];
+	run.start(false, ({ details }) => progress.push(details));
+	const stream = (delta: string) => run.emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta } });
+	stream("first");
+	stream(" second");
+	run.emit({ type: "agent_end", messages: [{ role: "assistant", usage: { input: 12, output: 1 } }] });
+
+	assert.deepEqual(run.instance.displayItems, [{ type: "text", text: "first second" }]);
+	assert.equal(run.instance.usage.input, 12);
+	assert.equal(progress.length, 2);
+	assert.deepEqual(progress[0]!.displayItems, [{ type: "text", text: "first" }]);
+	assert.deepEqual(progress[1]!.displayItems, [{ type: "text", text: "first second" }]);
+	assert.deepEqual(progress.map(update => update.usage), [emptyUsage(), emptyUsage()]);
+
+	run.finish("stop");
+	await Promise.resolve();
+	await run.tick(500);
+	await run.tick(500);
+	await run.instance.runPromise;
 });

@@ -4,10 +4,18 @@ import { COMMAND_WORK_EVENT } from "./command-work.ts";
 import type { DeleteApprovalBroker } from "./delete-approvals.ts";
 import type { SubagentNoticeGuard } from "./notices.ts";
 import type { Instance, InstancePool } from "./pool.ts";
-import { aggregateUsage, extractFinalText, formatToolCallItem, terminalStopError, terminalStopReason, truncate } from "./render.ts";
+import {
+	aggregateUsage, extractFinalText, formatToolCallItem, snapshotProgress, terminalStopError, terminalStopReason, truncate,
+	type SubagentRenderDetails,
+} from "./render.ts";
 import { finalizeOutcome, HANDLED_NOTICE, readSubmission, TOKEN_LIMIT_NOTICE, withDeliveryLease, type PromptOutcome } from "./result-delivery.ts";
 
 export { TOKEN_LIMIT_NOTICE } from "./result-delivery.ts";
+
+type ProgressUpdate = (partial: {
+	content: Array<{ type: "text"; text: string }>;
+	details: SubagentRenderDetails;
+}) => void;
 
 interface DeliveryControls {
 	activePool(): InstancePool | undefined;
@@ -28,7 +36,9 @@ export function createRunDispatcher(controls: DeliveryControls) {
 	 * it lands at the next tool boundary mid-run, or wakes the main agent when
 	 * idle. Results are never pushed in full — the main agent pulls them.
 	 */
-	function runInBackground(instance: Instance, expectsOutput: boolean, task: string, currentPool: InstancePool): void {
+	function runInBackground(
+		instance: Instance, expectsOutput: boolean, task: string, currentPool: InstancePool, onUpdate?: ProgressUpdate,
+	): void {
 		const generation = generations.get(instance);
 		const client = instance.client;
 		const delivery: NonNullable<Instance["delivery"]> = { dispatchId: instance.meta.dispatchId, cancel: new AbortController() };
@@ -72,7 +82,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 					}
 				};
 				try {
-					await runPrompt(instance, message, undefined, undefined, {
+					await runPrompt(instance, message, undefined, onUpdate, {
 						onSent: () => {
 							if (sent || !sameDispatch()) return;
 							sent = true;
@@ -128,7 +138,7 @@ export function createRunDispatcher(controls: DeliveryControls) {
 		instance: Instance,
 		task: string,
 		signal: AbortSignal | undefined,
-		onUpdate: ((partial: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void) | undefined,
+		onUpdate: ProgressUpdate | undefined,
 		timing: { onSent(): void; onSettled(preflightRejected: boolean): void },
 		onCompleted: (outcome: PromptOutcome) => void,
 	): Promise<void> {
@@ -186,9 +196,8 @@ export function createRunDispatcher(controls: DeliveryControls) {
 					details: {
 						instanceId: instance.meta.id,
 						agent: instance.meta.agent,
-						displayItems: [...instance.displayItems],
+						...snapshotProgress(instance),
 						finalOutput: "",
-						usage: instance.usage,
 					},
 				});
 			};

@@ -27,6 +27,31 @@ function messageContent(content: unknown, kinds: readonly string[]): boolean {
 	});
 }
 
+function usableToolDeclaration(value: unknown): boolean {
+	const tool = record(value);
+	if (!tool || typeof tool.name !== "string" || typeof tool.description !== "string" || !record(tool.parameters)) return false;
+	if (tool.constrainedSampling === undefined || tool.constrainedSampling === false) return true;
+	const sampling = record(tool.constrainedSampling);
+	if (sampling?.type === "json_schema") return sampling.strict === "prefer" || sampling.strict === "require";
+	if (sampling?.type !== "grammar") return false;
+	const variants = record(sampling.variants);
+	return !!variants && ["openai_lark", "openai_regex"].every(key =>
+		variants[key] === undefined || typeof variants[key] === "string");
+}
+
+function usableSystemMessage(message: Record<string, unknown>): boolean {
+	const { content, sections, toolsAdded, toolsRemoved, timestamp } = message;
+	const promptSections = record(sections);
+	// Pi's context builder restores missing or null content as an empty string.
+	return typeof timestamp === "number" && Number.isFinite(timestamp) &&
+		(content == null || typeof content === "string" || messageContent(content, ["text"])) &&
+		(sections === undefined || (!!promptSections && Object.values(promptSections).every(value =>
+			value === null || typeof value === "string"))) &&
+		(toolsAdded === undefined || (Array.isArray(toolsAdded) && toolsAdded.every(usableToolDeclaration))) &&
+		(toolsRemoved === undefined || (Array.isArray(toolsRemoved) && toolsRemoved.every(tool =>
+			typeof record(tool)?.name === "string")));
+}
+
 function usableContextEntry(entry: Record<string, unknown>, version: number): boolean {
 	if (entry.type === "custom_message") {
 		return typeof entry.customType === "string" && (entry.content == null || typeof entry.content === "string" ||
@@ -37,9 +62,10 @@ function usableContextEntry(entry: Record<string, unknown>, version: number): bo
 	const message = record(entry.message);
 	if (!message) return false;
 	const { role, content } = message;
-	// Pi's context builder normalizes nullish content for the three core roles,
-	// but cannot repair a missing message object or non-message-shaped content.
+	// Pi can normalize nullish content, but not a missing message object or
+	// non-message-shaped content.
 	switch (role) {
+		case "system": return usableSystemMessage(message);
 		case "user": return content == null || typeof content === "string" || messageContent(content, ["text", "image"]);
 		case "assistant": return typeof message.provider === "string" && typeof message.model === "string" &&
 			(content == null || messageContent(content, ["text", "thinking", "toolCall"]));
