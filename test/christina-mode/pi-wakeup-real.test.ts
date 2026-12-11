@@ -13,7 +13,9 @@ import { createInMemoryTransportPair } from "@earendil-works/pi-mcp/testing";
 
 const EARLIER = "Earlier extension text";
 const LATER = "Later extension text";
-const POLICY_SECTION = "christina-mode-wakeup-policy";
+// The policy rides in Pi's `addendum` slot (appendSystemPrompt), which Pi renders
+// right after the base prompt and before every extension section.
+const POLICY_SECTION = "addendum";
 const NOTICE_TYPE = "mpep-christina-notice";
 
 function textOf(messages: Message[]): string {
@@ -140,11 +142,12 @@ test("real Pi applies Christina policy to an idle wakeup and keeps it when steer
 	const prompt = requests[0]?.prompt;
 	assert.ok(prompt);
 	assert.match(prompt, /<earlier>\nEarlier extension text\n<\/earlier>/);
-	assert.match(prompt, /<christina-mode-wakeup-policy>\n<Christina_mode>[\s\S]*?<\/christina-mode-wakeup-policy>/);
+	assert.match(prompt, /<addendum>\n\s*<Christina_mode>[\s\S]*?<\/Christina_mode>\s*\n<\/addendum>/);
+	assert.ok(prompt.indexOf("<addendum>") < prompt.indexOf("<earlier>"), "the policy precedes every extension section");
 	assert.match(prompt, /<codemode>[\s\S]*?<\/codemode>/);
 	assert.match(prompt, /<mcp_servers>[\s\S]*?mcp__pending_docs[\s\S]*?<\/mcp_servers>/);
 	assert.match(prompt, /<later>\nLater extension text\n<\/later>/);
-	assert.doesNotMatch(session.systemPrompt, /<Christina_mode>/, "the section is not part of Pi's base prompt");
+	assert.doesNotMatch(session.systemPrompt, /<Christina_mode>/, "the policy is not part of Pi's base prompt");
 
 	// Pi runs before_agent_start for an idle custom trigger, just as for user input.
 	await session.sendCustomMessage({ customType: "other", content: "unrelated", display: false }, { triggerTurn: true });

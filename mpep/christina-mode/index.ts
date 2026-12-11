@@ -8,8 +8,9 @@
  *   - Inactive in headless print/RPC modes and inside the spawned worker itself
  *     (`MPEP_CHRISTINA_WORKER=1`).
  *   - Reads `mpep-cache/christina-mode/christina-mode.md` once per session start / reload.
- *   - Appends static `<christina-mode>` instructions to the foreground system prompt
- *     without invalidating prompt caching.
+ *   - Places the static `<Christina_mode>` instructions in the system prompt's
+ *     `addendum` slot (right after the core prompt, before AGENTS.md) without
+ *     invalidating prompt caching.
  *   - Injects passive `<christina-mode-remind>` notices at configured effective
  *     compaction-window percentage milestones and after compaction.
  *   - Automatically starts (or resumes in idle standby) the symbiotic worker on
@@ -1106,8 +1107,20 @@ export default function christinaModeExtension(pi: ExtensionAPI): void {
 		promptHookActiveForRun = true;
 		const resumeNotice = pendingResumeNotice;
 		pendingResumeNotice = undefined;
-		// A whole-prompt override would mask sections contributed by later hooks.
-		event.systemPromptOptions.sections["christina-mode-wakeup-policy"] = currentConfig.christinaPrompt;
+		// Christina Mode is a strongly directive role overlay, so it rides in the
+		// `addendum` slot (appendSystemPrompt): Pi renders it right after the core
+		// prompt and before AGENTS.md, skills, cwd and every extension section.
+		// The slot is shared with the user's --append-system-prompt text, so only
+		// concatenate, never assign. Pi hands each run a fresh copy of the base
+		// options, so this never accumulates across turns.
+		// Boundary: a whole-prompt override returned by any hook that runs before
+		// this one (a third-party extension, for instance) would still freeze the
+		// text and hide this block from the request; nothing here can prevent that.
+		const options = event.systemPromptOptions;
+		const existing = options.appendSystemPrompt ?? "";
+		options.appendSystemPrompt = existing
+			? `${existing}\n\n${currentConfig.christinaPrompt}`
+			: currentConfig.christinaPrompt;
 		if (resumeNotice) {
 			return {
 				message: {

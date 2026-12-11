@@ -827,9 +827,15 @@ export default function (pi: ExtensionAPI): void {
 		}
 	});
 
-	pi.on("before_agent_start", event => ({
-		systemPrompt: `${event.systemPrompt}\n\n${DELETE_APPROVAL_SUPERVISOR_PROMPT}`,
-	}));
+	// Additive on purpose. Returning a `systemPrompt` override would freeze the
+	// prompt text at this hook and silently mask every section that later hooks
+	// add (Pi's built-ins such as codemode load after package extensions), while
+	// the transcript would still record them. A named section keeps the rule
+	// visible to the model and lets Pi diff it like any other section.
+	const SUPERVISOR_SECTION = "subagent-delete-supervision";
+	pi.on("before_agent_start", event => {
+		event.systemPromptOptions.sections[SUPERVISOR_SECTION] = DELETE_APPROVAL_SUPERVISOR_PROMPT;
+	});
 
 	// Only the model sees this projection; before_agent_start.message would persist it.
 	pi.on("context", (event, context) => {
