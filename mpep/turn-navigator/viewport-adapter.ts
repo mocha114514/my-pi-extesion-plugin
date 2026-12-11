@@ -36,7 +36,7 @@ interface LayoutBox {
 }
 
 // Pi exposes widget and overlay APIs, but not the interactive transcript layout or its turn anchors.
-// Keep the Pi 1.9.0 fullscreen renderer access in this adapter.
+// Keep the Pi 1.9 fullscreen renderer access in this adapter.
 interface FullscreenInternals {
 	layoutRoot?: Component;
 	currentLayout?: {

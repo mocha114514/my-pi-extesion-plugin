@@ -11,7 +11,7 @@ const patches = globalThis as unknown as Record<symbol, (() => void) | undefined
 type WriteCallback = (error?: Error | null) => void;
 
 function isTuiRendering(tui: TUI): boolean {
-	// Pi v1.9.0 has no public running-state getter. Its interactive TUI proxy forwards
+	// Pi 1.9 has no public running-state getter. Its interactive TUI proxy forwards
 	// reads to the current renderer, including after a regular/fullscreen switch.
 	// ownsTerminal excludes pre-start; stopped flips at the start of stop(), before
 	// terminal cleanup can throw and before uncaughtCrash prints to stderr.
